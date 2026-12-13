@@ -10,6 +10,10 @@ dist/
 /data/*
 !/data/DATASET_MAP.json
 /logs/
+/exports/
+*.db
+*.sqlite
+*.sqlite3
 *.part
 *.done
 *.tmp
