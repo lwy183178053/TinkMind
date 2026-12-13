@@ -1,4 +1,4 @@
-/* TinkMind Minimalist Flat Chat & Dynamic Context Client (Zero-CDN) */
+/* TinkMind Minimalist Flat Client Agent Harness & Offline Renderer (Zero-CDN) */
 (function () {
   "use strict";
 
@@ -8,8 +8,14 @@
   const STORAGE_KEY_PREFS = "tinkmind_prefs_v1";
   const MAX_SAVED_SESSIONS = 50;
   const DEFAULT_CONTEXT_LENGTH = 131072; // 128K
-  const AUTO_COMPACT_RATIO = 0.90;
+  const COMPACT_TRIGGER_RATIO = 0.90;
   const RING_CIRCUMFERENCE = 43.98;
+  const MAX_CLIENT_TOOL_ROUNDS = 20;
+
+  const MAX_CALC_EXPR_LEN = 256;
+  const MAX_CALC_AST_DEPTH = 64;
+  const MAX_CALC_EXPONENT = 1000;
+  const MAX_FACTORIAL_ARG = 170;
 
   const EFFORT_STOPS = [
     { key: "low", label: "Low" },
@@ -35,6 +41,58 @@
     python_eval: "λ",
   };
 
+  const LOCAL_CLIENT_TOOL_NAMES = new Set(["get_current_time", "calculator"]);
+
+  const CLIENT_TOOL_DEFINITIONS = [
+    {
+      type: "function",
+      name: "get_current_time",
+      description: "获取浏览器所在设备的当前精确日期、时间、星期与 IANA 时区。",
+      parameters: {
+        type: "object",
+        properties: {
+          timezone: {
+            type: "string",
+            description: "可选 IANA 时区名称（如 Asia/Shanghai、UTC、Europe/London），留空则使用浏览器本地时区",
+          },
+        },
+        required: [],
+      },
+    },
+    {
+      type: "function",
+      name: "calculator",
+      description: "在浏览器本地安全执行精确数学与科学计算（支持四则、幂次、sqrt/sin/cos/log/factorial 等）。",
+      parameters: {
+        type: "object",
+        properties: {
+          expression: {
+            type: "string",
+            description: "数学表达式，如 (128*64)+sqrt(256)",
+          },
+        },
+        required: ["expression"],
+      },
+    },
+  ];
+
+  const LOCAL_TOOL_META = [
+    {
+      name: "get_current_time",
+      label: "当前时间",
+      description: "浏览器本地读取设备时钟与 IANA 时区",
+      enabled: true,
+      scope: "浏览器本地执行",
+    },
+    {
+      name: "calculator",
+      label: "科学计算",
+      description: "浏览器本地纯 JS 数学解析器计算（零 eval）",
+      enabled: true,
+      scope: "浏览器本地执行",
+    },
+  ];
+
   const state = {
     theme: "dark",
     sessions: [],
@@ -50,6 +108,7 @@
     ],
     activeStreams: new Map(),
     lastTps: null,
+    lastHealthFetchAt: 0,
     slashSelectedIdx: 0,
     health: {
       brand: "TinkMind",
@@ -67,7 +126,7 @@
     isCompacting: false,
   };
 
-  const $ = (id) => document.getElementById(id);
+  const $ = (id) => (typeof document !== "undefined" && document.getElementById ? document.getElementById(id) : null);
 
   const el = {
     app: $("app"),
@@ -164,11 +223,13 @@
   }
 
   function showToast(msg, isError) {
+    if (!el.toastContainer || typeof document === "undefined") return;
     const node = document.createElement("div");
     node.className = "toast" + (isError ? " error" : "");
     node.textContent = msg;
     el.toastContainer.appendChild(node);
-    requestAnimationFrame(() => node.classList.add("show"));
+    const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame : (fn) => setTimeout(fn, 0);
+    raf(() => node.classList.add("show"));
     setTimeout(() => {
       node.classList.remove("show");
       setTimeout(() => node.remove(), 200);
@@ -184,20 +245,28 @@
       data = null;
     }
     if (!res.ok) {
-      const detail = (data && (data.detail || data.error || data.message)) || ("HTTP " + res.status);
-      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+      const errObj = data && data.error;
+      const detail =
+        (data && data.detail) ||
+        (errObj && (typeof errObj === "string" ? errObj : errObj.message)) ||
+        (data && data.message) ||
+        ("HTTP " + res.status);
+      const err = new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+      err.status = res.status;
+      throw err;
     }
     return data;
   }
 
   async function copyToClipboard(text) {
     try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
+      if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(text);
         showToast("已复制");
         return;
       }
     } catch (_) {}
+    if (typeof document === "undefined" || !document.body) return;
     const ta = document.createElement("textarea");
     ta.value = text;
     ta.style.position = "fixed";
@@ -245,30 +314,37 @@
   // ==================== Theme, Models & Preferences ====================
 
   function getSelectedModel() {
+    if (!Array.isArray(state.models) || state.models.length === 0) {
+      return {
+        id: "",
+        name: "暂无可用模型",
+        context_length: Number(state.health && state.health.default_context_length) || DEFAULT_CONTEXT_LENGTH,
+      };
+    }
     const found = state.models.find((m) => m.id === state.selectedModelId);
-    return found || state.models[0] || {
-      id: state.health.model_name || "TinkMind-1.3B",
-      name: state.health.model_name || "TinkMind-1.3B",
-      context_length: DEFAULT_CONTEXT_LENGTH,
-    };
+    return found || state.models[0];
   }
 
   function applyTheme(theme) {
     state.theme = theme === "light" ? "light" : "dark";
-    document.documentElement.setAttribute("data-theme", state.theme);
+    if (typeof document !== "undefined" && document.documentElement) {
+      document.documentElement.setAttribute("data-theme", state.theme);
+    }
     const logoSrc = state.theme === "dark" ? "/assets/tinkmind_logo_dark.svg" : "/assets/tinkmind_logo_light.svg";
     if (el.sidebarLogoImg) el.sidebarLogoImg.src = logoSrc;
     if (el.welcomeLogoImg) el.welcomeLogoImg.src = logoSrc;
-    document.querySelectorAll("[data-theme-choice]").forEach((b) => {
-      b.classList.toggle("active", b.dataset.themeChoice === state.theme);
-    });
+    if (typeof document !== "undefined" && document.querySelectorAll) {
+      document.querySelectorAll("[data-theme-choice]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.themeChoice === state.theme);
+      });
+    }
     try {
       localStorage.setItem(STORAGE_KEY_THEME, state.theme);
     } catch (_) {}
   }
 
   function applySidebarState() {
-    el.app.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
+    if (el.app) el.app.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
     try {
       localStorage.setItem(STORAGE_KEY_SIDEBAR, state.sidebarCollapsed ? "1" : "0");
     } catch (_) {}
@@ -311,6 +387,10 @@
 
   function renderModelSelector() {
     if (!el.modelList) return;
+    if (!Array.isArray(state.models) || state.models.length === 0) {
+      el.modelList.innerHTML = '<div class="model-empty">暂无可用模型</div>';
+      return;
+    }
     const sel = getSelectedModel();
     el.modelList.innerHTML = state.models
       .map((m) => {
@@ -329,14 +409,18 @@
     const stop = currentEffortStop();
     const sel = getSelectedModel();
     const effortPct = Math.max(0, Math.min(100, state.effortIdx * 50)) + "%";
-    el.effortTriggerLabel.textContent = (sel.name || sel.id) + " · " + stop.label;
-    el.vialEngineName.textContent = sel.name || sel.id;
-    el.effortSlider.value = String(state.effortIdx);
-    el.effortSlider.style.setProperty("--effort-pct", effortPct);
-    el.effortSliderVal.textContent = stop.label;
-    document.querySelectorAll(".effort-tick").forEach((b) => {
-      b.classList.toggle("active", Number(b.dataset.effortIdx) === state.effortIdx);
-    });
+    if (el.effortTriggerLabel) el.effortTriggerLabel.textContent = (sel.name || sel.id) + " · " + stop.label;
+    if (el.vialEngineName) el.vialEngineName.textContent = sel.name || sel.id;
+    if (el.effortSlider) {
+      el.effortSlider.value = String(state.effortIdx);
+      el.effortSlider.style.setProperty("--effort-pct", effortPct);
+    }
+    if (el.effortSliderVal) el.effortSliderVal.textContent = stop.label;
+    if (typeof document !== "undefined" && document.querySelectorAll) {
+      document.querySelectorAll(".effort-tick").forEach((b) => {
+        b.classList.toggle("active", Number(b.dataset.effortIdx) === state.effortIdx);
+      });
+    }
     renderModelSelector();
     updateContextMeter();
   }
@@ -437,7 +521,7 @@
     return sess;
   }
 
-  // ==================== Dynamic Context Meter & Auto-Compaction ====================
+  // ==================== Dynamic Context Meter & Compaction ====================
 
   function estimateSessionTokens(includeDraft) {
     const sess = getActiveSession();
@@ -480,34 +564,84 @@
   }
 
   function updateContextMeter() {
+    if (!el.ringProgress) return;
     const m = estimateSessionTokens(true);
     const pctNum = Math.min(100, Math.round(m.ratio * 1000) / 10);
     const pctLabel = pctNum < 1 && m.total > 0 ? "<1%" : Math.round(pctNum) + "%";
 
     const dashOffset = RING_CIRCUMFERENCE * (1 - m.ratio);
     el.ringProgress.style.strokeDashoffset = dashOffset.toFixed(2);
-    el.contextRingPct.textContent = pctLabel;
+    if (el.contextRingPct) el.contextRingPct.textContent = pctLabel;
 
-    el.vialCapLabel.textContent = formatContextShort(m.maxLen, true);
-    el.vialTick1.textContent = formatContextShort(m.maxLen * 0.25, false);
-    el.vialTick2.textContent = formatContextShort(m.maxLen * 0.5, false);
-    el.vialTick3.textContent = formatContextShort(m.maxLen * 0.75, false);
+    if (el.vialCapLabel) el.vialCapLabel.textContent = formatContextShort(m.maxLen, true);
+    if (el.vialTick1) el.vialTick1.textContent = formatContextShort(m.maxLen * 0.25, false);
+    if (el.vialTick2) el.vialTick2.textContent = formatContextShort(m.maxLen * 0.5, false);
+    if (el.vialTick3) el.vialTick3.textContent = formatContextShort(m.maxLen * 0.75, false);
 
-    el.vialPctText.textContent = pctNum.toFixed(1) + "%";
-    el.vialLiquid.style.height = Math.max(6, Math.min(100, pctNum)).toFixed(1) + "%";
-    el.vialTotalTokens.textContent = m.total.toLocaleString() + " / " + formatContextShort(m.maxLen, false);
-    el.bkSystem.textContent = String(m.sysTokens);
-    el.bkConv.textContent = m.convTokens.toLocaleString();
-    el.bkTools.textContent = m.toolTokens.toLocaleString();
+    if (el.vialPctText) el.vialPctText.textContent = pctNum.toFixed(1) + "%";
+    if (el.vialLiquid) el.vialLiquid.style.height = Math.max(6, Math.min(100, pctNum)).toFixed(1) + "%";
+    if (el.vialTotalTokens) el.vialTotalTokens.textContent = m.total.toLocaleString() + " / " + formatContextShort(m.maxLen, false);
+    if (el.bkSystem) el.bkSystem.textContent = String(m.sysTokens);
+    if (el.bkConv) el.bkConv.textContent = m.convTokens.toLocaleString();
+    if (el.bkTools) el.bkTools.textContent = m.toolTokens.toLocaleString();
 
     const sess = getActiveSession();
-    el.btnCompactNow.disabled = state.isCompacting || !sess || sess.messages.length < 3;
+    if (el.btnCompactNow) {
+      el.btnCompactNow.disabled = state.isCompacting || !sess || sess.messages.length < 3;
+    }
   }
 
-  async function compactActiveSession(isAuto) {
+  function buildLocalExtractiveSummary(messages) {
+    const list = Array.isArray(messages) ? messages : [];
+    const lines = [];
+    let totalChars = 0;
+    const maxChars = 1200;
+    for (let i = 0; i < list.length; i++) {
+      const m = list[i];
+      if (!m || m.role === "system") continue;
+      const clean = stripThinkAndToolTags(String(m.content || "")).replace(/\s+/g, " ").trim();
+      if (!clean) continue;
+      const roleTag = m.role === "user" ? "用户" : "助手";
+      const snippet = clean.length > 140 ? clean.slice(0, 140) + "…" : clean;
+      const entry = "- [" + roleTag + "] " + snippet;
+      if (totalChars + entry.length > maxChars && lines.length > 0) {
+        lines.push("- …（共略去更早对话 " + (list.length - i) + " 条）");
+        break;
+      }
+      lines.push(entry);
+      totalChars += entry.length;
+    }
+    if (lines.length === 0) {
+      return "已保留近期对话上下文。";
+    }
+    return "历史对话要点：\n" + lines.join("\n");
+  }
+
+  function extractResponseOutputText(respObj) {
+    if (!respObj || typeof respObj !== "object") return "";
+    if (typeof respObj.output_text === "string" && respObj.output_text.trim()) {
+      return respObj.output_text.trim();
+    }
+    const out = Array.isArray(respObj.output) ? respObj.output : [];
+    const parts = [];
+    for (let i = 0; i < out.length; i++) {
+      const item = out[i];
+      if (!item || item.type !== "message") continue;
+      const contentArr = Array.isArray(item.content) ? item.content : [];
+      for (let j = 0; j < contentArr.length; j++) {
+        const c = contentArr[j];
+        if (c && typeof c.text === "string" && c.text.trim()) {
+          parts.push(c.text.trim());
+        }
+      }
+    }
+    return parts.join("\n").trim();
+  }
+
+  async function compactActiveSession(isThresholdTriggered) {
     const sess = getActiveSession();
     if (!sess || sess.messages.length < 3) {
-      if (!isAuto) showToast("对话轮次不足，无需压缩");
+      if (!isThresholdTriggered) showToast("对话轮次不足，无需压缩");
       return false;
     }
     if (state.isCompacting) return false;
@@ -518,45 +652,82 @@
     const beforePct = Math.round(beforeStats.ratio * 100);
 
     try {
-      const apiMsgs = sess.messages
+      const cleanMsgs = sess.messages
         .filter((m) => m && !m.pending && !m.error)
         .map((m) => ({
           role: m.role,
-          content: m.role === "assistant" ? stripThinkAndToolTags(m.content) : m.content,
+          content: m.role === "assistant" ? stripThinkAndToolTags(m.content) : String(m.content || ""),
         }))
-        .filter((m) => m.content);
+        .filter((m) => m.content && m.content.trim());
 
-      const data = await apiJson("/api/context/compact", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          messages: apiMsgs,
-          model: getSelectedModel().id,
-          target_ratio: 0.25,
-        }),
-      });
-
-      const nextMsgs = Array.isArray(data && data.compacted_messages) ? data.compacted_messages : [];
-      if (nextMsgs.length > 0) {
-        sess.messages = nextMsgs.map((m) => ({
-          role: m.role,
-          content: String(m.content || ""),
-          trace: [],
-          tokens: [],
-          timestamp: Date.now(),
-        }));
-        sess.updatedAt = Date.now();
-        saveLocalSessions();
-        syncSessionToServer(sess);
-        renderChatView();
+      const leadingSystem = [];
+      let idx = 0;
+      while (idx < cleanMsgs.length && cleanMsgs[idx].role === "system") {
+        leadingSystem.push(cleanMsgs[idx]);
+        idx++;
       }
+      const nonSys = cleanMsgs.slice(idx);
+      const keepRecentCount = nonSys.length > 4 ? 4 : 2;
+      if (nonSys.length <= keepRecentCount) {
+        if (!isThresholdTriggered) showToast("对话轮次不足，无需压缩");
+        return false;
+      }
+
+      const toSummarize = nonSys.slice(0, nonSys.length - keepRecentCount);
+      const recentMsgs = nonSys.slice(nonSys.length - keepRecentCount);
+      const transcript = toSummarize
+        .map((m) => (m.role === "user" ? "User" : "Assistant") + ": " + m.content)
+        .join("\n\n");
+
+      let summaryText = "";
+      try {
+        const resp = await apiJson("/v1/responses", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: getSelectedModel().id,
+            instructions: "请将以下对话历史压缩为简洁、准确的中文摘要，保留关键事实、数字、决策与约束条件。",
+            input: transcript,
+            stream: false,
+            max_output_tokens: 512,
+            temperature: 0.2,
+            enable_thinking: false,
+            reasoning: { effort: "low" },
+          }),
+        });
+        summaryText = extractResponseOutputText(resp);
+      } catch (_) {
+        summaryText = "";
+      }
+
+      if (!summaryText || !summaryText.trim()) {
+        summaryText = buildLocalExtractiveSummary(toSummarize);
+      }
+
+      const nextMsgs = [
+        ...leadingSystem,
+        { role: "assistant", content: "【上下文摘要】\n" + summaryText.trim() },
+        ...recentMsgs,
+      ];
+      sess.messages = nextMsgs.map((m) => ({
+        role: m.role,
+        content: String(m.content || ""),
+        trace: [],
+        tokens: [],
+        timestamp: Date.now(),
+      }));
+      sess.updatedAt = Date.now();
+      saveLocalSessions();
+      syncSessionToServer(sess);
+      renderChatView();
+
       const afterStats = estimateSessionTokens(false);
       const afterPct = Math.round(afterStats.ratio * 100);
-      const prefix = isAuto ? "上下文超 90% 已压缩 " : "已压缩上下文 ";
+      const prefix = isThresholdTriggered ? "上下文超 90% 已压缩 " : "已压缩上下文 ";
       showToast(prefix + beforePct + "% → " + afterPct + "%");
       return true;
     } catch (err) {
-      if (!isAuto) showToast("压缩失败: " + err.message, true);
+      if (!isThresholdTriggered) showToast("压缩失败: " + (err && err.message ? err.message : String(err)), true);
       return false;
     } finally {
       state.isCompacting = false;
@@ -564,15 +735,472 @@
     }
   }
 
+  // ==================== Pure-JS Browser Local Tools ====================
+
+  function isClientToolName(name) {
+    return LOCAL_CLIENT_TOOL_NAMES.has(String(name || "").trim().toLowerCase());
+  }
+
+  function buildClientToolsPayload() {
+    if (!state.enableTools) return undefined;
+    return [
+      { type: "web_search" },
+      ...CLIENT_TOOL_DEFINITIONS,
+    ];
+  }
+
+  function execLocalGetCurrentTime(args) {
+    const rawTZ = String((args && args.timezone) || "").trim();
+    let resolvedTZ = rawTZ;
+    if (!resolvedTZ) {
+      try {
+        resolvedTZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai";
+      } catch (_) {
+        resolvedTZ = "Asia/Shanghai";
+      }
+    }
+    const low = resolvedTZ.toLowerCase();
+    if (low === "asia/beijing" || low === "beijing" || low === "cst" || low === "utc+8") {
+      resolvedTZ = "Asia/Shanghai";
+    } else if (low === "utc") {
+      resolvedTZ = "UTC";
+    }
+
+    const now = new Date();
+    let partsMap = {};
+    try {
+      const fmt = new Intl.DateTimeFormat("en-US", {
+        timeZone: resolvedTZ,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        weekday: "long",
+        hourCycle: "h23",
+      });
+      fmt.formatToParts(now).forEach((p) => {
+        if (p.type !== "literal") partsMap[p.type] = p.value;
+      });
+    } catch (_) {
+      return { error: "invalid timezone: " + (rawTZ || resolvedTZ) };
+    }
+
+    const wdMap = {
+      Sunday: "星期日",
+      Monday: "星期一",
+      Tuesday: "星期二",
+      Wednesday: "星期三",
+      Thursday: "星期四",
+      Friday: "星期五",
+      Saturday: "星期六",
+    };
+    const wdEn = partsMap.weekday || "Monday";
+    const wdZh = wdMap[wdEn] || "";
+    const dateStr = (partsMap.year || "1970") + "-" + (partsMap.month || "01") + "-" + (partsMap.day || "01");
+    const timeStr = (partsMap.hour || "00") + ":" + (partsMap.minute || "00") + ":" + (partsMap.second || "00");
+
+    return {
+      timezone: resolvedTZ,
+      datetime: dateStr + " " + timeStr,
+      date: dateStr,
+      time: timeStr,
+      weekday: wdZh ? wdZh + " (" + wdEn + ")" : wdEn,
+      unix_timestamp: Math.floor(now.getTime() / 1000),
+    };
+  }
+
+  function normalizeMathExpr(expr) {
+    return String(expr || "")
+      .replace(/×/g, "*")
+      .replace(/÷/g, "/")
+      .replace(/（/g, "(")
+      .replace(/）/g, ")")
+      .replace(/−/g, "-")
+      .replace(/，/g, ",")
+      .replace(/π/g, "pi")
+      .trim();
+  }
+
+  function tokenizeMath(s) {
+    const tokens = [];
+    let i = 0;
+    const n = s.length;
+    while (i < n) {
+      const c = s[i];
+      if (/\s/.test(c)) {
+        i++;
+        continue;
+      }
+      if ((c >= "0" && c <= "9") || c === ".") {
+        const start = i;
+        let hasDot = false;
+        while (i < n && ((s[i] >= "0" && s[i] <= "9") || s[i] === ".")) {
+          if (s[i] === ".") {
+            if (hasDot) throw new Error("invalid numeric literal");
+            hasDot = true;
+          }
+          i++;
+        }
+        if (i < n && (s[i] === "e" || s[i] === "E")) {
+          const expPos = i;
+          i++;
+          if (i < n && (s[i] === "+" || s[i] === "-")) i++;
+          const digitStart = i;
+          while (i < n && s[i] >= "0" && s[i] <= "9") i++;
+          if (i === digitStart) i = expPos;
+        }
+        const rawNum = s.slice(start, i);
+        const val = Number(rawNum);
+        if (!Number.isFinite(val)) throw new Error("invalid number: " + rawNum);
+        tokens.push({ kind: "num", num: val, text: rawNum });
+        continue;
+      }
+      if ((c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c === "_") {
+        const start = i;
+        while (
+          i < n &&
+          ((s[i] >= "a" && s[i] <= "z") ||
+            (s[i] >= "A" && s[i] <= "Z") ||
+            (s[i] >= "0" && s[i] <= "9") ||
+            s[i] === "_")
+        ) {
+          i++;
+        }
+        tokens.push({ kind: "ident", text: s.slice(start, i).toLowerCase() });
+        continue;
+      }
+      if (c === "+") {
+        tokens.push({ kind: "+", text: "+" });
+        i++;
+      } else if (c === "-") {
+        tokens.push({ kind: "-", text: "-" });
+        i++;
+      } else if (c === "*") {
+        if (i + 1 < n && s[i + 1] === "*") {
+          tokens.push({ kind: "pow", text: "**" });
+          i += 2;
+        } else {
+          tokens.push({ kind: "*", text: "*" });
+          i++;
+        }
+      } else if (c === "/") {
+        if (i + 1 < n && s[i + 1] === "/") {
+          tokens.push({ kind: "//", text: "//" });
+          i += 2;
+        } else {
+          tokens.push({ kind: "/", text: "/" });
+          i++;
+        }
+      } else if (c === "%") {
+        tokens.push({ kind: "%", text: "%" });
+        i++;
+      } else if (c === "^") {
+        tokens.push({ kind: "pow", text: "^" });
+        i++;
+      } else if (c === "(") {
+        tokens.push({ kind: "(", text: "(" });
+        i++;
+      } else if (c === ")") {
+        tokens.push({ kind: ")", text: ")" });
+        i++;
+      } else if (c === ",") {
+        tokens.push({ kind: ",", text: "," });
+        i++;
+      } else {
+        throw new Error("disallowed character in expression: " + c);
+      }
+    }
+    tokens.push({ kind: "eof", text: "" });
+    return tokens;
+  }
+
+  function evalSafeMathFunc(name, args) {
+    const needOne = () => {
+      if (args.length !== 1) throw new Error(name + " expects 1 argument");
+      return args[0];
+    };
+    switch (name) {
+      case "abs":
+        return Math.abs(needOne());
+      case "sqrt": {
+        const x = needOne();
+        if (x < 0) throw new Error("sqrt of negative number");
+        return Math.sqrt(x);
+      }
+      case "floor":
+        return Math.floor(needOne());
+      case "ceil":
+        return Math.ceil(needOne());
+      case "sin":
+        return Math.sin(needOne());
+      case "cos":
+        return Math.cos(needOne());
+      case "tan":
+        return Math.tan(needOne());
+      case "asin":
+        return Math.asin(needOne());
+      case "acos":
+        return Math.acos(needOne());
+      case "atan":
+        return Math.atan(needOne());
+      case "log":
+        if (args.length === 1) {
+          if (args[0] <= 0) throw new Error("log domain error");
+          return Math.log(args[0]);
+        }
+        if (args.length === 2) {
+          if (args[0] <= 0 || args[1] <= 0 || args[1] === 1) throw new Error("log base domain error");
+          return Math.log(args[0]) / Math.log(args[1]);
+        }
+        throw new Error("log expects 1 or 2 arguments");
+      case "log10": {
+        const x = needOne();
+        if (x <= 0) throw new Error("log10 domain error");
+        return Math.log10(x);
+      }
+      case "log2": {
+        const x = needOne();
+        if (x <= 0) throw new Error("log2 domain error");
+        return Math.log2(x);
+      }
+      case "exp": {
+        const x = needOne();
+        if (Math.abs(x) > 709) throw new Error("exp argument overflow");
+        return Math.exp(x);
+      }
+      case "round":
+        if (args.length === 1) return Math.round(args[0]);
+        if (args.length === 2) {
+          const digits = Math.trunc(args[1]);
+          if (digits < -10 || digits > 12) throw new Error("round digits out of range");
+          const scale = Math.pow(10, digits);
+          return Math.round(args[0] * scale) / scale;
+        }
+        throw new Error("round expects 1 or 2 arguments");
+      case "min":
+        if (args.length === 0) throw new Error("min expects at least 1 argument");
+        return args.reduce((acc, v) => (v < acc ? v : acc), args[0]);
+      case "max":
+        if (args.length === 0) throw new Error("max expects at least 1 argument");
+        return args.reduce((acc, v) => (v > acc ? v : acc), args[0]);
+      case "pow":
+        if (args.length !== 2) throw new Error("pow expects 2 arguments");
+        if (Math.abs(args[1]) > MAX_CALC_EXPONENT) throw new Error("exponent too large (max |exp| <= 1000)");
+        return Math.pow(args[0], args[1]);
+      case "factorial": {
+        const x = needOne();
+        if (x < 0 || x > MAX_FACTORIAL_ARG || Math.floor(x) !== x) {
+          throw new Error("factorial requires integer in 0..170");
+        }
+        let res = 1;
+        for (let k = 2; k <= x; k++) res *= k;
+        return res;
+      }
+      default:
+        throw new Error("unsupported function: " + name);
+    }
+  }
+
+  function execLocalCalculator(args) {
+    const raw = args && (args.expression != null ? args.expression : args.expr);
+    const expr = String(raw == null ? "" : raw).trim();
+    if (!expr || expr.length > MAX_CALC_EXPR_LEN) {
+      return { expression: expr, error: "表达式为空或过长（上限 256 字符）" };
+    }
+
+    try {
+      const norm = normalizeMathExpr(expr);
+      const tokens = tokenizeMath(norm);
+      let pos = 0;
+      let depth = 0;
+
+      const peek = () => (pos < tokens.length ? tokens[pos] : { kind: "eof", text: "" });
+      const next = () => {
+        const tok = peek();
+        if (pos < tokens.length) pos++;
+        return tok;
+      };
+      const withDepth = (fn) => {
+        depth++;
+        if (depth > MAX_CALC_AST_DEPTH) throw new Error("expression nesting too deep");
+        try {
+          return fn();
+        } finally {
+          depth--;
+        }
+      };
+
+      const parseExpr = () =>
+        withDepth(() => {
+          let left = parseTerm();
+          while (peek().kind === "+" || peek().kind === "-") {
+            const op = next().kind;
+            const right = parseTerm();
+            left = op === "+" ? left + right : left - right;
+          }
+          return left;
+        });
+
+      const parseTerm = () =>
+        withDepth(() => {
+          let left = parseUnary();
+          while (peek().kind === "*" || peek().kind === "/" || peek().kind === "//" || peek().kind === "%") {
+            const op = next().kind;
+            const right = parseUnary();
+            if (op === "*") {
+              left *= right;
+            } else if (op === "/") {
+              if (right === 0) throw new Error("division by zero");
+              left /= right;
+            } else if (op === "//") {
+              if (right === 0) throw new Error("division by zero");
+              left = Math.floor(left / right);
+            } else {
+              if (right === 0) throw new Error("modulo by zero");
+              left %= right;
+            }
+          }
+          return left;
+        });
+
+      const parseUnary = () =>
+        withDepth(() => {
+          const k = peek().kind;
+          if (k === "+") {
+            next();
+            return parseUnary();
+          }
+          if (k === "-") {
+            next();
+            return -parseUnary();
+          }
+          return parsePower();
+        });
+
+      const parsePower = () =>
+        withDepth(() => {
+          const base = parsePrimary();
+          if (peek().kind === "pow") {
+            next();
+            const exp = parseUnary();
+            if (Math.abs(exp) > MAX_CALC_EXPONENT) {
+              throw new Error("exponent too large (max |exp| <= 1000)");
+            }
+            return Math.pow(base, exp);
+          }
+          return base;
+        });
+
+      const parsePrimary = () =>
+        withDepth(() => {
+          const tok = next();
+          if (tok.kind === "num") return tok.num;
+          if (tok.kind === "(") {
+            const v = parseExpr();
+            if (next().kind !== ")") throw new Error("missing closing parenthesis");
+            return v;
+          }
+          if (tok.kind === "ident") {
+            if (peek().kind === "(") {
+              next();
+              const fnArgs = [];
+              if (peek().kind !== ")") {
+                while (true) {
+                  fnArgs.push(parseExpr());
+                  if (peek().kind === ",") {
+                    next();
+                    continue;
+                  }
+                  break;
+                }
+              }
+              if (next().kind !== ")") throw new Error("missing closing parenthesis in function call");
+              return evalSafeMathFunc(tok.text, fnArgs);
+            }
+            if (tok.text === "pi") return Math.PI;
+            if (tok.text === "e") return Math.E;
+            if (tok.text === "tau") return 2 * Math.PI;
+            throw new Error("unknown identifier: " + tok.text);
+          }
+          throw new Error("unexpected token in expression");
+        });
+
+      let val = parseExpr();
+      if (peek().kind !== "eof") throw new Error("unexpected trailing tokens");
+      if (!Number.isFinite(val)) {
+        return { expression: expr, error: "计算结果溢出或无定义" };
+      }
+      if (Math.abs(val) < 1e15) {
+        if (Math.abs(val - Math.round(val)) < 1e-12) {
+          return { expression: expr, result: Math.round(val) };
+        }
+        const rounded = Math.round(val * 1e10) / 1e10;
+        if (Math.abs(rounded) < 1e15 && Math.abs(rounded - Math.round(rounded)) === 0) {
+          return { expression: expr, result: Math.round(rounded) };
+        }
+        val = rounded;
+      }
+      if (!Number.isFinite(val)) {
+        return { expression: expr, error: "计算结果溢出或无定义" };
+      }
+      return { expression: expr, result: val };
+    } catch (err) {
+      return { expression: expr, error: err && err.message ? err.message : String(err) };
+    }
+  }
+
+  function executeClientTool(name, rawArgs) {
+    const startMs = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+    const cleanName = String(name || "").trim();
+    let normArgs = {};
+    if (typeof rawArgs === "string") {
+      const trimmed = rawArgs.trim();
+      if (trimmed) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            normArgs = parsed;
+          }
+        } catch (_) {
+          normArgs = { raw: rawArgs };
+        }
+      }
+    } else if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+      normArgs = rawArgs;
+    }
+
+    let out;
+    if (cleanName === "get_current_time") {
+      out = execLocalGetCurrentTime(normArgs);
+    } else if (cleanName === "calculator") {
+      out = execLocalCalculator(normArgs);
+    } else {
+      out = { error: "未知本地工具: " + cleanName };
+    }
+
+    const endMs = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+    const durMs = Math.max(0, Math.round((endMs - startMs) * 100) / 100);
+    return {
+      name: cleanName,
+      arguments: normArgs,
+      result: out,
+      ok: !out.error,
+      duration_ms: durMs,
+    };
+  }
+
   // ==================== Slash & Workflow Commands ====================
 
   function filteredWorkflowCommands() {
-    const val = el.chatInput.value.trim().toLowerCase();
+    const val = el.chatInput ? el.chatInput.value.trim().toLowerCase() : "";
     if (!val.startsWith("/")) return WORKFLOW_COMMANDS;
     return WORKFLOW_COMMANDS.filter((c) => c.cmd.startsWith(val));
   }
 
   function renderQuickPopover(items) {
+    if (!el.quickPopover) return;
     const list = items || WORKFLOW_COMMANDS;
     if (list.length === 0) {
       el.quickPopover.classList.add("hidden");
@@ -592,7 +1220,7 @@
   function insertSlashCommand(cmd) {
     const clean = String(cmd || "").trim();
     closeAllPopovers(null);
-    if (!clean) return;
+    if (!clean || !el.chatInput) return;
     el.chatInput.value = clean;
     el.chatInput.style.height = "auto";
     el.chatInput.style.height = Math.min(180, el.chatInput.scrollHeight) + "px";
@@ -624,6 +1252,7 @@
   }
 
   function renderHistoryList() {
+    if (!el.historyList) return;
     const q = state.searchQuery.trim().toLowerCase();
     const list = state.sessions.filter((s) => !q || String(s.title || "").toLowerCase().includes(q));
     if (list.length === 0) {
@@ -686,7 +1315,7 @@
     saveLocalSessions();
     syncSessionToServer(sess);
     renderHistoryList();
-    if (state.activeSessionId === sid) el.chatTitleBar.textContent = sess.title;
+    if (state.activeSessionId === sid && el.chatTitleBar) el.chatTitleBar.textContent = sess.title;
     closeRenameModal();
   }
 
@@ -703,19 +1332,19 @@
     });
   }
 
-  // ==================== Markdown & Live Sandboxed Preview ====================
+  // ==================== Offline Markdown (marked + DOMPurify + KaTeX) & Live Preview ====================
 
   function isPreviewableLang(lang, code) {
     const l = String(lang || "").toLowerCase();
     if (l === "html" || l === "htm" || l === "svg") return true;
-    if (l === "xml" && code.toLowerCase().includes("<svg")) return true;
+    if (l === "xml" && String(code || "").toLowerCase().includes("<svg")) return true;
     if (l === "js" || l === "javascript") return true;
     return false;
   }
 
   function buildSandboxedSrcdoc(lang, code) {
     const l = String(lang || "").toLowerCase();
-    if (l === "svg" || (l === "xml" && code.toLowerCase().includes("<svg"))) {
+    if (l === "svg" || (l === "xml" && String(code || "").toLowerCase().includes("<svg"))) {
       return '<!DOCTYPE html><html><body style="margin:0;display:grid;place-items:center;min-height:100vh;background:#f8fafc;">' + code + "</body></html>";
     }
     if (l === "js" || l === "javascript") {
@@ -725,132 +1354,479 @@
   }
 
   function openPreviewDrawer(lang, code) {
+    if (!el.previewDrawer || !el.previewIframe) return;
     state.previewLang = lang || "html";
     state.previewCode = code || "";
-    el.previewLangLabel.textContent = state.previewLang;
+    if (el.previewLangLabel) el.previewLangLabel.textContent = state.previewLang;
     el.previewIframe.setAttribute("sandbox", "allow-scripts");
     el.previewIframe.srcdoc = buildSandboxedSrcdoc(state.previewLang, state.previewCode);
     el.previewDrawer.classList.remove("hidden");
   }
 
-  function formatInlineMarkdown(raw) {
-    let s = escapeHtml(raw);
-    const codeSpans = [];
-    s = s.replace(/`([^`\n]+)`/g, (_, inner) => {
-      const idx = codeSpans.length;
-      codeSpans.push("<code>" + inner + "</code>");
-      return "\x00CODE" + idx + "\x00";
-    });
-    s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-    s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
-    s = s.replace(/\x00CODE(\d+)\x00/g, (_, idx) => codeSpans[Number(idx)] || "");
-    return s;
+  function sanitizeSafeUrl(rawUrl) {
+    const candidate = String(rawUrl || "").trim();
+    if (!candidate) return "";
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return parsed.href;
+      }
+    } catch (_) {}
+    return "";
   }
 
-  function renderTextBlocks(text) {
-    const lines = text.split(/\r?\n/);
-    const out = [];
-    let listType = null;
-    let paraLines = [];
+  function renderCodeBlockHtml(lang, code, codeBlocks) {
+    const cleanLang = (lang || "text").trim() || "text";
+    const cleanCode = String(code || "").replace(/\n$/, "");
+    const targetBlocks = Array.isArray(codeBlocks) ? codeBlocks : state.renderedCodeBlocks;
+    const blockIdx = targetBlocks.length;
+    targetBlocks.push({ lang: cleanLang, code: cleanCode });
+    const canPreview = isPreviewableLang(cleanLang, cleanCode);
+    return (
+      '<div class="code-block">' +
+        '<div class="code-block-header">' +
+          "<span>" + escapeHtml(cleanLang) + "</span>" +
+          '<div class="code-block-actions">' +
+            (canPreview ? '<button class="code-action-btn preview" type="button" data-preview-idx="' + blockIdx + '">预览</button>' : "") +
+            '<button class="code-action-btn copy" type="button" data-copy-idx="' + blockIdx + '">复制</button>' +
+          "</div>" +
+        "</div>" +
+        "<pre><code>" + escapeHtml(cleanCode) + "</code></pre>" +
+      "</div>"
+    );
+  }
 
-    function flushPara() {
-      if (paraLines.length > 0) {
-        out.push("<p>" + paraLines.map(formatInlineMarkdown).join("<br />") + "</p>");
-        paraLines = [];
+  function findMatchingBackticks(str, fromIdx, targetLen) {
+    for (let j = fromIdx; j < str.length; j++) {
+      if (str[j] === "`") {
+        let r = 1;
+        while (j + r < str.length && str[j + r] === "`") r++;
+        if (r === targetLen) return j;
+        j += r - 1;
       }
     }
-    function closeList() {
-      if (listType) {
-        out.push(listType === "ul" ? "</ul>" : "</ol>");
-        listType = null;
+    return -1;
+  }
+
+  function protectCodeAndMath(rawText) {
+    let tokPrefix = "TMTOK";
+    while (rawText.includes(tokPrefix)) tokPrefix += "X";
+
+    const fencedBlocks = [];
+    const inlineCodes = [];
+    const mathSpans = [];
+
+    // 1. Protect fenced code blocks (``` or ~~~, including unclosed trailing fence mid-stream)
+    const lines = rawText.split(/\r?\n/);
+    const nonFenceSegments = [];
+    let textBuf = [];
+    let inFence = false;
+    let fenceChar = "`";
+    let fenceLen = 3;
+    let fenceLang = "text";
+    let codeBuf = [];
+
+    const flushTextBuf = () => {
+      if (textBuf.length > 0) {
+        nonFenceSegments.push(textBuf.join("\n"));
+        textBuf = [];
       }
-    }
+    };
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      const trimmed = line.trim();
-      if (!trimmed) {
-        flushPara();
-        closeList();
-        continue;
-      }
-      if (trimmed.startsWith("> ")) {
-        flushPara();
-        closeList();
-        out.push("<blockquote>" + formatInlineMarkdown(trimmed.slice(2)) + "</blockquote>");
-        continue;
-      }
-      const h = trimmed.match(/^(#{1,3})\s+(.+)$/);
-      if (h) {
-        flushPara();
-        closeList();
-        out.push("<h" + h[1].length + ">" + formatInlineMarkdown(h[2]) + "</h" + h[1].length + ">");
-        continue;
-      }
-      const ul = trimmed.match(/^[-*•]\s+(.+)$/);
-      if (ul) {
-        flushPara();
-        if (listType !== "ul") {
-          closeList();
-          out.push("<ul>");
-          listType = "ul";
+      if (!inFence) {
+        const openM = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+        if (openM) {
+          const marker = openM[1];
+          const info = openM[2] || "";
+          // Backtick info strings cannot contain backticks in CommonMark
+          if (marker[0] === "`" && info.includes("`")) {
+            textBuf.push(line);
+            continue;
+          }
+          flushTextBuf();
+          inFence = true;
+          fenceChar = marker[0];
+          fenceLen = marker.length;
+          fenceLang = (info.trim().split(/\s+/)[0] || "text").trim() || "text";
+          codeBuf = [];
+          continue;
         }
-        out.push("<li>" + formatInlineMarkdown(ul[1]) + "</li>");
-        continue;
-      }
-      const ol = trimmed.match(/^\d+[.)]\s+(.+)$/);
-      if (ol) {
-        flushPara();
-        if (listType !== "ol") {
-          closeList();
-          out.push("<ol>");
-          listType = "ol";
+        textBuf.push(line);
+      } else {
+        const closeMatch = line.match(/^\s{0,3}(`{3,}|~{3,})\s*$/);
+        if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+          const id = fencedBlocks.length;
+          fencedBlocks.push({ lang: fenceLang, code: codeBuf.join("\n") });
+          nonFenceSegments.push(tokPrefix + "CB" + id + "END");
+          inFence = false;
+          codeBuf = [];
+          continue;
         }
-        out.push("<li>" + formatInlineMarkdown(ol[1]) + "</li>");
-        continue;
+        codeBuf.push(line);
       }
-      closeList();
-      paraLines.push(line);
     }
-    flushPara();
-    closeList();
-    return out.join("");
+    if (inFence) {
+      const id = fencedBlocks.length;
+      fencedBlocks.push({ lang: fenceLang, code: codeBuf.join("\n") });
+      nonFenceSegments.push(tokPrefix + "CB" + id + "END");
+    } else {
+      flushTextBuf();
+    }
+
+    const codeProtectedText = nonFenceSegments.join("\n");
+
+    // 2. Protect inline code spans (`...`) BEFORE math extraction
+    let afterInlineCode = "";
+    for (let i = 0; i < codeProtectedText.length; i++) {
+      const ch = codeProtectedText[i];
+      if (ch === "\\" && i + 1 < codeProtectedText.length && codeProtectedText[i + 1] === "`") {
+        afterInlineCode += "\\`";
+        i++;
+        continue;
+      }
+      if (ch === "`") {
+        let tickCount = 1;
+        while (i + tickCount < codeProtectedText.length && codeProtectedText[i + tickCount] === "`") {
+          tickCount++;
+        }
+        const closePos = findMatchingBackticks(codeProtectedText, i + tickCount, tickCount);
+        if (closePos !== -1) {
+          let inner = codeProtectedText.slice(i + tickCount, closePos);
+          if (!inner.includes("\n\n")) {
+            inner = inner.replace(/\r?\n/g, " ");
+            if (inner.length >= 2 && inner.startsWith(" ") && inner.endsWith(" ") && inner.trim().length > 0) {
+              inner = inner.slice(1, -1);
+            }
+            const id = inlineCodes.length;
+            inlineCodes.push(inner);
+            afterInlineCode += tokPrefix + "IC" + id + "END";
+            i = closePos + tickCount - 1;
+            continue;
+          }
+        }
+        afterInlineCode += "`".repeat(tickCount);
+        i += tickCount - 1;
+        continue;
+      }
+      afterInlineCode += ch;
+    }
+
+    // 3. Extract math spans ($$...$$, \[...\], \(...\), and currency-guarded $...$)
+    const findClosing = (src, startIdx, delim, allowNewlines) => {
+      for (let k = startIdx; k <= src.length - delim.length; k++) {
+        if (!allowNewlines && src[k] === "\n") return -1;
+        if (src[k] === "\\" && k + 1 < src.length) {
+          if (src[k + 1] === "\\") {
+            k++;
+            continue;
+          }
+          if (delim.startsWith("$") && src[k + 1] === "$") {
+            k++;
+            continue;
+          }
+        }
+        if (src.startsWith(delim, k)) {
+          if (delim === "$" && src[k + 1] === "$") continue;
+          return k;
+        }
+        if (allowNewlines && src[k] === "\n" && src[k + 1] === "\n" && delim === "\\)") {
+          return -1;
+        }
+      }
+      return -1;
+    };
+
+    const findClosingSingleDollar = (src, startIdx) => {
+      if (startIdx >= src.length) return -1;
+      const firstChar = src[startIdx];
+      // Opening $ followed by whitespace or newline is not inline math
+      if (firstChar === " " || firstChar === "\t" || firstChar === "\n" || firstChar === "\r") return -1;
+      for (let k = startIdx; k < src.length; k++) {
+        const c = src[k];
+        if (c === "\n" || c === "\r") return -1;
+        if (c === "\\") {
+          k++;
+          continue;
+        }
+        if (c === "$") {
+          if (k + 1 < src.length && src[k + 1] === "$") return -1;
+          const prevChar = src[k - 1];
+          // Closing $ preceded by whitespace is currency/literal (e.g. "$5 and $10")
+          if (prevChar === " " || prevChar === "\t") return -1;
+          // Closing $ followed immediately by digit is currency range/list (e.g. "$5-$10", "($5) ($10)")
+          if (k + 1 < src.length && src[k + 1] >= "0" && src[k + 1] <= "9") return -1;
+          const inner = src.slice(startIdx, k);
+          if (!inner || !inner.trim()) return -1;
+          return k;
+        }
+      }
+      return -1;
+    };
+
+    let afterMath = "";
+    for (let i = 0; i < afterInlineCode.length; i++) {
+      const ch = afterInlineCode[i];
+      if (ch === "\\" && i + 1 < afterInlineCode.length) {
+        const nxt = afterInlineCode[i + 1];
+        if (nxt === "\\" || nxt === "$") {
+          afterMath += ch + nxt;
+          i++;
+          continue;
+        }
+        if (nxt === "[") {
+          const closeIdx = findClosing(afterInlineCode, i + 2, "\\]", true);
+          if (closeIdx !== -1) {
+            const expr = afterInlineCode.slice(i + 2, closeIdx).trim();
+            if (expr) {
+              const id = mathSpans.length;
+              mathSpans.push({ expr, displayMode: true });
+              afterMath += tokPrefix + "MD" + id + "END";
+              i = closeIdx + 1;
+              continue;
+            }
+          }
+        }
+        if (nxt === "(") {
+          const closeIdx = findClosing(afterInlineCode, i + 2, "\\)", false);
+          if (closeIdx !== -1) {
+            const expr = afterInlineCode.slice(i + 2, closeIdx).trim();
+            if (expr) {
+              const id = mathSpans.length;
+              mathSpans.push({ expr, displayMode: false });
+              afterMath += tokPrefix + "MI" + id + "END";
+              i = closeIdx + 1;
+              continue;
+            }
+          }
+        }
+      }
+
+      if (ch === "$") {
+        if (afterInlineCode[i + 1] === "$") {
+          const closeIdx = findClosing(afterInlineCode, i + 2, "$$", true);
+          if (closeIdx !== -1) {
+            const expr = afterInlineCode.slice(i + 2, closeIdx).trim();
+            if (expr) {
+              const id = mathSpans.length;
+              mathSpans.push({ expr, displayMode: true });
+              afterMath += tokPrefix + "MD" + id + "END";
+              i = closeIdx + 1;
+              continue;
+            }
+          }
+          // Unclosed $$ (e.g. streaming): keep literal
+          afterMath += "$$";
+          i++;
+          continue;
+        }
+        const closeIdx = findClosingSingleDollar(afterInlineCode, i + 1);
+        if (closeIdx !== -1) {
+          const expr = afterInlineCode.slice(i + 1, closeIdx);
+          const id = mathSpans.length;
+          mathSpans.push({ expr, displayMode: false });
+          afterMath += tokPrefix + "MI" + id + "END";
+          i = closeIdx;
+          continue;
+        }
+      }
+
+      afterMath += ch;
+    }
+
+    return {
+      tokPrefix,
+      protectedText: afterMath,
+      fencedBlocks,
+      inlineCodes,
+      mathSpans,
+    };
   }
 
-  function renderMarkdown(rawText) {
+  let cachedMarkedInstance = null;
+  function getMarkedParser() {
+    if (cachedMarkedInstance) return cachedMarkedInstance;
+    const mGlobal = typeof marked !== "undefined" ? marked : null;
+    if (!mGlobal || !mGlobal.Marked) return null;
+    const defaultRenderer = mGlobal.Renderer ? new mGlobal.Renderer() : null;
+    const instance = new mGlobal.Marked({ gfm: true, breaks: true });
+    instance.use({
+      renderer: {
+        link(token) {
+          const inner = this.parser && this.parser.parseInline ? this.parser.parseInline(token.tokens || []) : escapeHtml(token.text || "");
+          const safeHref = sanitizeSafeUrl(token.href);
+          if (!safeHref) return inner;
+          const titleAttr = token.title ? ' title="' + escapeHtml(token.title) + '"' : "";
+          return '<a href="' + escapeHtml(safeHref) + '"' + titleAttr + ' target="_blank" rel="noopener noreferrer">' + inner + "</a>";
+        },
+        image(token) {
+          const safeSrc = sanitizeSafeUrl(token.href);
+          const alt = escapeHtml(token.text || "");
+          if (!safeSrc) return alt;
+          const titleAttr = token.title ? ' title="' + escapeHtml(token.title) + '"' : "";
+          return '<img src="' + escapeHtml(safeSrc) + '" alt="' + alt + '"' + titleAttr + " />";
+        },
+        table(token) {
+          if (defaultRenderer && typeof defaultRenderer.table === "function") {
+            return '<div class="md-table-wrap">' + defaultRenderer.table.call(this, token) + "</div>";
+          }
+          return "";
+        },
+      },
+    });
+    cachedMarkedInstance = instance;
+    return cachedMarkedInstance;
+  }
+
+  const SAFE_HTML_TAGS = new Set([
+    "p", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6",
+    "strong", "b", "em", "i", "del", "s", "code", "pre",
+    "blockquote", "ul", "ol", "li", "input",
+    "table", "thead", "tbody", "tr", "th", "td",
+    "a", "div", "span", "img",
+  ]);
+
+  function fallbackSanitizeHtml(rawHtml) {
+    let html = String(rawHtml || "");
+    html = html.replace(/<(script|style|iframe|object|embed|form|svg|math)\b[\s\S]*?<\/\1>/gi, "");
+    html = html.replace(/<(script|style|iframe|object|embed|form|svg|math)\b[^>]*\/?>/gi, "");
+
+    return html.replace(/<(\/?)([a-zA-Z0-9-]+)([^>]*)>/g, (_, slash, tagRaw, attrsRaw) => {
+      const tag = tagRaw.toLowerCase();
+      if (!SAFE_HTML_TAGS.has(tag)) return "";
+      if (slash) return "</" + tag + ">";
+
+      const attrParts = [];
+      const attrRe = /([a-zA-Z0-9_-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+      let m;
+      let hasSafeImgSrc = false;
+      while ((m = attrRe.exec(attrsRaw || "")) !== null) {
+        const attrName = m[1].toLowerCase();
+        const attrVal = m[2] != null ? m[2] : (m[3] != null ? m[3] : (m[4] != null ? m[4] : ""));
+        if (attrName.startsWith("on") || attrName === "style" || attrName === "srcdoc") continue;
+        if (tag === "a") {
+          if (attrName === "href") {
+            const safe = sanitizeSafeUrl(attrVal);
+            if (safe) attrParts.push('href="' + escapeHtml(safe) + '"');
+          } else if (attrName === "title") {
+            attrParts.push('title="' + escapeHtml(attrVal) + '"');
+          } else if (attrName === "target" && attrVal === "_blank") {
+            attrParts.push('target="_blank"');
+          } else if (attrName === "rel") {
+            attrParts.push('rel="noopener noreferrer"');
+          }
+        } else if (tag === "img") {
+          if (attrName === "src") {
+            const safe = sanitizeSafeUrl(attrVal);
+            if (safe) {
+              hasSafeImgSrc = true;
+              attrParts.push('src="' + escapeHtml(safe) + '"');
+            }
+          } else if (attrName === "alt" || attrName === "title") {
+            attrParts.push(attrName + '="' + escapeHtml(attrVal) + '"');
+          }
+        } else if (tag === "input") {
+          if (attrName === "type" && attrVal.toLowerCase() === "checkbox") {
+            attrParts.push('type="checkbox"');
+          } else if (attrName === "checked" || attrName === "disabled") {
+            attrParts.push(attrName + '=""');
+          }
+        } else if (tag === "div" || tag === "span" || tag === "ul" || tag === "li") {
+          if (attrName === "class" && /^[a-zA-Z0-9 _-]+$/.test(attrVal)) {
+            attrParts.push('class="' + escapeHtml(attrVal) + '"');
+          }
+        } else if (tag === "th" || tag === "td") {
+          if (attrName === "align" && (attrVal === "left" || attrVal === "center" || attrVal === "right")) {
+            attrParts.push('align="' + attrVal + '"');
+          }
+        }
+      }
+      if (tag === "img" && !hasSafeImgSrc) return "";
+      const selfClose = tag === "br" || tag === "hr" || tag === "img" || tag === "input";
+      return "<" + tag + (attrParts.length ? " " + attrParts.join(" ") : "") + (selfClose ? " />" : ">");
+    });
+  }
+
+  function sanitizeMarkdownHtml(rawHtml) {
+    const dp = typeof DOMPurify !== "undefined" ? DOMPurify : null;
+    if (dp && dp.isSupported && typeof dp.sanitize === "function") {
+      return dp.sanitize(rawHtml, {
+        ADD_ATTR: ["target", "rel"],
+        FORBID_TAGS: ["script", "style", "iframe", "object", "embed", "form"],
+        FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover", "onfocus", "onblur"],
+      });
+    }
+    return fallbackSanitizeHtml(rawHtml);
+  }
+
+  function renderKatexFormula(expr, displayMode) {
+    const k = typeof katex !== "undefined" ? katex : null;
+    if (k && typeof k.renderToString === "function") {
+      try {
+        return k.renderToString(expr, {
+          throwOnError: false,
+          displayMode: Boolean(displayMode),
+          trust: false,
+          strict: false,
+        });
+      } catch (_) {}
+    }
+    return displayMode
+      ? '<div class="katex-display"><code>' + escapeHtml(expr) + "</code></div>"
+      : "<code>" + escapeHtml(expr) + "</code>";
+  }
+
+  function renderMarkdown(rawText, codeBlocks) {
     const text = String(rawText == null ? "" : rawText);
     if (!text.trim()) return "";
-    const fenceRe = /```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g;
-    let lastIndex = 0;
+
+    const { tokPrefix, protectedText, fencedBlocks, inlineCodes, mathSpans } = protectCodeAndMath(text);
+
+    const parser = getMarkedParser();
     let html = "";
-    let match;
-    while ((match = fenceRe.exec(text)) !== null) {
-      if (match.index > lastIndex) {
-        html += renderTextBlocks(text.slice(lastIndex, match.index));
-      }
-      const lang = (match[1] || "text").trim();
-      const code = match[2].replace(/\n$/, "");
-      const blockIdx = state.renderedCodeBlocks.length;
-      state.renderedCodeBlocks.push({ lang, code });
-      const canPreview = isPreviewableLang(lang, code);
-      html +=
-        '<div class="code-block">' +
-          '<div class="code-block-header">' +
-            "<span>" + escapeHtml(lang) + "</span>" +
-            '<div class="code-block-actions">' +
-              (canPreview ? '<button class="code-action-btn preview" type="button" data-preview-idx="' + blockIdx + '">预览</button>' : "") +
-              '<button class="code-action-btn copy" type="button" data-copy-idx="' + blockIdx + '">复制</button>' +
-            "</div>" +
-          "</div>" +
-          "<pre><code>" + escapeHtml(code) + "</code></pre>" +
-        "</div>";
-      lastIndex = fenceRe.lastIndex;
+    if (parser && typeof parser.parse === "function") {
+      html = parser.parse(protectedText);
+    } else if (typeof marked !== "undefined" && typeof marked.parse === "function") {
+      html = marked.parse(protectedText, { gfm: true, breaks: true });
+    } else {
+      html = "<p>" + escapeHtml(protectedText).replace(/\r?\n/g, "<br />") + "</p>";
     }
-    if (lastIndex < text.length) {
-      html += renderTextBlocks(text.slice(lastIndex));
-    }
+
+    html = sanitizeMarkdownHtml(html);
+
+    // Restore display math (unwrap enclosing <p>...</p> when sole child)
+    const mdRe = new RegExp("(?:<p>\\s*)?" + tokPrefix + "MD(\\d+)END(?:\\s*</p>)?", "g");
+    html = html.replace(mdRe, (_, idx) => {
+      const item = mathSpans[Number(idx)];
+      return item ? renderKatexFormula(item.expr, true) : "";
+    });
+
+    // Restore inline math
+    const miRe = new RegExp(tokPrefix + "MI(\\d+)END", "g");
+    html = html.replace(miRe, (_, idx) => {
+      const item = mathSpans[Number(idx)];
+      return item ? renderKatexFormula(item.expr, false) : "";
+    });
+
+    // Restore fenced code blocks (unwrap enclosing <p>...</p>)
+    const cbRe = new RegExp("(?:<p>\\s*)?" + tokPrefix + "CB(\\d+)END(?:\\s*</p>)?", "g");
+    html = html.replace(cbRe, (_, idx) => {
+      const blk = fencedBlocks[Number(idx)];
+      return blk ? renderCodeBlockHtml(blk.lang, blk.code, codeBlocks) : "";
+    });
+
+    // Restore inline code spans
+    const icRe = new RegExp(tokPrefix + "IC(\\d+)END", "g");
+    html = html.replace(icRe, (_, idx) => {
+      const code = inlineCodes[Number(idx)];
+      return code != null ? "<code>" + escapeHtml(code) + "</code>" : "";
+    });
+
     return html;
   }
+
+  // ==================== Trace & Message Rendering ====================
 
   function formatDurationSec(ms) {
     if (!ms || ms < 0) return "";
@@ -862,6 +1838,7 @@
     if (trace.length === 0) return "";
 
     const thinkSteps = trace.filter((s) => s.type === "think" && String(s.text || "").trim());
+    const narrationSteps = trace.filter((s) => s.type === "narration" && String(s.text || "").trim());
     const toolSteps = trace.filter((s) => s.type === "tool");
     const isLiveThink = isStreaming && trace.some((s) => s.type === "think" && !s.closed);
     const hasRunningTool = isStreaming && toolSteps.some((t) => t.status === "running");
@@ -883,6 +1860,8 @@
       title = "已调用 " + toolSteps.length + " 个工具";
     } else if (elapsedLabel) {
       title = "已思考 (" + elapsedLabel + ")";
+    } else if (narrationSteps.length > 0) {
+      title = "处理步骤";
     }
 
     const shouldOpen = isStreaming || hasErr || !hasAnswer;
@@ -892,6 +1871,10 @@
         const txt = String(step.text || "").trim();
         if (!txt && !isStreaming) return;
         inner += '<div class="trace-inline-think">' + escapeHtml(txt) + "</div>";
+      } else if (step.type === "narration") {
+        const txt = String(step.text || "").trim();
+        if (!txt) return;
+        inner += '<div class="trace-inline-narration">' + escapeHtml(txt) + "</div>";
       } else if (step.type === "tool") {
         const label = TOOL_LABELS[step.name] || step.name;
         const isRun = step.status === "running";
@@ -949,7 +1932,12 @@
       .trim();
   }
 
+  function getMessageCopyText(msg) {
+    return stripThinkAndToolTags(msg && msg.content);
+  }
+
   function updateTpsReadout() {
+    if (!el.tpsReadout) return;
     if (state.lastTps != null && state.lastTps > 0) {
       el.tpsReadout.textContent = state.lastTps.toFixed(1) + " tok/s";
       el.tpsReadout.classList.remove("hidden");
@@ -959,10 +1947,11 @@
   }
 
   function renderChatView() {
+    if (!el.main || !el.chatMessages) return;
     const sess = getActiveSession();
     const isEmpty = !sess || !Array.isArray(sess.messages) || sess.messages.length === 0;
     el.main.classList.toggle("is-empty", isEmpty);
-    el.chatTitleBar.textContent = sess && !isEmpty ? (sess.title || "新建对话") : "";
+    if (el.chatTitleBar) el.chatTitleBar.textContent = sess && !isEmpty ? (sess.title || "新建对话") : "";
     updateContextMeter();
     updateTpsReadout();
 
@@ -1006,27 +1995,510 @@
     });
 
     el.chatMessages.innerHTML = html;
-    el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
+    if (el.chatScroll) el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
   }
 
-  // ==================== Streaming Chat Request ====================
+  // ==================== Open Responses SSE Turn Processor ====================
 
   function updateSendButtonState() {
-    const active = state.activeSessionId && state.activeStreams.has(state.activeSessionId);
+    if (!el.btnSend || !el.chatInput) return;
+    const active = Boolean(state.activeSessionId && state.activeStreams.has(state.activeSessionId));
     const hasText = el.chatInput.value.trim().length > 0;
     el.btnSend.disabled = !active && !hasText;
-    el.btnSend.querySelector(".icon-send-arrow").classList.toggle("hidden", active);
-    el.btnSend.querySelector(".icon-stop-square").classList.toggle("hidden", !active);
+    const arrow = el.btnSend.querySelector(".icon-send-arrow");
+    const stopSq = el.btnSend.querySelector(".icon-stop-square");
+    if (arrow) arrow.classList.toggle("hidden", active);
+    if (stopSq) stopSq.classList.toggle("hidden", !active);
     el.btnSend.title = active ? "停止" : "发送 (Enter)";
   }
 
+  function safeParseJsonObject(raw) {
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
+    if (typeof raw !== "string") return {};
+    const trimmed = raw.trim();
+    if (!trimmed) return {};
+    try {
+      const parsed = JSON.parse(trimmed);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : { raw: parsed };
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function extractItemQuery(item) {
+    if (!item || typeof item !== "object") return "";
+    if (item.action && typeof item.action.query === "string" && item.action.query.trim()) {
+      return item.action.query.trim();
+    }
+    if (Array.isArray(item.queries) && item.queries.length > 0 && typeof item.queries[0] === "string") {
+      return item.queries[0].trim();
+    }
+    if (typeof item.query === "string") return item.query.trim();
+    return "";
+  }
+
+  function extractReasoningItemText(item) {
+    if (!item || typeof item !== "object") return "";
+    const parts = [];
+    if (Array.isArray(item.content)) {
+      item.content.forEach((c) => {
+        if (c && typeof c.text === "string" && c.text) parts.push(c.text);
+      });
+    }
+    if (parts.length === 0 && Array.isArray(item.summary)) {
+      item.summary.forEach((c) => {
+        if (c && typeof c.text === "string" && c.text) parts.push(c.text);
+      });
+    }
+    if (parts.length === 0 && typeof item.text === "string") parts.push(item.text);
+    return parts.join("");
+  }
+
+  function createResponsesTurnProcessor(assistantMsg, streamStartMs) {
+    let currentThinkStep = null;
+    let activeMessageItemId = null;
+    let lastCompletedResponse = null;
+    let roundCounter = 0;
+    const startMs = streamStartMs || Date.now();
+
+    if (!Array.isArray(assistantMsg.trace)) assistantMsg.trace = [];
+    if (!Array.isArray(assistantMsg.tokens)) assistantMsg.tokens = [];
+
+    const recordTokenTps = (text, exitStep) => {
+      if (text && text.trim()) {
+        assistantMsg.tokens.push({ text, exit_step: exitStep || 1 });
+      }
+      const elapsedSec = Math.max(0.1, (Date.now() - startMs) / 1000);
+      state.lastTps = assistantMsg.tokens.length / elapsedSec;
+    };
+
+    const closeOpenThink = () => {
+      if (currentThinkStep && !currentThinkStep.closed) {
+        currentThinkStep.closed = true;
+      }
+      currentThinkStep = null;
+      if (assistantMsg.thinkStartedAt && !assistantMsg.thinkElapsedMs) {
+        assistantMsg.thinkElapsedMs = Date.now() - assistantMsg.thinkStartedAt;
+      }
+    };
+
+    const ensureOpenThink = (itemId) => {
+      if (currentThinkStep && !currentThinkStep.closed && (!itemId || !currentThinkStep.item_id || currentThinkStep.item_id === itemId)) {
+        if (itemId && !currentThinkStep.item_id) currentThinkStep.item_id = itemId;
+        return currentThinkStep;
+      }
+      closeOpenThink();
+      if (!assistantMsg.thinkStartedAt) assistantMsg.thinkStartedAt = Date.now();
+      currentThinkStep = {
+        type: "think",
+        round: roundCounter,
+        item_id: itemId || undefined,
+        text: "",
+        closed: false,
+      };
+      assistantMsg.trace.push(currentThinkStep);
+      return currentThinkStep;
+    };
+
+    const demoteMessageToNarration = () => {
+      const prior = String(assistantMsg.content || "").trim();
+      if (prior) {
+        assistantMsg.trace.push({
+          type: "narration",
+          round: roundCounter,
+          text: prior,
+        });
+      }
+      assistantMsg.content = "";
+    };
+
+    const findToolStep = (itemId, callId, name) => {
+      for (let i = assistantMsg.trace.length - 1; i >= 0; i--) {
+        const s = assistantMsg.trace[i];
+        if (!s || s.type !== "tool") continue;
+        if (itemId && s.item_id === itemId) return s;
+        if (callId && s.call_id === callId) return s;
+      }
+      if (name) {
+        for (let i = assistantMsg.trace.length - 1; i >= 0; i--) {
+          const s = assistantMsg.trace[i];
+          if (s && s.type === "tool" && s.name === name && s.status === "running") return s;
+        }
+      }
+      return null;
+    };
+
+    const upsertToolStep = (itemId, callId, name, patch) => {
+      let step = findToolStep(itemId, callId, name);
+      if (!step) {
+        step = {
+          type: "tool",
+          round: roundCounter,
+          item_id: itemId || undefined,
+          call_id: callId || itemId || undefined,
+          name: name || "tool",
+          arguments: {},
+          _rawArgs: "",
+          status: "running",
+        };
+        assistantMsg.trace.push(step);
+      }
+      if (patch && typeof patch === "object") {
+        Object.assign(step, patch);
+      }
+      return step;
+    };
+
+    const handleEvent = (eventTypeOrObj, maybePayload) => {
+      const ev = maybePayload && typeof maybePayload === "object"
+        ? maybePayload
+        : (eventTypeOrObj && typeof eventTypeOrObj === "object" ? eventTypeOrObj : null);
+      if (!ev) return;
+      const evType = typeof eventTypeOrObj === "string" && eventTypeOrObj
+        ? eventTypeOrObj
+        : String(ev.type || "");
+
+      if (evType === "response.created" || evType === "response.in_progress") {
+        return;
+      }
+
+      if (evType === "response.output_item.added") {
+        const item = ev.item || {};
+        if (item.type === "reasoning") {
+          ensureOpenThink(item.id);
+        } else if (item.type === "message") {
+          if (activeMessageItemId !== null && activeMessageItemId !== item.id) {
+            demoteMessageToNarration();
+            roundCounter++;
+          } else if (String(assistantMsg.content || "").trim() && activeMessageItemId === null) {
+            demoteMessageToNarration();
+          }
+          activeMessageItemId = item.id || "msg";
+        } else if (item.type === "web_search_call") {
+          closeOpenThink();
+          demoteMessageToNarration();
+          activeMessageItemId = null;
+          roundCounter++;
+          const q = extractItemQuery(item);
+          upsertToolStep(item.id, item.id, "web_search", {
+            source: "server",
+            arguments: q ? { query: q } : {},
+            status: item.status === "failed" ? "error" : (item.status === "completed" ? "ok" : "running"),
+          });
+        } else if (item.type === "function_call") {
+          closeOpenThink();
+          demoteMessageToNarration();
+          activeMessageItemId = null;
+          roundCounter++;
+          const rawArgs = typeof item.arguments === "string" ? item.arguments : "";
+          const parsedArgs = rawArgs ? safeParseJsonObject(rawArgs) : (item.arguments && typeof item.arguments === "object" ? item.arguments : {});
+          upsertToolStep(item.id, item.call_id || item.id, item.name || "tool", {
+            source: isClientToolName(item.name) ? "local" : "server",
+            arguments: parsedArgs,
+            _rawArgs: rawArgs,
+            status: "running",
+          });
+        }
+        return;
+      }
+
+      if (evType === "response.reasoning_text.delta" || evType === "response.reasoning_summary_text.delta") {
+        const d = String(ev.delta || "");
+        const step = ensureOpenThink(ev.item_id);
+        step.text += d;
+        recordTokenTps(d, ev.exit_step);
+        return;
+      }
+
+      if (evType === "response.reasoning_text.done" || evType === "response.reasoning_summary_text.done") {
+        const step = ensureOpenThink(ev.item_id);
+        if (!step.text && typeof ev.text === "string" && ev.text) {
+          step.text = ev.text;
+        }
+        closeOpenThink();
+        return;
+      }
+
+      if (evType === "response.output_text.delta") {
+        closeOpenThink();
+        if (ev.item_id && activeMessageItemId && ev.item_id !== activeMessageItemId) {
+          demoteMessageToNarration();
+          activeMessageItemId = ev.item_id;
+          roundCounter++;
+        } else if (ev.item_id && !activeMessageItemId) {
+          activeMessageItemId = ev.item_id;
+        }
+        const d = String(ev.delta || "");
+        assistantMsg.content += d;
+        recordTokenTps(d, ev.exit_step);
+        return;
+      }
+
+      if (evType === "response.output_text.done") {
+        closeOpenThink();
+        if (typeof ev.text === "string" && ev.text && !assistantMsg.content) {
+          assistantMsg.content = ev.text;
+        }
+        return;
+      }
+
+      if (evType === "response.web_search_call.in_progress" || evType === "response.web_search_call.searching") {
+        closeOpenThink();
+        upsertToolStep(ev.item_id, ev.item_id, "web_search", {
+          source: "server",
+          status: "running",
+        });
+        return;
+      }
+
+      if (evType === "response.web_search_call.completed") {
+        upsertToolStep(ev.item_id, ev.item_id, "web_search", {
+          source: "server",
+          status: "ok",
+        });
+        return;
+      }
+
+      if (evType === "response.function_call_arguments.delta") {
+        const step = upsertToolStep(ev.item_id, ev.call_id, ev.name || "tool", {});
+        step._rawArgs = String(step._rawArgs || "") + String(ev.delta || "");
+        const parsed = safeParseJsonObject(step._rawArgs);
+        if (Object.keys(parsed).length > 0) step.arguments = parsed;
+        return;
+      }
+
+      if (evType === "response.function_call_arguments.done") {
+        const step = upsertToolStep(ev.item_id, ev.call_id, ev.name || "tool", {});
+        if (typeof ev.arguments === "string") step._rawArgs = ev.arguments;
+        step.arguments = safeParseJsonObject(step._rawArgs || ev.arguments);
+        return;
+      }
+
+      if (evType === "response.output_item.done") {
+        const item = ev.item || {};
+        if (item.type === "reasoning") {
+          const step = ensureOpenThink(item.id);
+          if (!step.text) {
+            const txt = extractReasoningItemText(item);
+            if (txt) step.text = txt;
+          }
+          closeOpenThink();
+        } else if (item.type === "web_search_call") {
+          const q = extractItemQuery(item);
+          const isFailed = item.status === "failed" || item.ok === false;
+          const patch = {
+            source: "server",
+            status: isFailed ? "error" : "ok",
+          };
+          if (q) patch.arguments = { query: q };
+          if (item.results !== undefined) {
+            patch.result = { source: item.source || "", results: item.results };
+          } else if (item.error) {
+            patch.result = { error: item.error };
+          }
+          if (typeof item.duration_ms === "number") patch.duration_ms = item.duration_ms;
+          upsertToolStep(item.id, item.id, "web_search", patch);
+        } else if (item.type === "function_call") {
+          const rawArgs = typeof item.arguments === "string" ? item.arguments : "";
+          const parsedArgs = rawArgs ? safeParseJsonObject(rawArgs) : (item.arguments && typeof item.arguments === "object" ? item.arguments : {});
+          upsertToolStep(item.id, item.call_id || item.id, item.name || "tool", {
+            source: isClientToolName(item.name) ? "local" : "server",
+            arguments: parsedArgs,
+            _rawArgs: rawArgs,
+          });
+        } else if (item.type === "message") {
+          if (activeMessageItemId === null || activeMessageItemId === item.id) {
+            const parts = Array.isArray(item.content) ? item.content : [];
+            const msgTxt = parts.map((p) => (p && typeof p.text === "string" ? p.text : "")).join("");
+            if (msgTxt && !assistantMsg.content) assistantMsg.content = msgTxt;
+          }
+        }
+        return;
+      }
+
+      if (evType === "response.completed") {
+        closeOpenThink();
+        const resp = ev.response || ev;
+        lastCompletedResponse = resp;
+        const outputArr = Array.isArray(resp.output) ? resp.output : [];
+
+        // If the completed step ended with tool calls and no trailing message, demote any pre-tool message text
+        let lastToolIdx = -1;
+        let lastMsgIdx = -1;
+        outputArr.forEach((it, idx) => {
+          if (!it) return;
+          if (it.type === "function_call" || it.type === "web_search_call") lastToolIdx = idx;
+          if (it.type === "message") lastMsgIdx = idx;
+        });
+        if (lastToolIdx > lastMsgIdx) {
+          demoteMessageToNarration();
+        } else if (typeof resp.output_text === "string" && resp.output_text.trim()) {
+          assistantMsg.content = resp.output_text;
+        }
+
+        const usage = resp.usage || {};
+        const outTok = Number(usage.output_tokens || usage.completion_tokens || 0);
+        const tm = resp.tinkmind || {};
+        const latMs = Number(tm.latency_ms || 0) || Math.max(1, Date.now() - startMs);
+        if (outTok > 0 && latMs > 0) {
+          state.lastTps = outTok / (latMs / 1000);
+        }
+        assistantMsg.meta = {
+          latency_ms: latMs,
+          output_tokens: outTok || undefined,
+          avg_exit_steps: tm.avg_exit_steps,
+        };
+        return;
+      }
+
+      if (evType === "response.failed") {
+        closeOpenThink();
+        assistantMsg.error = true;
+        const errObj = (ev.response && ev.response.error) || ev.error || {};
+        const errMsg = typeof errObj === "string" ? errObj : (errObj.message || "请求失败");
+        assistantMsg.content += (assistantMsg.content ? "\n\n" : "") + "**错误**：" + errMsg;
+      }
+    };
+
+    const getLastResponse = () => lastCompletedResponse;
+    const resetTurnForNextStep = () => {
+      closeOpenThink();
+      demoteMessageToNarration();
+      activeMessageItemId = null;
+      lastCompletedResponse = null;
+    };
+
+    return {
+      handleEvent,
+      getLastResponse,
+      resetTurnForNextStep,
+      findToolStep,
+    };
+  }
+
+  // ==================== Send Message & Client Agent Tool Loop ====================
+
+  function buildInitialWorkingInput(sess, userText) {
+    const items = [];
+    (sess.messages || []).forEach((m) => {
+      if (!m || m.pending || m.error) return;
+      const content = m.role === "assistant" ? stripThinkAndToolTags(m.content) : String(m.content || "");
+      if (!content.trim()) return;
+      items.push({
+        type: "message",
+        role: m.role === "assistant" ? "assistant" : "user",
+        content,
+      });
+    });
+    items.push({
+      type: "message",
+      role: "user",
+      content: userText,
+    });
+    return items;
+  }
+
+  function formatOfflineLocalToolMessage(assistantMsg, toolName, args, resultObj) {
+    const execRes = executeClientTool(toolName, args);
+    assistantMsg.trace.push({
+      type: "tool",
+      round: 0,
+      call_id: "local_" + Date.now().toString(36),
+      name: toolName,
+      source: "local",
+      arguments: execRes.arguments,
+      result: execRes.result,
+      status: execRes.ok ? "ok" : "error",
+      duration_ms: execRes.duration_ms,
+    });
+    if (execRes.ok) {
+      if (toolName === "calculator") {
+        assistantMsg.content = "`" + execRes.result.expression + "` = **" + execRes.result.result + "**";
+      } else {
+        assistantMsg.content = "当前时间：**" + execRes.result.datetime + "**（" + execRes.result.timezone + " · " + execRes.result.weekday + "）";
+      }
+    } else {
+      assistantMsg.error = true;
+      assistantMsg.content = "**错误**：" + (execRes.result && execRes.result.error ? execRes.result.error : "本地工具执行失败");
+    }
+    if (resultObj) Object.assign(resultObj, execRes);
+  }
+
+  async function readResponsesSseStream(res, processor, onFrame) {
+    const ctype = (res.headers && res.headers.get ? String(res.headers.get("content-type") || "") : "").toLowerCase();
+    if (ctype.includes("application/json")) {
+      const jsonResp = await res.json();
+      if (jsonResp && jsonResp.error) {
+        processor.handleEvent("response.failed", { type: "response.failed", error: jsonResp.error });
+      } else {
+        processor.handleEvent("response.completed", { type: "response.completed", response: jsonResp });
+      }
+      if (onFrame) onFrame();
+      return;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let curEvent = "";
+    let dataLines = [];
+
+    const flushBlock = () => {
+      if (dataLines.length === 0) {
+        curEvent = "";
+        return;
+      }
+      const rawData = dataLines.join("\n").trim();
+      const evName = curEvent;
+      curEvent = "";
+      dataLines = [];
+      if (!rawData || rawData === "[DONE]") return;
+      try {
+        const parsed = JSON.parse(rawData);
+        processor.handleEvent(evName || (parsed && parsed.type) || "", parsed);
+        if (onFrame) onFrame();
+      } catch (_) {}
+    };
+
+    const processLines = (lines) => {
+      for (let i = 0; i < lines.length; i++) {
+        const rawLine = lines[i];
+        const line = rawLine.replace(/\r$/, "");
+        if (line === "") {
+          flushBlock();
+          continue;
+        }
+        if (line.startsWith(":")) continue;
+        if (line.startsWith("event:")) {
+          curEvent = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      processLines(lines);
+    }
+    if (buffer) {
+      processLines([buffer, ""]);
+    } else {
+      flushBlock();
+    }
+  }
+
   async function sendMessage(overrideText) {
-    const text = String(overrideText != null ? overrideText : el.chatInput.value).trim();
+    const text = String(overrideText != null ? overrideText : (el.chatInput ? el.chatInput.value : "")).trim();
     if (!text) return;
 
     if (text === "/compact") {
       closeAllPopovers(null);
-      if (overrideText == null) {
+      if (overrideText == null && el.chatInput) {
         el.chatInput.value = "";
         el.chatInput.style.height = "auto";
         updateSendButtonState();
@@ -1039,25 +2511,18 @@
     const sess = ensureActiveSession(text);
     if (state.activeStreams.has(sess.id)) return;
 
-    // Auto-compact at >= 90% of selected model's context_length
+    // Compact context if usage >= 90% of selected model's context window
     const preStats = estimateSessionTokens(true);
-    if (preStats.ratio >= AUTO_COMPACT_RATIO && sess.messages.length >= 3) {
+    if (preStats.ratio >= COMPACT_TRIGGER_RATIO && sess.messages.length >= 3) {
       await compactActiveSession(true);
     }
 
-    if (overrideText == null) {
+    if (overrideText == null && el.chatInput) {
       el.chatInput.value = "";
       el.chatInput.style.height = "auto";
     }
 
-    const apiMessages = sess.messages
-      .filter((m) => m && !m.pending && !m.error)
-      .map((m) => ({
-        role: m.role,
-        content: m.role === "assistant" ? stripThinkAndToolTags(m.content) : m.content,
-      }))
-      .filter((m) => m.content);
-    apiMessages.push({ role: "user", content: text });
+    const workingInput = buildInitialWorkingInput(sess, text);
 
     sess.messages.push({ role: "user", content: text, timestamp: Date.now() });
     const assistantMsg = {
@@ -1089,154 +2554,132 @@
     }, 300);
 
     const stop = currentEffortStop();
-    const payload = {
-      model: getSelectedModel().id,
-      messages: apiMessages,
-      enable_thinking: true,
-      enable_tools: state.enableTools,
-      reasoning_effort: stop.key,
-    };
+    const toolsPayload = buildClientToolsPayload();
+    const processor = createResponsesTurnProcessor(assistantMsg, streamStart);
+    let prevBatchSignature = "";
 
     try {
-      const res = await fetch("/api/agent/chat/stream", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: abortController.signal,
-      });
-      if (!res.ok) {
-        throw new Error("HTTP " + res.status);
-      }
+      for (let round = 0; round < MAX_CLIENT_TOOL_ROUNDS; round++) {
+        if (abortController.signal.aborted) break;
 
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let buffer = "";
-      let inThink = false;
-      let currentThinkStep = null;
-      let thinkScanBuf = "";
+        const payload = {
+          model: getSelectedModel().id,
+          input: workingInput,
+          reasoning: { effort: stop.key },
+          enable_thinking: true,
+          stream: true,
+        };
+        if (toolsPayload) {
+          payload.tools = toolsPayload;
+        }
 
-      const processThinkChunk = (chunk) => {
-        thinkScanBuf += chunk;
-        while (thinkScanBuf.length > 0) {
-          if (!inThink) {
-            const openIdx = thinkScanBuf.indexOf("<think>");
-            if (openIdx !== -1) {
-              thinkScanBuf = thinkScanBuf.slice(openIdx + 7);
-              inThink = true;
-              if (!assistantMsg.thinkStartedAt) assistantMsg.thinkStartedAt = Date.now();
-              currentThinkStep = { type: "think", text: "", closed: false };
-              assistantMsg.trace.push(currentThinkStep);
-              continue;
+        const res = await fetch("/v1/responses", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: abortController.signal,
+        });
+
+        if (!res.ok) {
+          if (res.status === 503) {
+            if (text.startsWith("/calc ")) {
+              formatOfflineLocalToolMessage(assistantMsg, "calculator", { expression: text.slice(6).trim() });
+              break;
             }
-            const lastLt = thinkScanBuf.lastIndexOf("<");
-            if (lastLt !== -1 && "<think>".startsWith(thinkScanBuf.slice(lastLt))) {
-              thinkScanBuf = thinkScanBuf.slice(lastLt);
-            } else {
-              thinkScanBuf = "";
+            if (text === "/time" || text.startsWith("/time ")) {
+              formatOfflineLocalToolMessage(assistantMsg, "get_current_time", { timezone: text.slice(5).trim() });
+              break;
             }
-            break;
-          } else {
-            const closeIdx = thinkScanBuf.indexOf("</think>");
-            if (closeIdx !== -1) {
-              if (currentThinkStep) {
-                currentThinkStep.text += thinkScanBuf.slice(0, closeIdx);
-                currentThinkStep.closed = true;
-              }
-              thinkScanBuf = thinkScanBuf.slice(closeIdx + 8);
-              inThink = false;
-              if (assistantMsg.thinkStartedAt && !assistantMsg.thinkElapsedMs) {
-                assistantMsg.thinkElapsedMs = Date.now() - assistantMsg.thinkStartedAt;
-              }
-              continue;
-            }
-            const lastLt = thinkScanBuf.lastIndexOf("<");
-            if (lastLt !== -1 && "</think>".startsWith(thinkScanBuf.slice(lastLt))) {
-              if (currentThinkStep) currentThinkStep.text += thinkScanBuf.slice(0, lastLt);
-              thinkScanBuf = thinkScanBuf.slice(lastLt);
-            } else {
-              if (currentThinkStep) currentThinkStep.text += thinkScanBuf;
-              thinkScanBuf = "";
-            }
+            assistantMsg.error = true;
+            assistantMsg.content = "当前暂无可用模型，请稍后重试。";
             break;
           }
-        }
-      };
-
-      const handleEvent = (ev) => {
-        if (!ev || typeof ev !== "object") return;
-        if (ev.type === "delta") {
-          const d = String(ev.delta || "");
-          assistantMsg.content += d;
-          if (d.trim()) {
-            assistantMsg.tokens.push({ text: d, exit_step: ev.exit_step || 1 });
-          }
-          const elapsedSec = Math.max(0.1, (Date.now() - streamStart) / 1000);
-          state.lastTps = assistantMsg.tokens.length / elapsedSec;
-          processThinkChunk(d);
-        } else if (ev.type === "tool_call") {
-          assistantMsg.trace.push({
-            type: "tool",
-            call_id: ev.call_id,
-            name: ev.name,
-            arguments: ev.arguments || {},
-            status: "running",
-          });
-        } else if (ev.type === "tool_result") {
-          const item = assistantMsg.trace.find((s) => s.type === "tool" && s.call_id === ev.call_id)
-            || assistantMsg.trace.slice().reverse().find((s) => s.type === "tool" && s.name === ev.name);
-          if (item) {
-            item.status = ev.ok ? "ok" : "error";
-            item.result = ev.result;
-            item.duration_ms = ev.duration_ms;
-          }
-        } else if (ev.type === "done") {
-          if (inThink && thinkScanBuf && currentThinkStep) {
-            currentThinkStep.text += thinkScanBuf;
-            thinkScanBuf = "";
-          }
-          if (ev.raw_text && !assistantMsg.content) assistantMsg.content = ev.raw_text;
-          if (currentThinkStep && !currentThinkStep.closed) currentThinkStep.closed = true;
-          inThink = false;
-          thinkScanBuf = "";
-          if (assistantMsg.thinkStartedAt && !assistantMsg.thinkElapsedMs) {
-            assistantMsg.thinkElapsedMs = Date.now() - assistantMsg.thinkStartedAt;
-          }
-          if (ev.completion_tokens && ev.latency_ms > 0) {
-            state.lastTps = ev.completion_tokens / (ev.latency_ms / 1000);
-          }
-          assistantMsg.meta = {
-            mode: ev.mode,
-            avg_exit_steps: ev.avg_exit_steps,
-            latency_ms: ev.latency_ms,
-            completion_tokens: ev.completion_tokens,
-          };
-        } else if (ev.type === "error") {
-          assistantMsg.error = true;
-          assistantMsg.content += "\n\n**错误**：" + (ev.error || "未知错误");
-        }
-        if (state.activeSessionId === sess.id) renderChatView();
-      };
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split(/\r?\n/);
-        buffer = lines.pop() || "";
-        for (let i = 0; i < lines.length; i++) {
-          const line = lines[i].trim();
-          if (!line.startsWith("data:")) continue;
-          const jsonStr = line.slice(5).trim();
-          if (!jsonStr || jsonStr === "[DONE]") continue;
+          let errMsg = "HTTP " + res.status;
           try {
-            handleEvent(JSON.parse(jsonStr));
+            const errBody = await res.json();
+            const d = errBody && errBody.error;
+            if (d) errMsg = typeof d === "string" ? d : (d.message || errMsg);
           } catch (_) {}
+          throw new Error(errMsg);
         }
+
+        await readResponsesSseStream(res, processor, () => {
+          if (state.activeSessionId === sess.id) renderChatView();
+        });
+
+        const completedResp = processor.getLastResponse();
+        if (!completedResp || !Array.isArray(completedResp.output)) break;
+
+        const clientCalls = completedResp.output.filter(
+          (it) => it && it.type === "function_call" && it.name
+        );
+        if (clientCalls.length === 0) {
+          break;
+        }
+
+        const batchSig = clientCalls
+          .map((fc) => String(fc.name) + ":" + (typeof fc.arguments === "string" ? fc.arguments : JSON.stringify(fc.arguments || {})))
+          .join("|");
+        if (batchSig && batchSig === prevBatchSignature) {
+          assistantMsg.content = (assistantMsg.content ? assistantMsg.content + "\n\n" : "") + "检测到重复工具调用，已停止继续执行。";
+          break;
+        }
+        prevBatchSignature = batchSig;
+
+        // Preserve reasoning + web_search_call + function_call items in chronological order
+        completedResp.output.forEach((outItem) => {
+          if (outItem && typeof outItem === "object") {
+            workingInput.push(outItem);
+          }
+        });
+
+        // Execute each client-side tool locally and append function_call_output
+        for (let c = 0; c < clientCalls.length; c++) {
+          const fc = clientCalls[c];
+          const execRes = executeClientTool(fc.name, fc.arguments);
+          const traceStep = processor.findToolStep(fc.id, fc.call_id, fc.name);
+          if (traceStep) {
+            traceStep.source = "local";
+            traceStep.arguments = execRes.arguments;
+            traceStep.result = execRes.result;
+            traceStep.status = execRes.ok ? "ok" : "error";
+            traceStep.duration_ms = execRes.duration_ms;
+          } else {
+            assistantMsg.trace.push({
+              type: "tool",
+              round,
+              item_id: fc.id,
+              call_id: fc.call_id || fc.id,
+              name: fc.name,
+              source: "local",
+              arguments: execRes.arguments,
+              result: execRes.result,
+              status: execRes.ok ? "ok" : "error",
+              duration_ms: execRes.duration_ms,
+            });
+          }
+
+          workingInput.push({
+            type: "function_call_output",
+            call_id: fc.call_id || fc.id,
+            output: JSON.stringify(execRes.result || {}),
+          });
+        }
+
+        if (state.activeSessionId === sess.id) renderChatView();
+        processor.resetTurnForNextStep();
       }
     } catch (err) {
       if (err && err.name !== "AbortError") {
-        assistantMsg.error = true;
-        assistantMsg.content += "\n\n**连接中断**：" + (err.message || String(err));
+        if (text.startsWith("/calc ")) {
+          formatOfflineLocalToolMessage(assistantMsg, "calculator", { expression: text.slice(6).trim() });
+        } else if (text === "/time" || text.startsWith("/time ")) {
+          formatOfflineLocalToolMessage(assistantMsg, "get_current_time", { timezone: text.slice(5).trim() });
+        } else {
+          assistantMsg.error = true;
+          const msg = err.message || String(err);
+          assistantMsg.content += (assistantMsg.content ? "\n\n" : "") + "**连接中断**：" + msg;
+        }
       }
     } finally {
       assistantMsg.pending = false;
@@ -1259,266 +2702,343 @@
   // ==================== Health & Tools Modal ====================
 
   async function refreshHealth() {
+    state.lastHealthFetchAt = Date.now();
     try {
       const h = await apiJson("/api/health");
-      state.health = h;
-      if (Array.isArray(h.models) && h.models.length > 0) {
-        state.models = h.models;
-        if (!state.models.some((m) => m.id === state.selectedModelId)) {
-          state.selectedModelId = state.models[0].id;
-        }
+      state.health = h || {};
+      state.models = Array.isArray(h && h.models) ? h.models : [];
+      if (state.models.length > 0 && !state.models.some((m) => m.id === state.selectedModelId)) {
+        state.selectedModelId = state.models[0].id;
+        savePrefs();
       }
       syncToolbarAndEffortUI();
     } catch (_) {}
   }
 
+  function buildMergedToolsList(serverTools) {
+    const byName = new Map();
+    LOCAL_TOOL_META.forEach((lt) => {
+      byName.set(String(lt.name).toLowerCase(), { ...lt });
+    });
+    (Array.isArray(serverTools) ? serverTools : []).forEach((st) => {
+      if (!st || !st.enabled || !st.name) return;
+      const key = String(st.name).toLowerCase();
+      if (byName.has(key)) return;
+      byName.set(key, {
+        name: st.name,
+        label: st.label || TOOL_LABELS[st.name] || st.name,
+        description: st.description || "",
+        enabled: true,
+        scope: "服务端执行",
+      });
+    });
+    return Array.from(byName.values());
+  }
+
   async function loadSandboxTools() {
+    let serverTools = [];
     try {
       const data = await apiJson("/api/sandbox/tools");
-      state.sandboxTools = Array.isArray(data && data.tools) ? data.tools : [];
-      const enabled = state.sandboxTools.filter((t) => t.enabled);
-      el.toolsInfoList.innerHTML = enabled
-        .map((t) =>
-          '<div class="tool-info-row">' +
-            '<span class="tool-info-icon">' + escapeHtml(TOOL_ICONS[t.name] || "⚙") + "</span>" +
-            '<div class="tool-info-meta">' +
-              '<div class="tool-info-name">' + escapeHtml(t.label || t.name) + "</div>" +
-              '<div class="tool-info-desc">' + escapeHtml(t.description || "") + "</div>" +
+      serverTools = Array.isArray(data && data.tools) ? data.tools : [];
+      state.sandboxTools = serverTools;
+    } catch (_) {
+      serverTools = [
+        { name: "web_search", label: "联网搜索", description: "实时联网检索新闻、百科与公开事实", enabled: true },
+      ];
+    }
+
+    if (!el.toolsInfoList) return;
+    const merged = buildMergedToolsList(serverTools);
+    el.toolsInfoList.innerHTML = merged
+      .map((t) =>
+        '<div class="tool-info-row">' +
+          '<span class="tool-info-icon">' + escapeHtml(TOOL_ICONS[t.name] || "⚙") + "</span>" +
+          '<div class="tool-info-meta">' +
+            '<div class="tool-info-head">' +
+              '<span class="tool-info-name">' + escapeHtml(t.label || t.name) + "</span>" +
+              '<span class="tool-info-scope">' + escapeHtml(t.scope || "服务端执行") + "</span>" +
             "</div>" +
-          "</div>"
-        )
-        .join("");
-    } catch (_) {}
+            '<div class="tool-info-desc">' + escapeHtml(t.description || "") + "</div>" +
+          "</div>" +
+        "</div>"
+      )
+      .join("");
   }
 
   // ==================== Event Bindings ====================
 
   function bindEvents() {
-    el.btnSidebarCollapse.addEventListener("click", () => {
-      state.sidebarCollapsed = true;
-      applySidebarState();
-    });
-    el.btnSidebarExpand.addEventListener("click", () => {
-      state.sidebarCollapsed = false;
-      applySidebarState();
-    });
-    el.btnSearchToggle.addEventListener("click", () => {
-      el.searchWrap.classList.toggle("hidden");
-      if (!el.searchWrap.classList.contains("hidden")) el.searchInput.focus();
-    });
-    el.searchInput.addEventListener("input", () => {
-      state.searchQuery = el.searchInput.value;
-      renderHistoryList();
-    });
+    if (el.btnSidebarCollapse) {
+      el.btnSidebarCollapse.addEventListener("click", () => {
+        state.sidebarCollapsed = true;
+        applySidebarState();
+      });
+    }
+    if (el.btnSidebarExpand) {
+      el.btnSidebarExpand.addEventListener("click", () => {
+        state.sidebarCollapsed = false;
+        applySidebarState();
+      });
+    }
+    if (el.btnSearchToggle && el.searchWrap) {
+      el.btnSearchToggle.addEventListener("click", () => {
+        el.searchWrap.classList.toggle("hidden");
+        if (!el.searchWrap.classList.contains("hidden") && el.searchInput) el.searchInput.focus();
+      });
+    }
+    if (el.searchInput) {
+      el.searchInput.addEventListener("input", () => {
+        state.searchQuery = el.searchInput.value;
+        renderHistoryList();
+      });
+    }
 
     const startNewChat = () => {
       state.activeSessionId = null;
       closeAllPopovers(null);
       renderHistoryList();
       renderChatView();
-      el.chatInput.focus();
+      if (el.chatInput) el.chatInput.focus();
     };
-    el.btnNewChat.addEventListener("click", startNewChat);
-    el.brandHome.addEventListener("click", startNewChat);
+    if (el.btnNewChat) el.btnNewChat.addEventListener("click", startNewChat);
+    if (el.brandHome) el.brandHome.addEventListener("click", startNewChat);
 
-    el.historyList.addEventListener("click", (e) => {
-      const actionBtn = e.target.closest("[data-action]");
-      if (actionBtn) {
+    if (el.historyList) {
+      el.historyList.addEventListener("click", (e) => {
+        const actionBtn = e.target.closest("[data-action]");
+        if (actionBtn) {
+          e.stopPropagation();
+          const sid = actionBtn.dataset.sid;
+          if (actionBtn.dataset.action === "delete") deleteSession(sid);
+          else if (actionBtn.dataset.action === "rename") renameSession(sid);
+          return;
+        }
+        const item = e.target.closest("[data-sid]");
+        if (item) {
+          state.activeSessionId = item.dataset.sid;
+          renderHistoryList();
+          renderChatView();
+          updateSendButtonState();
+        }
+      });
+    }
+
+    if (el.btnPrefsToggle) {
+      el.btnPrefsToggle.addEventListener("click", (e) => {
         e.stopPropagation();
-        const sid = actionBtn.dataset.sid;
-        if (actionBtn.dataset.action === "delete") deleteSession(sid);
-        else if (actionBtn.dataset.action === "rename") renameSession(sid);
-        return;
-      }
-      const item = e.target.closest("[data-sid]");
-      if (item) {
-        state.activeSessionId = item.dataset.sid;
-        renderHistoryList();
-        renderChatView();
-        updateSendButtonState();
-      }
-    });
-
-    // Popovers & Tools Modal
-    el.btnPrefsToggle.addEventListener("click", (e) => {
-      e.stopPropagation();
-      togglePopover(el.prefsPopover, el.btnPrefsToggle);
-    });
-    el.btnToolsModal.addEventListener("click", () => {
-      closeAllPopovers(null);
-      loadSandboxTools();
-      el.toolsModal.classList.remove("hidden");
-    });
-    el.btnCloseToolsModal.addEventListener("click", () => el.toolsModal.classList.add("hidden"));
-    el.toolsModal.addEventListener("click", (e) => {
-      if (e.target === el.toolsModal) el.toolsModal.classList.add("hidden");
-    });
-
-    el.btnCloseRenameModal.addEventListener("click", closeRenameModal);
-    el.btnRenameCancel.addEventListener("click", closeRenameModal);
-    el.btnRenameSave.addEventListener("click", commitRenameSession);
-    el.renameModal.addEventListener("click", (e) => {
-      if (e.target === el.renameModal) closeRenameModal();
-    });
-    el.renameModalInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.isComposing) {
-        e.preventDefault();
-        commitRenameSession();
-      }
-    });
-
-    el.btnEffortTrigger.addEventListener("click", (e) => {
-      e.stopPropagation();
-      togglePopover(el.effortPopover, el.btnEffortTrigger);
-    });
-    el.btnVialTrigger.addEventListener("click", (e) => {
-      e.stopPropagation();
-      updateContextMeter();
-      togglePopover(el.vialPopover, el.btnVialTrigger);
-    });
-
-    document.addEventListener("click", (e) => {
-      if (!e.target.closest(".optical-popover")) {
+        togglePopover(el.prefsPopover, el.btnPrefsToggle);
+      });
+    }
+    if (el.btnToolsModal && el.toolsModal) {
+      el.btnToolsModal.addEventListener("click", () => {
         closeAllPopovers(null);
-      }
-    });
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") {
-        closeAllPopovers(null);
-        el.toolsModal.classList.add("hidden");
-        closeRenameModal();
-      }
-    });
+        loadSandboxTools();
+        el.toolsModal.classList.remove("hidden");
+      });
+    }
+    if (el.btnCloseToolsModal && el.toolsModal) {
+      el.btnCloseToolsModal.addEventListener("click", () => el.toolsModal.classList.add("hidden"));
+      el.toolsModal.addEventListener("click", (e) => {
+        if (e.target === el.toolsModal) el.toolsModal.classList.add("hidden");
+      });
+    }
 
-    // Theme & Preferences
-    document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
-      btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
-    });
+    if (el.btnCloseRenameModal) el.btnCloseRenameModal.addEventListener("click", closeRenameModal);
+    if (el.btnRenameCancel) el.btnRenameCancel.addEventListener("click", closeRenameModal);
+    if (el.btnRenameSave) el.btnRenameSave.addEventListener("click", commitRenameSession);
+    if (el.renameModal) {
+      el.renameModal.addEventListener("click", (e) => {
+        if (e.target === el.renameModal) closeRenameModal();
+      });
+    }
+    if (el.renameModalInput) {
+      el.renameModalInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.isComposing) {
+          e.preventDefault();
+          commitRenameSession();
+        }
+      });
+    }
 
-    // Model selector inside Effort Popover
-    el.modelList.addEventListener("click", (e) => {
-      const opt = e.target.closest("[data-model-id]");
-      if (!opt) return;
-      state.selectedModelId = opt.dataset.modelId;
-      savePrefs();
-      syncToolbarAndEffortUI();
-    });
+    if (el.btnEffortTrigger) {
+      el.btnEffortTrigger.addEventListener("click", (e) => {
+        e.stopPropagation();
+        togglePopover(el.effortPopover, el.btnEffortTrigger);
+      });
+    }
+    if (el.btnVialTrigger) {
+      el.btnVialTrigger.addEventListener("click", (e) => {
+        e.stopPropagation();
+        updateContextMeter();
+        togglePopover(el.vialPopover, el.btnVialTrigger);
+      });
+    }
 
-    // Effort slider
-    el.effortSlider.addEventListener("input", () => {
-      state.effortIdx = Number(el.effortSlider.value);
-      savePrefs();
-      syncToolbarAndEffortUI();
-    });
-    document.querySelectorAll(".effort-tick").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.effortIdx = Number(btn.dataset.effortIdx);
+    if (typeof document !== "undefined") {
+      document.addEventListener("click", (e) => {
+        if (!e.target.closest(".optical-popover")) {
+          closeAllPopovers(null);
+        }
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          closeAllPopovers(null);
+          if (el.toolsModal) el.toolsModal.classList.add("hidden");
+          closeRenameModal();
+        }
+      });
+      document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
+        btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
+      });
+      document.querySelectorAll(".effort-tick").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.effortIdx = Number(btn.dataset.effortIdx);
+          savePrefs();
+          syncToolbarAndEffortUI();
+        });
+      });
+    }
+
+    if (el.modelList) {
+      el.modelList.addEventListener("click", (e) => {
+        const opt = e.target.closest("[data-model-id]");
+        if (!opt) return;
+        state.selectedModelId = opt.dataset.modelId;
         savePrefs();
         syncToolbarAndEffortUI();
       });
-    });
+    }
+
+    if (el.effortSlider) {
+      el.effortSlider.addEventListener("input", () => {
+        state.effortIdx = Number(el.effortSlider.value);
+        savePrefs();
+        syncToolbarAndEffortUI();
+      });
+    }
 
     // Workflow command clicks & Vial compact button (insert-only on slash selection)
-    el.quickPopover.addEventListener("click", (e) => {
-      const item = e.target.closest("[data-cmd]");
-      if (!item) return;
-      insertSlashCommand(item.dataset.cmd);
-    });
-    el.btnCompactNow.addEventListener("click", () => {
-      closeAllPopovers(null);
-      compactActiveSession(false);
-    });
+    if (el.quickPopover) {
+      el.quickPopover.addEventListener("click", (e) => {
+        const item = e.target.closest("[data-cmd]");
+        if (!item) return;
+        insertSlashCommand(item.dataset.cmd);
+      });
+    }
+    if (el.btnCompactNow) {
+      el.btnCompactNow.addEventListener("click", () => {
+        closeAllPopovers(null);
+        compactActiveSession(false);
+      });
+    }
 
-    // Slash `/` auto-menu while typing
-    el.chatInput.addEventListener("input", () => {
-      el.chatInput.style.height = "auto";
-      el.chatInput.style.height = Math.min(180, el.chatInput.scrollHeight) + "px";
-      updateSendButtonState();
-      updateContextMeter();
+    if (el.chatInput) {
+      el.chatInput.addEventListener("input", () => {
+        el.chatInput.style.height = "auto";
+        el.chatInput.style.height = Math.min(180, el.chatInput.scrollHeight) + "px";
+        updateSendButtonState();
+        updateContextMeter();
 
-      const val = el.chatInput.value.trim();
-      if (val.startsWith("/") && !val.includes(" ") && !val.includes("\n")) {
-        const matches = filteredWorkflowCommands();
-        if (matches.length > 0) {
-          state.slashSelectedIdx = 0;
-          renderQuickPopover(matches);
-          el.quickPopover.classList.remove("hidden");
-        } else {
+        const val = el.chatInput.value.trim();
+        if (val.startsWith("/") && !val.includes(" ") && !val.includes("\n")) {
+          const matches = filteredWorkflowCommands();
+          if (matches.length > 0) {
+            state.slashSelectedIdx = 0;
+            renderQuickPopover(matches);
+            if (el.quickPopover) el.quickPopover.classList.remove("hidden");
+          } else if (el.quickPopover) {
+            el.quickPopover.classList.add("hidden");
+          }
+        } else if (el.quickPopover && !el.quickPopover.classList.contains("hidden")) {
           el.quickPopover.classList.add("hidden");
         }
-      } else if (!el.quickPopover.classList.contains("hidden")) {
-        el.quickPopover.classList.add("hidden");
-      }
-    });
+      });
 
-    el.chatInput.addEventListener("keydown", (e) => {
-      const slashOpen = !el.quickPopover.classList.contains("hidden");
-      const matches = slashOpen ? filteredWorkflowCommands() : [];
-      if (slashOpen && matches.length > 0) {
-        if (e.key === "ArrowDown") {
+      el.chatInput.addEventListener("keydown", (e) => {
+        const slashOpen = Boolean(el.quickPopover && !el.quickPopover.classList.contains("hidden"));
+        const matches = slashOpen ? filteredWorkflowCommands() : [];
+        if (slashOpen && matches.length > 0) {
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            state.slashSelectedIdx = (state.slashSelectedIdx + 1) % matches.length;
+            renderQuickPopover(matches);
+            return;
+          }
+          if (e.key === "ArrowUp") {
+            e.preventDefault();
+            state.slashSelectedIdx = (state.slashSelectedIdx - 1 + matches.length) % matches.length;
+            renderQuickPopover(matches);
+            return;
+          }
+          if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.isComposing)) {
+            e.preventDefault();
+            const chosen = matches[state.slashSelectedIdx] || matches[0];
+            if (chosen) insertSlashCommand(chosen.cmd);
+            return;
+          }
+        }
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
           e.preventDefault();
-          state.slashSelectedIdx = (state.slashSelectedIdx + 1) % matches.length;
-          renderQuickPopover(matches);
+          sendMessage();
+        }
+      });
+    }
+
+    if (el.btnSend) {
+      el.btnSend.addEventListener("click", () => {
+        const active = state.activeSessionId && state.activeStreams.get(state.activeSessionId);
+        if (active && active.abortController) {
+          active.abortController.abort();
+        } else {
+          sendMessage();
+        }
+      });
+    }
+
+    if (el.chatMessages) {
+      el.chatMessages.addEventListener("click", (e) => {
+        const copyCodeBtn = e.target.closest("[data-copy-idx]");
+        if (copyCodeBtn) {
+          const b = state.renderedCodeBlocks[Number(copyCodeBtn.dataset.copyIdx)];
+          if (b) copyToClipboard(b.code);
           return;
         }
-        if (e.key === "ArrowUp") {
-          e.preventDefault();
-          state.slashSelectedIdx = (state.slashSelectedIdx - 1 + matches.length) % matches.length;
-          renderQuickPopover(matches);
+        const previewBtn = e.target.closest("[data-preview-idx]");
+        if (previewBtn) {
+          const b = state.renderedCodeBlocks[Number(previewBtn.dataset.previewIdx)];
+          if (b) openPreviewDrawer(b.lang, b.code);
           return;
         }
-        if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.isComposing)) {
-          e.preventDefault();
-          const chosen = matches[state.slashSelectedIdx] || matches[0];
-          if (chosen) insertSlashCommand(chosen.cmd);
-          return;
+        const copyMsgBtn = e.target.closest("[data-copy-msg-idx]");
+        if (copyMsgBtn) {
+          const sess = getActiveSession();
+          const m = sess && sess.messages[Number(copyMsgBtn.dataset.copyMsgIdx)];
+          if (m) copyToClipboard(getMessageCopyText(m));
         }
-      }
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-        e.preventDefault();
-        sendMessage();
-      }
-    });
+      });
+    }
 
-    el.btnSend.addEventListener("click", () => {
-      const active = state.activeSessionId && state.activeStreams.get(state.activeSessionId);
-      if (active && active.abortController) {
-        active.abortController.abort();
-      } else {
-        sendMessage();
-      }
-    });
-
-    el.chatMessages.addEventListener("click", (e) => {
-      const copyCodeBtn = e.target.closest("[data-copy-idx]");
-      if (copyCodeBtn) {
-        const b = state.renderedCodeBlocks[Number(copyCodeBtn.dataset.copyIdx)];
-        if (b) copyToClipboard(b.code);
-        return;
-      }
-      const previewBtn = e.target.closest("[data-preview-idx]");
-      if (previewBtn) {
-        const b = state.renderedCodeBlocks[Number(previewBtn.dataset.previewIdx)];
-        if (b) openPreviewDrawer(b.lang, b.code);
-        return;
-      }
-      const copyMsgBtn = e.target.closest("[data-copy-msg-idx]");
-      if (copyMsgBtn) {
-        const sess = getActiveSession();
-        const m = sess && sess.messages[Number(copyMsgBtn.dataset.copyMsgIdx)];
-        if (m) copyToClipboard(stripThinkAndToolTags(m.content));
-      }
-    });
-
-    el.btnPreviewClose.addEventListener("click", () => el.previewDrawer.classList.add("hidden"));
-    el.btnPreviewRefresh.addEventListener("click", () => {
-      if (state.previewCode) openPreviewDrawer(state.previewLang, state.previewCode);
-    });
+    if (el.btnPreviewClose && el.previewDrawer) {
+      el.btnPreviewClose.addEventListener("click", () => el.previewDrawer.classList.add("hidden"));
+    }
+    if (el.btnPreviewRefresh) {
+      el.btnPreviewRefresh.addEventListener("click", () => {
+        if (state.previewCode) openPreviewDrawer(state.previewLang, state.previewCode);
+      });
+    }
+    if (typeof window !== "undefined" && window.addEventListener) {
+      window.addEventListener("focus", () => {
+        if (Date.now() - state.lastHealthFetchAt >= 3000) {
+          refreshHealth();
+        }
+      });
+    }
   }
 
   // ==================== Init ====================
 
   function init() {
+    if (!el.app || !el.chatInput) return;
     loadPrefs();
     applyTheme(state.theme);
     applySidebarState();
@@ -1532,6 +3052,28 @@
     loadSandboxTools();
     hydrateServerSessions();
     setInterval(refreshHealth, 15000);
+  }
+
+  if (typeof globalThis !== "undefined") {
+    globalThis.__tinkmindTestHooks = {
+      renderMarkdown,
+      renderCodeBlockHtml,
+      renderTraceHtml,
+      stripThinkAndToolTags,
+      getMessageCopyText,
+      createResponsesTurnProcessor,
+      execLocalCalculator,
+      execLocalGetCurrentTime,
+      executeClientTool,
+      buildLocalExtractiveSummary,
+      buildClientToolsPayload,
+      buildMergedToolsList,
+      sanitizeSafeUrl,
+      state,
+      refreshHealth,
+      getSelectedModel,
+      renderModelSelector,
+    };
   }
 
   init();

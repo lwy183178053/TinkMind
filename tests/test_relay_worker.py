@@ -36,6 +36,7 @@ class _StubModelManager:
         self.block_until_cancel = block_until_cancel
         self._lock = threading.RLock()
         self.last_cancel_event: Optional[threading.Event] = None
+        self.last_stream_kwargs: Dict[str, Any] = {}
         self.stream_finished = threading.Event()
 
     def get_vram_stats(self) -> Dict[str, Any]:
@@ -95,6 +96,7 @@ class _StubModelManager:
         **kwargs: Any,
     ) -> Iterator[Dict[str, Any]]:
         self.last_cancel_event = cancel_event
+        self.last_stream_kwargs = dict(kwargs)
         with self._lock:
             try:
                 if self.block_until_cancel:
@@ -549,5 +551,323 @@ def test_relay_worker_high_volume_over_queue_capacity() -> None:
         assert "".join(received_deltas) == "".join(f"t{i} " for i in range(total_chunks))
         assert done_frames[0]["usage"]["completion_tokens"] == total_chunks
         assert len(worker._active_jobs) == 0
+
+    asyncio.run(_run())
+
+
+def test_relay_worker_multimodel_context_and_dynamic_load_unload() -> None:
+    class _DynamicStatusMM(_StubModelManager):
+        def __init__(self) -> None:
+            super().__init__(loaded=True, model_name="LoopMind-1.3B", max_context_length=64)
+            self.custom_models: Optional[List[Dict[str, Any]]] = [
+                {"id": "LoopMind-1.3B", "name": "LoopMind-1.3B", "context_length": 64},
+                {"id": "TinkMind-Lite", "name": "TinkMind-Lite", "context_length": 0},
+                {"id": "TinkMind-Pro", "context_length": -5},
+                {"id": "tinkmind-lite", "name": "dup-ignored", "context_length": 999999},
+            ]
+
+        def get_status(self) -> Dict[str, Any]:
+            st = super().get_status()
+            if self.custom_models is not None:
+                st["models"] = list(self.custom_models)
+            return st
+
+    mm = _DynamicStatusMM()
+    worker = RelayWorker(
+        model_manager=mm,  # type: ignore[arg-type]
+        config=AppConfig(),
+        relay_url="ws://127.0.0.1:1/ws/worker",
+        worker_token="tok",
+        node_id="dyn-node",
+        heartbeat_interval_s=1.0,
+    )
+
+    # 1. Multi-model list normalizes brand name, preserves tiny positive ctx=64, falls back <=0 to 131072
+    multi = worker.build_status_payload("register")
+    assert multi["models"] == [
+        {"id": "TinkMind-1.3B", "name": "TinkMind-1.3B", "context_length": 64},
+        {"id": "TinkMind-Lite", "name": "TinkMind-Lite", "context_length": 131072},
+        {"id": "TinkMind-Pro", "name": "TinkMind-Pro", "context_length": 131072},
+    ]
+
+    # 2. Single-model fallback preserves tiny positive max_context_length (64) and falls back <=0 to 131072
+    mm.custom_models = None
+    mm.max_context_length = 64
+    single_tiny = worker.build_status_payload("heartbeat")
+    assert single_tiny["models"] == [
+        {"id": "TinkMind-1.3B", "name": "TinkMind-1.3B", "context_length": 64}
+    ]
+    mm.max_context_length = 0
+    single_zero = worker.build_status_payload("heartbeat")
+    assert single_zero["models"] == [
+        {"id": "TinkMind-1.3B", "name": "TinkMind-1.3B", "context_length": 131072}
+    ]
+
+    # 3. Live WS dynamic load -> unload -> reload transition on heartbeats
+    async def _run() -> None:
+        frames: List[Dict[str, Any]] = []
+        done = asyncio.Event()
+
+        async def _handler(ws: Any) -> None:
+            async for raw in ws:
+                frame = json.loads(raw)
+                frames.append(frame)
+                if frame["type"] == "register":
+                    await ws.send(json.dumps({"type": "registered", "node_id": frame["node_id"]}))
+                    mm.loaded = False
+                elif frame["type"] == "heartbeat":
+                    if frame["models"] == []:
+                        mm.loaded = True
+                        mm.model_name = "TinkMind-65K"
+                        mm.max_context_length = 65536
+                    elif frame["models"] and frame["models"][0]["id"] == "TinkMind-65K":
+                        done.set()
+
+        async with websockets.serve(_handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            live_worker = RelayWorker(
+                model_manager=mm,  # type: ignore[arg-type]
+                config=AppConfig(),
+                relay_url=f"ws://127.0.0.1:{port}/ws/worker",
+                worker_token="tok",
+                node_id="dyn-ws",
+                heartbeat_interval_s=1.0,
+            )
+            mm.loaded = True
+            mm.model_name = "LoopMind-1.3B"
+            mm.max_context_length = 512
+            task = asyncio.create_task(live_worker.run_forever())
+            try:
+                await asyncio.wait_for(done.wait(), timeout=6.0)
+            finally:
+                live_worker.stop()
+                await asyncio.wait_for(task, timeout=5.0)
+
+        reg = next(f for f in frames if f["type"] == "register")
+        hbs = [f for f in frames if f["type"] == "heartbeat"]
+        assert reg["models"] == [{"id": "TinkMind-1.3B", "name": "TinkMind-1.3B", "context_length": 512}]
+        assert any(h["models"] == [] for h in hbs)
+        assert any(
+            h["models"] == [{"id": "TinkMind-65K", "name": "TinkMind-65K", "context_length": 65536}]
+            for h in hbs
+        )
+
+    asyncio.run(_run())
+
+
+def test_relay_worker_responses_req_stream_nonstream_tools_and_errors() -> None:
+    async def _run() -> None:
+        chunks = [
+            {"type": "delta", "delta": "think step1", "exit_step": 2},
+            {"type": "delta", "delta": "</think>\n", "exit_step": 2},
+            {
+                "type": "delta",
+                "delta": '<tool_call>\n{"name":"calculator","arguments":{"expression":"6*7"}}\n</tool_call>',
+                "exit_step": 1,
+            },
+            {
+                "type": "done",
+                "prompt_tokens": 30,
+                "completion_tokens": 12,
+                "raw_text": 'think step1</think>\n<tool_call>\n{"name":"calculator","arguments":{"expression":"6*7"}}\n</tool_call>',
+                "finish_reason": "stop",
+                "avg_exit_steps": 1.6,
+                "exit_distribution": [0.4, 0.6],
+                "latency_ms": 88.5,
+                "tokens_per_sec": 135.6,
+                "early_exit_threshold": 0.92,
+            },
+        ]
+        mm = _StubModelManager(loaded=True, chunks=chunks)
+
+        stream_frames: List[Dict[str, Any]] = []
+        non_stream_frames: List[Dict[str, Any]] = []
+        err_frames: Dict[str, Dict[str, Any]] = {}
+        all_done = asyncio.Event()
+
+        async def _handler(ws: Any) -> None:
+            async for raw in ws:
+                frame = json.loads(raw)
+                ftype = frame.get("type")
+                if ftype == "register":
+                    await ws.send(json.dumps({"type": "registered", "node_id": frame["node_id"]}))
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "responses_req",
+                                "request_id": "resp_stream",
+                                "model": "TinkMind-1.3B",
+                                "input": [{"type": "message", "role": "user", "content": "calc 6*7"}],
+                                "tools": [
+                                    {
+                                        "type": "function",
+                                        "name": "calculator",
+                                        "description": "calc",
+                                        "parameters": {"type": "object"},
+                                    }
+                                ],
+                                "reasoning": {"effort": "high"},
+                                "enable_thinking": True,
+                                "stream": True,
+                            }
+                        )
+                    )
+                    continue
+
+                req_id = frame.get("request_id")
+                if req_id == "resp_stream":
+                    stream_frames.append(frame)
+                    if ftype == "responses_done":
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "responses_req",
+                                    "request_id": "resp_sync",
+                                    "model": "TinkMind-1.3B",
+                                    "input": "calc 6*7",
+                                    "enable_thinking": True,
+                                    "reasoning": {"effort": "high"},
+                                    "stream": False,
+                                }
+                            )
+                        )
+                elif req_id == "resp_sync":
+                    non_stream_frames.append(frame)
+                    if ftype == "responses_done":
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "responses_req",
+                                    "request_id": "resp_empty",
+                                    "model": "TinkMind-1.3B",
+                                    "input": "",
+                                }
+                            )
+                        )
+                        mm.loaded = False
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "responses_req",
+                                    "request_id": "resp_unloaded",
+                                    "model": "TinkMind-1.3B",
+                                    "input": "hi",
+                                }
+                            )
+                        )
+                elif req_id in ("resp_empty", "resp_unloaded") and ftype == "responses_err":
+                    err_frames[str(req_id)] = frame
+                    if len(err_frames) == 2:
+                        all_done.set()
+
+        async with websockets.serve(_handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            worker = RelayWorker(
+                model_manager=mm,  # type: ignore[arg-type]
+                config=AppConfig(),
+                relay_url=f"ws://127.0.0.1:{port}/ws/worker",
+                worker_token="tok",
+                node_id="n-resp",
+                heartbeat_interval_s=30.0,
+            )
+            task = asyncio.create_task(worker.run_forever())
+            try:
+                await asyncio.wait_for(all_done.wait(), timeout=5.0)
+            finally:
+                worker.stop()
+                await asyncio.wait_for(task, timeout=5.0)
+
+        # Verify "<tool_response>" stop injection when tools non-empty
+        assert mm.last_stream_kwargs.get("stop") is None  # overwritten by resp_sync without tools
+        s_events = [f for f in stream_frames if f["type"] == "responses_event"]
+        s_done = [f for f in stream_frames if f["type"] == "responses_done"]
+        assert len(s_done) == 1
+        ev_names = [e["event"] for e in s_events]
+        assert "response.created" in ev_names
+        assert "response.reasoning_summary_text.delta" in ev_names
+        assert "response.function_call_arguments.delta" in ev_names
+        assert "response.function_call_arguments.done" in ev_names
+        assert ev_names[-1] == "response.completed"
+
+        # Lazy message creation: no phantom empty message item emitted on <think>...<tool_call>
+        added_types = [
+            e["data"]["item"]["type"]
+            for e in s_events
+            if e["event"] == "response.output_item.added"
+        ]
+        assert added_types == ["reasoning", "function_call"]
+
+        done_resp = s_done[0]["response"]
+        assert done_resp["status"] == "completed"
+        assert done_resp["usage"] == {"input_tokens": 30, "output_tokens": 12, "total_tokens": 42}
+        assert done_resp["tinkmind"]["avg_exit_steps"] == 1.6
+        assert done_resp["tinkmind"]["early_exit_threshold"] == 0.92
+        assert [it["type"] for it in done_resp["output"]] == ["reasoning", "function_call"]
+        assert done_resp["output"][1]["name"] == "calculator"
+
+        # Non-streaming assertions: ONLY responses_done, zero responses_event frames
+        assert [f["type"] for f in non_stream_frames] == ["responses_done"]
+        assert non_stream_frames[0]["response"]["tinkmind"]["avg_exit_steps"] == 1.6
+        assert [it["type"] for it in non_stream_frames[0]["response"]["output"]] == ["reasoning", "function_call"]
+
+        # Error frames
+        assert err_frames["resp_empty"]["code"] == "invalid_request"
+        assert err_frames["resp_empty"]["status"] == 400
+        assert err_frames["resp_unloaded"]["code"] == "model_not_loaded"
+        assert err_frames["resp_unloaded"]["status"] == 400
+
+    asyncio.run(_run())
+
+
+def test_relay_worker_responses_req_injects_tool_response_stop() -> None:
+    async def _run() -> None:
+        mm = _StubModelManager(
+            loaded=True,
+            chunks=[
+                {"type": "delta", "delta": "ok"},
+                {"type": "done", "prompt_tokens": 5, "completion_tokens": 2, "raw_text": "ok"},
+            ],
+        )
+        done_ev = asyncio.Event()
+
+        async def _handler(ws: Any) -> None:
+            async for raw in ws:
+                frame = json.loads(raw)
+                if frame.get("type") == "register":
+                    await ws.send(json.dumps({"type": "registered", "node_id": frame["node_id"]}))
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "responses_req",
+                                "request_id": "resp_stop",
+                                "model": "TinkMind-1.3B",
+                                "input": "hi",
+                                "tools": [{"type": "web_search"}],
+                                "stop": ["END"],
+                                "stream": False,
+                            }
+                        )
+                    )
+                elif frame.get("type") == "responses_done":
+                    done_ev.set()
+
+        async with websockets.serve(_handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            worker = RelayWorker(
+                model_manager=mm,  # type: ignore[arg-type]
+                config=AppConfig(),
+                relay_url=f"ws://127.0.0.1:{port}/ws/worker",
+                worker_token="tok",
+                node_id="n-stop",
+                heartbeat_interval_s=30.0,
+            )
+            task = asyncio.create_task(worker.run_forever())
+            try:
+                await asyncio.wait_for(done_ev.wait(), timeout=5.0)
+            finally:
+                worker.stop()
+                await asyncio.wait_for(task, timeout=5.0)
+
+        assert mm.last_stream_kwargs.get("stop") == ["END", "<tool_response>"]
 
     asyncio.run(_run())

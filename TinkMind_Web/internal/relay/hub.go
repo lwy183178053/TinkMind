@@ -21,6 +21,7 @@ const (
 	defaultHeartbeatTimeout = 45 * time.Second
 	workerSendQueueCap      = 128
 	pendingEventBufCap      = 64
+	respEventBufCap         = 256
 	maxWSMessageBytes       = 16 * 1024 * 1024
 	wsWriteTimeout          = 15 * time.Second
 )
@@ -88,6 +89,7 @@ func (wc *workerConn) writer() {
 type pendingReq struct {
 	id          string
 	ch          chan RelayEvent
+	respCh      chan ResponsesEvent
 	done        chan struct{}
 	doneOnce    sync.Once
 	releaseOnce sync.Once
@@ -182,7 +184,12 @@ func (h *Hub) HandleWorkerWS(w http.ResponseWriter, r *http.Request) {
 func (h *Hub) abortSlowPending(wc *workerConn, req *pendingReq) {
 	req.closeDone()
 	if req.release() {
-		close(req.ch)
+		if req.ch != nil {
+			close(req.ch)
+		}
+		if req.respCh != nil {
+			close(req.respCh)
+		}
 		cancelPayload, _ := json.Marshal(HubFrame{
 			Type:      "cancel",
 			RequestID: req.id,
@@ -209,20 +216,37 @@ func (h *Hub) reader(wc *workerConn) {
 
 		for _, req := range orphaned {
 			if req.release() {
-				ev := RelayEvent{
-					Type:      "chat_err",
-					RequestID: req.id,
-					Error:     ErrWorkerDisconnected.Error(),
-					Code:      "worker_disconnected",
-					Status:    http.StatusBadGateway,
-					Err:       ErrWorkerDisconnected,
+				if req.respCh != nil {
+					ev := ResponsesEvent{
+						Type:      "responses_err",
+						RequestID: req.id,
+						Error:     ErrWorkerDisconnected.Error(),
+						Code:      "worker_disconnected",
+						Status:    http.StatusBadGateway,
+						Err:       ErrWorkerDisconnected,
+					}
+					select {
+					case req.respCh <- ev:
+					case <-req.done:
+					default:
+					}
+					close(req.respCh)
+				} else if req.ch != nil {
+					ev := RelayEvent{
+						Type:      "chat_err",
+						RequestID: req.id,
+						Error:     ErrWorkerDisconnected.Error(),
+						Code:      "worker_disconnected",
+						Status:    http.StatusBadGateway,
+						Err:       ErrWorkerDisconnected,
+					}
+					select {
+					case req.ch <- ev:
+					case <-req.done:
+					default:
+					}
+					close(req.ch)
 				}
-				select {
-				case req.ch <- ev:
-				case <-req.done:
-				default:
-				}
-				close(req.ch)
 				req.closeDone()
 			}
 		}
@@ -294,7 +318,7 @@ func (h *Hub) reader(wc *workerConn) {
 			req := h.pending[frame.RequestID]
 			h.mu.RUnlock()
 			h.touchWorker(wc, now)
-			if req == nil {
+			if req == nil || req.ch == nil {
 				continue
 			}
 			select {
@@ -322,7 +346,7 @@ func (h *Hub) reader(wc *workerConn) {
 			req := h.pending[frame.RequestID]
 			h.mu.RUnlock()
 			h.touchWorker(wc, now)
-			if req == nil {
+			if req == nil || req.ch == nil {
 				continue
 			}
 			ev := RelayEvent{
@@ -346,6 +370,59 @@ func (h *Hub) reader(wc *workerConn) {
 				default:
 				}
 				close(req.ch)
+				req.closeDone()
+			}
+
+		case "responses_event":
+			h.mu.RLock()
+			req := h.pending[frame.RequestID]
+			h.mu.RUnlock()
+			h.touchWorker(wc, now)
+			if req == nil || req.respCh == nil {
+				continue
+			}
+			select {
+			case <-req.done:
+				continue
+			default:
+			}
+			ev := ResponsesEvent{
+				Type:      "responses_event",
+				RequestID: frame.RequestID,
+				Event:     frame.Event,
+				Data:      frame.Data,
+				ExitStep:  frame.ExitStep,
+			}
+			select {
+			case req.respCh <- ev:
+			case <-req.done:
+			default:
+				h.abortSlowPending(wc, req)
+			}
+
+		case "responses_done", "responses_err":
+			h.mu.RLock()
+			req := h.pending[frame.RequestID]
+			h.mu.RUnlock()
+			h.touchWorker(wc, now)
+			if req == nil || req.respCh == nil {
+				continue
+			}
+			ev := ResponsesEvent{
+				Type:      frame.Type,
+				RequestID: frame.RequestID,
+				Response:  frame.Response,
+				Error:     frame.Error,
+				Code:      frame.Code,
+				Status:    frame.Status,
+			}
+			if req.release() {
+				select {
+				case req.respCh <- ev:
+				case <-req.done:
+				default:
+				}
+				close(req.respCh)
 				req.closeDone()
 			}
 
@@ -676,6 +753,101 @@ func (h *Hub) DispatchChat(ctx context.Context, req ChatDispatchRequest) (<-chan
 	}()
 
 	return pr.ch, cancelFn, nil
+}
+
+func (h *Hub) DispatchResponses(ctx context.Context, req ResponsesDispatchRequest) (<-chan ResponsesEvent, func(), error) {
+	if h == nil {
+		return nil, nil, ErrRelayDisabled
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	w, err := h.selectWorker(req.Model)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	modelToSend := strings.TrimSpace(req.Model)
+	if modelToSend == "" {
+		h.mu.RLock()
+		if len(w.models) > 0 {
+			modelToSend = w.models[0].ID
+		}
+		h.mu.RUnlock()
+	}
+
+	reqID := fmt.Sprintf("resp_req_%d_%s", h.reqSeq.Add(1), randomHex(4))
+	pr := &pendingReq{
+		id:     reqID,
+		respCh: make(chan ResponsesEvent, respEventBufCap),
+		done:   make(chan struct{}),
+		worker: w,
+		hub:    h,
+	}
+
+	w.inflight.Add(1)
+	h.mu.Lock()
+	h.pending[reqID] = pr
+	h.mu.Unlock()
+
+	streamVal := req.Stream
+	frame := HubFrame{
+		Type:               "responses_req",
+		RequestID:          reqID,
+		Model:              modelToSend,
+		Input:              req.Input,
+		Instructions:       req.Instructions,
+		Tools:              req.Tools,
+		ToolChoice:         req.ToolChoice,
+		Reasoning:          req.Reasoning,
+		ReasoningEffort:    req.ReasoningEffort,
+		EarlyExitThreshold: req.EarlyExitThreshold,
+		EnableThinking:     req.EnableThinking,
+		MaxOutputTokens:    req.MaxOutputTokens,
+		Temperature:        req.Temperature,
+		TopP:               req.TopP,
+		Stop:               req.Stop,
+		Seed:               req.Seed,
+		RepetitionPenalty:  req.RepetitionPenalty,
+		TopK:               req.TopK,
+		NoRepeatNgramSize:  req.NoRepeatNgramSize,
+		FrequencyPenalty:   req.FrequencyPenalty,
+		Stream:             &streamVal,
+	}
+	payload, err := json.Marshal(frame)
+	if err != nil {
+		pr.release()
+		pr.closeDone()
+		return nil, nil, err
+	}
+
+	if !w.trySend(payload) {
+		pr.release()
+		pr.closeDone()
+		return nil, nil, ErrWorkerDisconnected
+	}
+
+	cancelFn := func() {
+		pr.closeDone()
+		if pr.release() {
+			cancelPayload, _ := json.Marshal(HubFrame{
+				Type:      "cancel",
+				RequestID: reqID,
+			})
+			w.trySend(cancelPayload)
+		}
+	}
+
+	go func() {
+		select {
+		case <-ctx.Done():
+			cancelFn()
+		case <-pr.done:
+		}
+	}()
+
+	return pr.respCh, cancelFn, nil
 }
 
 func randomHex(nBytes int) string {

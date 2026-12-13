@@ -440,3 +440,246 @@ func TestSlowConsumerHeadOfLineIsolation(t *testing.T) {
 		t.Fatalf("expected inflight=0 after slow abort & client2 done, got %+v", nodes)
 	}
 }
+
+func TestMultiWorkerModelAggregationAndDynamicHeartbeatModels(t *testing.T) {
+	hub := NewHub("tok-agg", 10*time.Second)
+	srv := httptest.NewServer(http.HandlerFunc(hub.HandleWorkerWS))
+	defer srv.Close()
+
+	hdr := http.Header{"X-Worker-Token": {"tok-agg"}}
+	conn1, _, err := dialWorkerWS(t, wsURLFromHTTP(srv.URL, ""), hdr)
+	if err != nil {
+		t.Fatalf("dial1 failed: %v", err)
+	}
+	defer conn1.Close()
+
+	conn2, _, err := dialWorkerWS(t, wsURLFromHTTP(srv.URL, ""), hdr)
+	if err != nil {
+		t.Fatalf("dial2 failed: %v", err)
+	}
+	defer conn2.Close()
+
+	// Worker 1 registers TinkMind-1.3B (64K) and tiny-ctx model (64)
+	sendWorkerFrame(t, conn1, WorkerFrame{
+		Type:   "register",
+		NodeID: "agg-1",
+		Models: []WorkerModel{
+			{ID: "TinkMind-1.3B", Name: "TinkMind-1.3B", ContextLength: 65536},
+			{ID: "Tiny-Test", Name: "Tiny-Test", ContextLength: 64},
+		},
+	})
+	_ = readHubFrame(t, conn1)
+
+	// Worker 2 registers case-variant tinkmind-1.3b (128K) and zero-ctx model (falls back to 131072)
+	sendWorkerFrame(t, conn2, WorkerFrame{
+		Type:   "register",
+		NodeID: "agg-2",
+		Models: []WorkerModel{
+			{ID: "tinkmind-1.3b", Name: "TinkMind-1.3B", ContextLength: 131072},
+			{ID: "Zero-Ctx", Name: "Zero-Ctx", ContextLength: 0},
+		},
+	})
+	_ = readHubFrame(t, conn2)
+
+	models := hub.ListModels()
+	if len(models) != 3 {
+		t.Fatalf("expected 3 aggregated models, got %+v", models)
+	}
+	byID := make(map[string]ModelAggregate, len(models))
+	for _, m := range models {
+		byID[strings.ToLower(m.ID)] = m
+	}
+	if tm := byID["tinkmind-1.3b"]; tm.Workers != 2 || tm.ContextLength != 131072 {
+		t.Fatalf("expected 2 workers & max context 131072 for TinkMind-1.3B, got %+v", tm)
+	}
+	if tiny := byID["tiny-test"]; tiny.Workers != 1 || tiny.ContextLength != 64 {
+		t.Fatalf("expected tiny context 64 preserved, got %+v", tiny)
+	}
+	if z := byID["zero-ctx"]; z.Workers != 1 || z.ContextLength != 131072 {
+		t.Fatalf("expected <=0 context fallback to 131072, got %+v", z)
+	}
+
+	// Heartbeat omitting models preserves worker 1's registered models
+	sendWorkerFrame(t, conn1, WorkerFrame{
+		Type:       "heartbeat",
+		NodeID:     "agg-1",
+		ActiveJobs: 1,
+	})
+	time.Sleep(20 * time.Millisecond)
+	if !hub.HasWorkerForModel("Tiny-Test") {
+		t.Fatalf("expected Tiny-Test preserved after heartbeat omitting models")
+	}
+
+	// Heartbeat with explicit JSON "models": [] clears worker 1's models immediately
+	if err := conn1.WriteJSON(map[string]any{
+		"type":    "heartbeat",
+		"node_id": "agg-1",
+		"models":  []any{},
+	}); err != nil {
+		t.Fatalf("write empty models heartbeat failed: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if hub.HasWorkerForModel("Tiny-Test") {
+		t.Fatalf("expected Tiny-Test cleared after heartbeat with models:[]")
+	}
+	for _, m := range hub.ListModels() {
+		if strings.EqualFold(m.ID, "TinkMind-1.3B") && m.Workers != 1 {
+			t.Fatalf("expected TinkMind-1.3B workers=1 after agg-1 unloaded, got %+v", m)
+		}
+	}
+}
+
+func TestDispatchResponsesLifecycleErrorsAndCancel(t *testing.T) {
+	hub := NewHub("tok-resp", 10*time.Second)
+	srv := httptest.NewServer(http.HandlerFunc(hub.HandleWorkerWS))
+	defer srv.Close()
+
+	hdr := http.Header{"X-Worker-Token": {"tok-resp"}}
+	conn, _, err := dialWorkerWS(t, wsURLFromHTTP(srv.URL, ""), hdr)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn.Close()
+
+	sendWorkerFrame(t, conn, WorkerFrame{
+		Type:   "register",
+		NodeID: "worker-resp",
+		Models: []WorkerModel{{ID: "TinkMind-1.3B", Name: "TinkMind-1.3B", ContextLength: 131072}},
+	})
+	_ = readHubFrame(t, conn)
+
+	// 1. Successful responses_req -> responses_event (with exit_step) -> responses_done
+	enableThink := true
+	earlyExit := 0.78
+	maxOut := 256
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel1()
+
+	ch1, cancelFn1, err := hub.DispatchResponses(ctx1, ResponsesDispatchRequest{
+		Model:              "TinkMind-1.3B",
+		Input:              []any{map[string]any{"type": "message", "role": "user", "content": "hi"}},
+		Instructions:       "Be concise",
+		Tools:              []map[string]any{{"type": "function", "name": "calculator"}},
+		Reasoning:          map[string]any{"effort": "medium"},
+		ReasoningEffort:    "medium",
+		EnableThinking:     &enableThink,
+		EarlyExitThreshold: &earlyExit,
+		MaxOutputTokens:    &maxOut,
+		Stream:             true,
+	})
+	if err != nil {
+		t.Fatalf("DispatchResponses 1 failed: %v", err)
+	}
+	defer cancelFn1()
+
+	req1 := readHubFrame(t, conn)
+	if req1.Type != "responses_req" || req1.RequestID == "" || req1.Instructions != "Be concise" ||
+		req1.ReasoningEffort != "medium" || req1.EarlyExitThreshold == nil || *req1.EarlyExitThreshold != 0.78 ||
+		req1.MaxOutputTokens == nil || *req1.MaxOutputTokens != 256 || len(req1.Tools) != 1 {
+		t.Fatalf("unexpected responses_req frame: %+v", req1)
+	}
+
+	sendWorkerFrame(t, conn, WorkerFrame{
+		Type:      "responses_event",
+		RequestID: req1.RequestID,
+		Event:     "response.output_text.delta",
+		Data:      map[string]any{"type": "response.output_text.delta", "delta": "hello"},
+		ExitStep:  2,
+	})
+	sendWorkerFrame(t, conn, WorkerFrame{
+		Type:      "responses_done",
+		RequestID: req1.RequestID,
+		Response: map[string]any{
+			"id":          "resp_1",
+			"object":      "response",
+			"status":      "completed",
+			"output_text": "hello",
+			"tinkmind":    map[string]any{"avg_exit_steps": 2.0},
+		},
+	})
+
+	ev1 := <-ch1
+	if ev1.Type != "responses_event" || ev1.Event != "response.output_text.delta" || ev1.ExitStep != 2 || ev1.Data["delta"] != "hello" {
+		t.Fatalf("unexpected responses_event: %+v", ev1)
+	}
+	ev2 := <-ch1
+	if ev2.Type != "responses_done" || ev2.Response["output_text"] != "hello" {
+		t.Fatalf("unexpected responses_done: %+v", ev2)
+	}
+	if _, ok := <-ch1; ok {
+		t.Fatalf("expected channel closed after responses_done")
+	}
+
+	// 2. Worker responses_err propagates cleanly
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel2()
+	ch2, cancelFn2, err := hub.DispatchResponses(ctx2, ResponsesDispatchRequest{
+		Model:  "TinkMind-1.3B",
+		Input:  "fail please",
+		Stream: false,
+	})
+	if err != nil {
+		t.Fatalf("DispatchResponses 2 failed: %v", err)
+	}
+	defer cancelFn2()
+
+	req2 := readHubFrame(t, conn)
+	sendWorkerFrame(t, conn, WorkerFrame{
+		Type:      "responses_err",
+		RequestID: req2.RequestID,
+		Error:     "bad input",
+		Code:      "invalid_request",
+		Status:    400,
+	})
+	errEv := <-ch2
+	if errEv.Type != "responses_err" || errEv.Error != "bad input" || errEv.Code != "invalid_request" || errEv.Status != 400 {
+		t.Fatalf("unexpected responses_err event: %+v", errEv)
+	}
+
+	// 3. Context cancel emits cancel frame and decrements inflight exact-once
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	ch3, cancelFn3, err := hub.DispatchResponses(ctx3, ResponsesDispatchRequest{
+		Model:  "TinkMind-1.3B",
+		Input:  "cancel me",
+		Stream: true,
+	})
+	if err != nil {
+		t.Fatalf("DispatchResponses 3 failed: %v", err)
+	}
+	req3 := readHubFrame(t, conn)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	var cancelFrame HubFrame
+	go func() {
+		defer wg.Done()
+		cancelFrame = readHubFrame(t, conn)
+	}()
+	cancel3()
+	wg.Wait()
+	if cancelFrame.Type != "cancel" || cancelFrame.RequestID != req3.RequestID {
+		t.Fatalf("expected cancel frame for %s, got %+v", req3.RequestID, cancelFrame)
+	}
+	cancelFn3()
+	_ = ch3
+
+	// 4. Worker disconnect mid-flight emits worker_disconnected responses_err
+	ctx4, cancel4 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel4()
+	ch4, cancelFn4, err := hub.DispatchResponses(ctx4, ResponsesDispatchRequest{
+		Model:  "TinkMind-1.3B",
+		Input:  "drop mid-flight",
+		Stream: true,
+	})
+	if err != nil {
+		t.Fatalf("DispatchResponses 4 failed: %v", err)
+	}
+	defer cancelFn4()
+	_ = readHubFrame(t, conn)
+	_ = conn.Close()
+
+	discEv := <-ch4
+	if discEv.Type != "responses_err" || discEv.Code != "worker_disconnected" {
+		t.Fatalf("expected worker_disconnected responses_err, got %+v", discEv)
+	}
+}

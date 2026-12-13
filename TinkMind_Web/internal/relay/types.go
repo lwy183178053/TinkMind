@@ -65,6 +65,9 @@ type WorkerFrame struct {
 	Error            string           `json:"error,omitempty"`
 	Code             string           `json:"code,omitempty"`
 	Status           int              `json:"status,omitempty"`
+	Event            string           `json:"event,omitempty"`
+	Data             map[string]any   `json:"data,omitempty"`
+	Response         map[string]any   `json:"response,omitempty"`
 }
 
 type HubFrame struct {
@@ -75,10 +78,15 @@ type HubFrame struct {
 	RequestID            string           `json:"request_id,omitempty"`
 	Model                string           `json:"model,omitempty"`
 	Messages             []map[string]any `json:"messages,omitempty"`
+	Input                any              `json:"input,omitempty"`
+	Instructions         string           `json:"instructions,omitempty"`
 	Tools                []map[string]any `json:"tools,omitempty"`
+	ToolChoice           any              `json:"tool_choice,omitempty"`
+	Reasoning            map[string]any   `json:"reasoning,omitempty"`
 	Temperature          *float64         `json:"temperature,omitempty"`
 	TopP                 *float64         `json:"top_p,omitempty"`
 	MaxTokens            *int             `json:"max_tokens,omitempty"`
+	MaxOutputTokens      *int             `json:"max_output_tokens,omitempty"`
 	ReasoningEffort      string           `json:"reasoning_effort,omitempty"`
 	EarlyExitThreshold   *float64         `json:"early_exit_threshold,omitempty"`
 	EnableThinking       *bool            `json:"enable_thinking,omitempty"`
@@ -148,4 +156,39 @@ type RelayEvent struct {
 	Code             string
 	Status           int
 	Err              error
+}
+
+type ResponsesDispatchRequest struct {
+	Model              string
+	Input              any
+	Instructions       string
+	Tools              []map[string]any
+	ToolChoice         any
+	Reasoning          map[string]any
+	ReasoningEffort    string
+	EnableThinking     *bool
+	EarlyExitThreshold *float64
+	MaxOutputTokens    *int
+	Temperature        *float64
+	TopP               *float64
+	Stop               []string
+	Seed               *int
+	RepetitionPenalty  *float64
+	TopK               *int
+	NoRepeatNgramSize  *int
+	FrequencyPenalty   *float64
+	Stream             bool
+}
+
+type ResponsesEvent struct {
+	Type      string
+	RequestID string
+	Event     string
+	Data      map[string]any
+	Response  map[string]any
+	ExitStep  int
+	Error     string
+	Code      string
+	Status    int
+	Err       error
 }

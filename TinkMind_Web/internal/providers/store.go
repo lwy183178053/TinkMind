@@ -281,15 +281,15 @@ func copyProvider(p Provider) Provider {
 	return p
 }
 
-func (s *Store) persistLocked() error {
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+func writeJSONAtomic(dir, tempPattern, dstPath string, payload any) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(s.providers, "", "  ")
+	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(s.dir, "providers-*.tmp")
+	tmp, err := os.CreateTemp(dir, tempPattern)
 	if err != nil {
 		return err
 	}
@@ -310,11 +310,15 @@ func (s *Store) persistLocked() error {
 	if err := os.Chmod(tmpName, 0o600); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, s.filePath); err != nil {
+	if err := os.Rename(tmpName, dstPath); err != nil {
 		return err
 	}
 	cleanup = false
 	return nil
+}
+
+func (s *Store) persistLocked() error {
+	return writeJSONAtomic(s.dir, "providers-*.tmp", s.filePath, s.providers)
 }
 
 func (s *Store) ListMasked() []ProviderPublic {
@@ -499,39 +503,7 @@ func (s *Store) Delete(id string) bool {
 }
 
 func (s *Store) persistSettingsLocked() error {
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(s.settings, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(s.dir, "settings-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, s.settingsPath); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return writeJSONAtomic(s.dir, "settings-*.tmp", s.settingsPath, s.settings)
 }
 
 func (s *Store) GetSettings() Settings {

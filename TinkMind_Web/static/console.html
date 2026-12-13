@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="robots" content="noindex, nofollow" />
-  <title>TinkMind · 节点与模型</title>
+  <title>TinkMind · 控制台</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <style>
     :root {
@@ -15,30 +15,38 @@
     :root,
     [data-theme="dark"] {
       --bg-page: #0A0A0B;
+      --bg-sidebar: #111112;
       --bg-subtle: #111112;
       --bg-surface: #161618;
       --bg-hover: #202024;
+      --bg-active: #26262A;
       --border: #26262A;
       --border-strong: #36363C;
       --text-primary: #F4F4F5;
       --text-secondary: #A1A1AA;
       --text-muted: #71717A;
       --accent: #2563EB;
+      --accent-soft: rgba(37, 99, 235, 0.14);
+      --accent-text: #60A5FA;
       --success: #22C55E;
       --danger: #EF4444;
     }
 
     [data-theme="light"] {
       --bg-page: #FFFFFF;
+      --bg-sidebar: #F7F7F8;
       --bg-subtle: #F7F7F8;
       --bg-surface: #FFFFFF;
       --bg-hover: #F3F4F6;
+      --bg-active: #E5E7EB;
       --border: #E5E7EB;
       --border-strong: #D1D5DB;
       --text-primary: #111111;
       --text-secondary: #4B5563;
       --text-muted: #6B7280;
       --accent: #2563EB;
+      --accent-soft: rgba(37, 99, 235, 0.08);
+      --accent-text: #2563EB;
       --success: #16A34A;
       --danger: #DC2626;
     }
@@ -122,47 +130,148 @@
       min-height: 18px;
     }
 
-    /* ==================== Dashboard Shell ==================== */
+    /* ==================== Sidebar Console Shell ==================== */
 
     .console-shell {
-      max-width: 820px;
-      margin: 0 auto;
-      padding: 24px 20px 48px 20px;
       display: flex;
-      flex-direction: column;
-      gap: 20px;
+      min-height: 100vh;
+      width: 100%;
+      background: var(--bg-page);
     }
 
-    .console-header {
+    .console-sidebar {
+      width: 232px;
+      flex-shrink: 0;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 18px 12px 14px 12px;
+      gap: 16px;
+    }
+
+    .console-sidebar-top {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .console-brand-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      padding-bottom: 14px;
-      border-bottom: 1px solid var(--border);
+      padding: 2px 8px;
     }
 
     .console-title {
       margin: 0;
-      font-size: 16px;
+      font-size: 14.5px;
       font-weight: 600;
+      letter-spacing: -0.01em;
       color: var(--text-primary);
     }
 
-    .header-actions {
+    .console-nav {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .console-nav-btn {
+      position: relative;
+      width: 100%;
+      height: 36px;
+      padding: 0 10px 0 12px;
+      border: 1px solid transparent;
+      border-radius: 9px;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 13px;
+      font-weight: 500;
       display: flex;
       align-items: center;
+      justify-content: space-between;
       gap: 8px;
+      cursor: pointer;
+      text-align: left;
+      white-space: nowrap;
+      transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+
+    .console-nav-btn:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+
+    .console-nav-btn.active {
+      background: var(--bg-active);
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .console-nav-btn.active::before {
+      content: "";
+      position: absolute;
+      left: 3px;
+      top: 8px;
+      bottom: 8px;
+      width: 2.5px;
+      border-radius: 2px;
+      background: var(--accent);
+    }
+
+    .nav-count-badge {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-surface);
+      color: var(--text-muted);
+    }
+
+    .console-nav-btn.active .nav-count-badge {
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+    }
+
+    .console-sidebar-foot {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+
+    .console-sidebar-foot .btn {
+      flex: 1;
+      text-align: center;
+    }
+
+    .console-main {
+      flex: 1;
+      min-width: 0;
+      padding: 28px 32px 48px 32px;
+      overflow-y: auto;
+    }
+
+    .console-content {
+      max-width: 860px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
     }
 
     .panel {
       background: var(--bg-surface);
       border: 1px solid var(--border);
       border-radius: 12px;
-      padding: 16px;
+      padding: 18px;
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 14px;
     }
 
     .panel-head {
@@ -170,11 +279,13 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
     }
 
     .panel-title {
       margin: 0;
-      font-size: 13.5px;
+      font-size: 15px;
       font-weight: 600;
       color: var(--text-primary);
     }
@@ -227,8 +338,8 @@
 
     .field-textarea {
       width: 100%;
-      min-height: 92px;
-      padding: 8px 10px;
+      min-height: 136px;
+      padding: 10px 12px;
       border-radius: 8px;
       border: 1px solid var(--border);
       background: var(--bg-subtle);
@@ -405,13 +516,13 @@
     }
 
     .empty-row {
-      padding: 16px 8px;
+      padding: 20px 8px;
       text-align: center;
       font-size: 12.5px;
       color: var(--text-muted);
     }
 
-    /* ==================== Providers ==================== */
+    /* ==================== Providers & Forms ==================== */
 
     .provider-list {
       display: flex;
@@ -514,6 +625,58 @@
       flex-shrink: 0;
     }
 
+    @media (max-width: 768px) {
+      .console-shell {
+        flex-direction: column;
+      }
+
+      .console-sidebar {
+        width: 100%;
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+        padding: 12px 14px;
+        gap: 10px;
+      }
+
+      .console-sidebar-top {
+        gap: 10px;
+      }
+
+      .console-brand-row {
+        padding: 0;
+      }
+
+      .console-nav {
+        flex-direction: row;
+        overflow-x: auto;
+        gap: 6px;
+        padding-bottom: 2px;
+      }
+
+      .console-nav-btn {
+        width: auto;
+        flex-shrink: 0;
+        height: 32px;
+        padding: 0 10px;
+      }
+
+      .console-nav-btn.active::before {
+        display: none;
+      }
+
+      .console-nav-btn.active {
+        border-color: var(--accent);
+      }
+
+      .console-sidebar-foot {
+        padding-top: 8px;
+      }
+
+      .console-main {
+        padding: 16px 14px 36px 14px;
+      }
+    }
+
     @media (max-width: 600px) {
       .provider-grid {
         grid-template-columns: 1fr;
@@ -544,116 +707,143 @@
     </section>
   </main>
 
-  <!-- Authenticated Console Dashboard -->
-  <main id="dashboard-view" class="console-shell hidden">
-    <header class="console-header">
-      <h1 class="console-title">TinkMind · 节点与模型</h1>
-      <div class="header-actions">
+  <!-- Authenticated Sidebar Console Dashboard -->
+  <div id="dashboard-view" class="console-shell hidden">
+    <aside class="console-sidebar" aria-label="控制台侧边栏">
+      <div class="console-sidebar-top">
+        <div class="console-brand-row">
+          <h1 class="console-title">TinkMind · 控制台</h1>
+        </div>
+        <nav class="console-nav" role="tablist" aria-label="控制台模块">
+          <button type="button" id="tab-nodes" class="console-nav-btn active" role="tab" aria-selected="true" aria-controls="panel-nodes" data-console-tab="nodes">
+            <span>算力节点</span>
+            <span id="nodes-count-nav" class="nav-count-badge">0</span>
+          </button>
+          <button type="button" id="tab-providers" class="console-nav-btn" role="tab" aria-selected="false" aria-controls="panel-providers" data-console-tab="providers">
+            <span>外部模型</span>
+          </button>
+          <button type="button" id="tab-prompt" class="console-nav-btn" role="tab" aria-selected="false" aria-controls="panel-prompt" data-console-tab="prompt">
+            <span>系统提示词</span>
+          </button>
+          <button type="button" id="tab-agent" class="console-nav-btn" role="tab" aria-selected="false" aria-controls="panel-agent" data-console-tab="agent">
+            <span>搜索与 Agent</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="console-sidebar-foot">
         <button id="btn-theme-dash" class="btn" type="button">浅色</button>
         <button id="btn-logout" class="btn" type="button">退出登录</button>
       </div>
-    </header>
+    </aside>
 
-    <section class="panel" aria-label="算力节点">
-      <div class="panel-head">
-        <h2 class="panel-title">算力节点</h2>
-        <span id="nodes-count" class="panel-meta">0 在线</span>
-      </div>
-      <div id="nodes-list" class="nodes-list"></div>
-    </section>
-
-    <section class="panel" aria-label="外部 OpenAI 模型">
-      <div class="panel-head">
-        <h2 class="panel-title">外部 OpenAI 模型</h2>
-        <span id="providers-count" class="panel-meta">0 个配置</span>
-      </div>
-      <div id="provider-list" class="provider-list"></div>
-
-      <form id="provider-form" class="provider-form" autocomplete="off">
-        <div class="provider-grid">
-          <input id="prov-name" class="field-input" type="text" placeholder="名称 (如 OpenAI)" required />
-          <input id="prov-model-id" class="field-input" type="text" placeholder="模型 ID (逗号分隔)" required />
-          <input id="prov-base-url" class="field-input span-2" type="text" placeholder="API Base URL (含 /v1)" required />
-          <input id="prov-api-key" class="field-input" type="password" placeholder="API Key (sk-...)" autocomplete="off" required />
-          <div class="input-unit-wrap">
-            <input id="prov-ctx-k" class="field-input" type="number" min="1" step="1" value="128" placeholder="上下文长度" required />
-            <span class="input-unit-suffix">K</span>
+    <main class="console-main">
+      <div class="console-content">
+        <section id="panel-nodes" class="panel" role="tabpanel" aria-labelledby="tab-nodes" data-console-section="nodes" aria-label="算力节点">
+          <div class="panel-head">
+            <h2 class="panel-title">算力节点</h2>
+            <span id="nodes-count" class="panel-meta">0 在线</span>
           </div>
-        </div>
-        <div class="provider-footer">
-          <span id="provider-status-msg" class="status-msg" aria-live="polite"></span>
-          <div class="form-btns">
-            <button id="btn-prov-test" class="btn" type="button">测试</button>
-            <button id="btn-prov-add" class="btn primary" type="submit">添加</button>
-          </div>
-        </div>
-      </form>
-    </section>
+          <div id="nodes-list" class="nodes-list"></div>
+        </section>
 
-    <section class="panel" aria-label="系统提示词">
-      <div class="panel-head">
-        <h2 class="panel-title">系统提示词</h2>
-        <span id="sys-prompt-len" class="panel-meta">0 字</span>
-      </div>
-      <form id="settings-form" class="provider-form" autocomplete="off">
-        <textarea id="sys-prompt-input" class="field-textarea" rows="4" placeholder="默认系统提示词"></textarea>
-        <div class="provider-footer">
-          <span id="settings-status-msg" class="status-msg" aria-live="polite"></span>
-          <div class="form-btns">
-            <button id="btn-sys-reset" class="btn" type="button">恢复默认</button>
-            <button id="btn-sys-save" class="btn primary" type="submit">保存</button>
+        <section id="panel-providers" class="panel hidden" role="tabpanel" aria-labelledby="tab-providers" data-console-section="providers" aria-label="外部 OpenAI 模型">
+          <div class="panel-head">
+            <h2 class="panel-title">外部 OpenAI 模型</h2>
+            <span id="providers-count" class="panel-meta">0 个配置</span>
           </div>
-        </div>
-      </form>
-    </section>
+          <div id="provider-list" class="provider-list"></div>
 
-    <section class="panel" aria-label="联网搜索与 Agent">
-      <div class="panel-head">
-        <h2 class="panel-title">联网搜索与 Agent</h2>
-        <span id="search-meta-badge" class="panel-meta">builtin</span>
-      </div>
-      <form id="agent-settings-form" class="provider-form" autocomplete="off">
-        <div class="provider-grid">
-          <label class="field-label">
-            <span>搜索引擎</span>
-            <select id="search-engine" class="field-select">
-              <option value="builtin">内置免费融合 (DDG + Google News)</option>
-              <option value="tavily">Tavily Search API</option>
-              <option value="bocha">Bocha 博查搜索 API</option>
-              <option value="serper">Serper (Google Search API)</option>
-              <option value="brave">Brave Search API</option>
-              <option value="searxng">SearXNG 自建节点</option>
-            </select>
-          </label>
-          <label class="field-label">
-            <span>工具调用上限 (0=50轮)</span>
-            <input id="max-tool-rounds" class="field-input" type="number" min="0" max="50" step="1" value="20" />
-          </label>
-          <input id="search-api-key" class="field-input" type="password" placeholder="搜索 API Key (内置模式可留空)" autocomplete="off" />
-          <input id="search-base-url" class="field-input" type="text" placeholder="自定义端点 / SearXNG URL (可选)" />
-        </div>
-        <div class="provider-footer">
-          <span id="agent-status-msg" class="status-msg" aria-live="polite"></span>
-          <div class="form-btns">
-            <button id="btn-search-test" class="btn" type="button">试搜</button>
-            <button id="btn-agent-save" class="btn primary" type="submit">保存</button>
+          <form id="provider-form" class="provider-form" autocomplete="off">
+            <div class="provider-grid">
+              <input id="prov-name" class="field-input" type="text" placeholder="名称 (如 OpenAI)" required />
+              <input id="prov-model-id" class="field-input" type="text" placeholder="模型 ID (逗号分隔)" required />
+              <input id="prov-base-url" class="field-input span-2" type="text" placeholder="API Base URL (含 /v1)" required />
+              <input id="prov-api-key" class="field-input" type="password" placeholder="API Key (sk-...)" autocomplete="off" required />
+              <div class="input-unit-wrap">
+                <input id="prov-ctx-k" class="field-input" type="number" min="1" step="1" value="128" placeholder="上下文长度" required />
+                <span class="input-unit-suffix">K</span>
+              </div>
+            </div>
+            <div class="provider-footer">
+              <span id="provider-status-msg" class="status-msg" aria-live="polite"></span>
+              <div class="form-btns">
+                <button id="btn-prov-test" class="btn" type="button">测试</button>
+                <button id="btn-prov-add" class="btn primary" type="submit">添加</button>
+              </div>
+            </div>
+          </form>
+        </section>
+
+        <section id="panel-prompt" class="panel hidden" role="tabpanel" aria-labelledby="tab-prompt" data-console-section="prompt" aria-label="系统提示词">
+          <div class="panel-head">
+            <h2 class="panel-title">系统提示词</h2>
+            <span id="sys-prompt-len" class="panel-meta">0 字</span>
           </div>
-        </div>
-      </form>
-    </section>
-  </main>
+          <form id="settings-form" class="provider-form" autocomplete="off">
+            <textarea id="sys-prompt-input" class="field-textarea" rows="6" placeholder="默认系统提示词"></textarea>
+            <div class="provider-footer">
+              <span id="settings-status-msg" class="status-msg" aria-live="polite"></span>
+              <div class="form-btns">
+                <button id="btn-sys-reset" class="btn" type="button">恢复默认</button>
+                <button id="btn-sys-save" class="btn primary" type="submit">保存</button>
+              </div>
+            </div>
+          </form>
+        </section>
+
+        <section id="panel-agent" class="panel hidden" role="tabpanel" aria-labelledby="tab-agent" data-console-section="agent" aria-label="联网搜索与 Agent">
+          <div class="panel-head">
+            <h2 class="panel-title">联网搜索与 Agent</h2>
+            <span id="search-meta-badge" class="panel-meta">builtin</span>
+          </div>
+          <form id="agent-settings-form" class="provider-form" autocomplete="off">
+            <div class="provider-grid">
+              <label class="field-label">
+                <span>搜索引擎</span>
+                <select id="search-engine" class="field-select">
+                  <option value="builtin">内置免费融合 (DDG + Google News)</option>
+                  <option value="tavily">Tavily Search API</option>
+                  <option value="bocha">Bocha 博查搜索 API</option>
+                  <option value="serper">Serper (Google Search API)</option>
+                  <option value="brave">Brave Search API</option>
+                  <option value="searxng">SearXNG 自建节点</option>
+                </select>
+              </label>
+              <label class="field-label">
+                <span>工具调用上限 (0=50轮)</span>
+                <input id="max-tool-rounds" class="field-input" type="number" min="0" max="50" step="1" value="20" />
+              </label>
+              <input id="search-api-key" class="field-input" type="password" placeholder="搜索 API Key (内置模式可留空)" autocomplete="off" />
+              <input id="search-base-url" class="field-input" type="text" placeholder="自定义端点 / SearXNG URL (可选)" />
+            </div>
+            <div class="provider-footer">
+              <span id="agent-status-msg" class="status-msg" aria-live="polite"></span>
+              <div class="form-btns">
+                <button id="btn-search-test" class="btn" type="button">试搜</button>
+                <button id="btn-agent-save" class="btn primary" type="submit">保存</button>
+              </div>
+            </div>
+          </form>
+        </section>
+      </div>
+    </main>
+  </div>
 
   <script>
     (function () {
       "use strict";
 
       const THEME_STORAGE_KEY = "tinkmind_theme_v1";
+      const TAB_STORAGE_KEY = "tinkmind_console_tab_v1";
+      const VALID_TABS = ["nodes", "providers", "prompt", "agent"];
       const DEFAULT_CTX_LEN = 131072;
       const DEFAULT_CTX_K = 128;
       const basePath = window.location.pathname.replace(/\/+$/, "");
 
       let pollTimer = null;
       let currentTheme = "dark";
+      let currentTab = "nodes";
 
       const $ = (id) => document.getElementById(id);
       const el = {
@@ -666,6 +856,7 @@
         btnThemeGate: $("btn-theme-gate"),
         btnThemeDash: $("btn-theme-dash"),
         btnLogout: $("btn-logout"),
+        nodesCountNav: $("nodes-count-nav"),
         nodesCount: $("nodes-count"),
         nodesList: $("nodes-list"),
         providersCount: $("providers-count"),
@@ -696,6 +887,9 @@
         agentStatusMsg: $("agent-status-msg"),
       };
 
+      const navButtons = Array.from(document.querySelectorAll("button[data-console-tab]"));
+      const sectionPanels = Array.from(document.querySelectorAll("section[data-console-section]"));
+
       function escapeHtml(str) {
         return String(str == null ? "" : str)
           .replace(/&/g, "&amp;")
@@ -709,6 +903,30 @@
         const val = Number(tokens || DEFAULT_CTX_LEN);
         if (val >= 1024) return Math.round(val / 1024) + "K";
         return String(Math.max(0, Math.round(val)));
+      }
+
+      function setActiveTab(tabName) {
+        currentTab = VALID_TABS.includes(tabName) ? tabName : "nodes";
+        navButtons.forEach((btn) => {
+          const isMatch = btn.dataset.consoleTab === currentTab;
+          btn.classList.toggle("active", isMatch);
+          btn.setAttribute("aria-selected", isMatch ? "true" : "false");
+        });
+        sectionPanels.forEach((sec) => {
+          const isMatch = sec.dataset.consoleSection === currentTab;
+          sec.classList.toggle("hidden", !isMatch);
+        });
+        try {
+          sessionStorage.setItem(TAB_STORAGE_KEY, currentTab);
+        } catch (_) {}
+      }
+
+      function initActiveTab() {
+        let saved = "";
+        try {
+          saved = sessionStorage.getItem(TAB_STORAGE_KEY) || "";
+        } catch (_) {}
+        setActiveTab(saved || "nodes");
       }
 
       function applyTheme(theme) {
@@ -749,6 +967,7 @@
         el.gateView.classList.add("hidden");
         el.dashboardView.classList.remove("hidden");
         el.authError.textContent = "";
+        initActiveTab();
         loadNodes();
         loadProviders();
         loadSettings();
@@ -838,6 +1057,7 @@
           if (!res.ok) return;
           const nodes = Array.isArray(data && data.nodes) ? data.nodes : [];
           el.nodesCount.textContent = nodes.length + " 在线";
+          if (el.nodesCountNav) el.nodesCountNav.textContent = String(nodes.length);
           if (nodes.length === 0) {
             el.nodesList.innerHTML = '<div class="empty-row">暂无在线算力节点</div>';
             return;
@@ -846,6 +1066,8 @@
             .map((n) => {
               const name = n.name || n.node_id || "GPU Node";
               const jobs = Number(n.active_jobs || 0);
+              const inflight = Number(n.inflight || 0);
+              const jobText = jobs + " 活跃任务" + (inflight > 0 ? " · " + inflight + " 排队" : "");
               const gpuName = n.gpu_name || "CPU";
               const gpuUtil = Number(n.gpu_util_pct || 0);
               const vramUsed = Number(n.vram_used_mb || 0);
@@ -869,7 +1091,7 @@
                       '<span class="status-dot" aria-label="在线"></span>' +
                       '<span class="node-name">' + escapeHtml(name) + "</span>" +
                     "</div>" +
-                    '<span class="mono-badge">' + escapeHtml(jobs + " 活跃任务") + "</span>" +
+                    '<span class="mono-badge">' + escapeHtml(jobText) + "</span>" +
                   "</div>" +
                   '<div class="node-gpu-row">' +
                     "<span>" + escapeHtml(gpuName) + "</span>" +
@@ -953,6 +1175,12 @@
           setProviderStatus("测试请求失败", "err");
         }
       }
+
+      navButtons.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          setActiveTab(btn.dataset.consoleTab);
+        });
+      });
 
       el.authForm.addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -1205,6 +1433,7 @@
       if (el.btnThemeDash) el.btnThemeDash.addEventListener("click", toggleTheme);
 
       initTheme();
+      initActiveTab();
       checkSession();
     })();
   </script>

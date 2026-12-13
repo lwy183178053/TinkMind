@@ -112,6 +112,41 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 		serveEmbedded(c, name, ct, false)
 	})
 
+	r.GET("/vendor/*filepath", func(c *gin.Context) {
+		raw := c.Param("filepath")
+		if raw == "" || strings.Contains(raw, "\\") || strings.ContainsRune(raw, 0) || strings.Contains(raw, "..") {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		cleaned := path.Clean("/" + raw)
+		sub := strings.TrimPrefix(cleaned, "/")
+		if sub == "" || sub == "." || strings.HasPrefix(sub, "..") {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		embedPath := "vendor/" + sub
+		data, err := fs.ReadFile(staticFS, embedPath)
+		if err != nil {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		ct := "application/octet-stream"
+		switch strings.ToLower(path.Ext(sub)) {
+		case ".js":
+			ct = "application/javascript; charset=utf-8"
+		case ".css":
+			ct = "text/css; charset=utf-8"
+		case ".woff2":
+			ct = "font/woff2"
+		case ".svg":
+			ct = "image/svg+xml; charset=utf-8"
+		case ".json":
+			ct = "application/json; charset=utf-8"
+		}
+		c.Header("Cache-Control", "public, max-age=86400")
+		c.Data(http.StatusOK, ct, data)
+	})
+
 	// ==================== API & Sandbox Routes ====================
 	api := r.Group("/")
 	api.Use(rl.Middleware())
@@ -144,30 +179,6 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 			return
 		}
 		res := sandbox.ExecuteTool(c.Request.Context(), sandboxOpts, req.Name, req.Arguments)
-		c.JSON(http.StatusOK, res)
-	})
-
-	api.POST("/api/agent/chat/stream", func(c *gin.Context) {
-		raw, err := readBoundedBody(c)
-		if err != nil {
-			handleBodyReadErr(c, err)
-			return
-		}
-		proxySvc.StreamAgentChat(c.Writer, c.Request, raw)
-	})
-
-	api.POST("/api/context/compact", func(c *gin.Context) {
-		raw, err := readBoundedBody(c)
-		if err != nil {
-			handleBodyReadErr(c, err)
-			return
-		}
-		var req proxy.CompactRequest
-		if !bindJSONBytes(raw, &req) {
-			c.JSON(http.StatusBadRequest, gin.H{"detail": "invalid compact request JSON"})
-			return
-		}
-		res := proxySvc.CompactContext(c.Request.Context(), req)
 		c.JSON(http.StatusOK, res)
 	})
 
@@ -250,23 +261,18 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 	api.POST("/api/infer/context", proxyHandler)
 	api.POST("/api/infer/generate", proxyHandler)
 	api.POST("/api/infer/generate/stream", proxyHandler)
-	api.POST("/api/infer/chat", proxyHandler)
-	api.POST("/api/infer/chat/stream", proxyHandler)
-	api.Any("/v1/*path", func(c *gin.Context) {
-		subPath := c.Param("path")
-		switch {
-		case c.Request.Method == http.MethodGet && subPath == "/models":
-			proxySvc.HandleOpenAIModels(c.Writer, c.Request)
-		case c.Request.Method == http.MethodPost && subPath == "/chat/completions":
-			raw, err := readBoundedBody(c)
-			if err != nil {
-				handleBodyReadErr(c, err)
-				return
-			}
-			proxySvc.HandleOpenAIChatCompletions(c.Writer, c.Request, raw)
-		default:
-			proxyHandler(c)
+
+	// Sole unified chat/inference/agent protocol: Open Responses
+	api.GET("/v1/models", func(c *gin.Context) {
+		proxySvc.HandleOpenAIModels(c.Writer, c.Request)
+	})
+	api.POST("/v1/responses", func(c *gin.Context) {
+		raw, err := readBoundedBody(c)
+		if err != nil {
+			handleBodyReadErr(c, err)
+			return
 		}
+		proxySvc.HandleOpenResponses(c.Writer, c.Request, raw)
 	})
 
 	// Gated Model-Admin endpoints (default 403 unless TINKMIND_ENABLE_MODEL_ADMIN=true or valid X-Admin-Token)

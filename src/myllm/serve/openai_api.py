@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..config import AppConfig
 from .model_manager import ModelManager, resolve_early_exit_threshold
-from .tools import parse_tool_call_payload
+from .tools import BUILTIN_TOOL_SCHEMAS, parse_tool_call_payload
 
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 _TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
@@ -120,6 +120,19 @@ def _normalize_stop(stop: Optional[Union[str, List[str]]]) -> Optional[List[str]
     return [s for s in stop if isinstance(s, str) and s]
 
 
+def _resolve_stop_with_tools(
+    stop: Optional[Union[str, List[str]]],
+    tools: Optional[Sequence[Dict[str, Any]]],
+) -> Optional[List[str]]:
+    stop_seqs = _normalize_stop(stop)
+    if tools:
+        base = list(stop_seqs) if stop_seqs else []
+        if "<tool_response>" not in base:
+            base.append("<tool_response>")
+        return base
+    return stop_seqs
+
+
 def _extract_text_content(content: Any) -> str:
     if content is None:
         return ""
@@ -140,21 +153,77 @@ def _extract_text_content(content: Any) -> str:
     return str(content)
 
 
+def _get_builtin_web_search_schema() -> Dict[str, Any]:
+    for schema in BUILTIN_TOOL_SCHEMAS:
+        if schema.get("name") == "web_search":
+            return dict(schema)
+    return {
+        "name": "web_search",
+        "description": "实时联网搜索。遇不确定事实、最新资讯、天气或需查证信息时调用。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "搜索关键词"},
+                "top_k": {"type": "integer", "description": "返回条数（1-5，默认 3）"},
+            },
+            "required": ["query"],
+        },
+    }
+
+
 def _format_tools_block(tools: Sequence[Dict[str, Any]]) -> str:
-    normalized: List[Dict[str, Any]] = []
+    explicit_names: set[str] = set()
+    candidates: List[Tuple[bool, Dict[str, Any]]] = []
     for t in tools:
         if not isinstance(t, dict):
             continue
         if t.get("type") == "function" and isinstance(t.get("function"), dict):
-            normalized.append(t["function"])
-        elif t.get("name"):
-            normalized.append(
-                {
-                    "name": t["name"],
-                    "description": t.get("description", ""),
-                    "parameters": t.get("parameters", {"type": "object", "properties": {}}),
-                }
+            fn = t["function"]
+            name = str(fn.get("name") or "").strip()
+            if not name:
+                continue
+            explicit_names.add(name.lower())
+            candidates.append(
+                (
+                    False,
+                    {
+                        "name": name,
+                        "description": fn.get("description", ""),
+                        "parameters": fn.get("parameters", {"type": "object", "properties": {}}),
+                    },
+                )
             )
+        elif t.get("name"):
+            name = str(t["name"]).strip()
+            if not name:
+                continue
+            explicit_names.add(name.lower())
+            candidates.append(
+                (
+                    False,
+                    {
+                        "name": name,
+                        "description": t.get("description", ""),
+                        "parameters": t.get("parameters", {"type": "object", "properties": {}}),
+                    },
+                )
+            )
+        elif str(t.get("type") or "").strip().lower() in ("web_search", "web_search_preview"):
+            candidates.append((True, _get_builtin_web_search_schema()))
+
+    normalized: List[Dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for is_builtin, schema in candidates:
+        key = str(schema.get("name") or "").strip().lower()
+        if not key:
+            continue
+        if is_builtin and key in explicit_names:
+            continue
+        if key in seen_names:
+            continue
+        seen_names.add(key)
+        normalized.append(schema)
+
     if not normalized:
         return ""
     schema_json = json.dumps(normalized, ensure_ascii=False)
@@ -213,6 +282,49 @@ def _convert_chat_messages(raw_messages: Sequence[OpenAIMessage]) -> List[Dict[s
     return converted
 
 
+def _format_web_search_call_summary(item: Dict[str, Any]) -> Optional[str]:
+    query = str(item.get("query") or "").strip()
+    if not query and isinstance(item.get("action"), dict):
+        query = str(item["action"].get("query") or "").strip()
+    if not query and isinstance(item.get("queries"), list):
+        for q in item["queries"]:
+            if isinstance(q, str) and q.strip():
+                query = q.strip()
+                break
+
+    results = item.get("results")
+    snippets: List[str] = []
+    if isinstance(results, list):
+        for r in results[:5]:
+            if isinstance(r, dict):
+                title = str(r.get("title") or "").strip()
+                snip = str(r.get("snippet") or r.get("content") or r.get("description") or "").strip()
+                url = str(r.get("url") or r.get("link") or "").strip()
+                parts = [p for p in (title, snip) if p]
+                entry = ": ".join(parts)
+                if url:
+                    entry = f"{entry} ({url})" if entry else url
+                if entry:
+                    snippets.append(entry)
+            elif r:
+                s = str(r).strip()
+                if s:
+                    snippets.append(s)
+    elif isinstance(results, dict):
+        s = json.dumps(results, ensure_ascii=False)
+        if s and s != "{}":
+            snippets.append(s[:500])
+    elif isinstance(results, str) and results.strip():
+        snippets.append(results.strip()[:500])
+
+    if not query and not snippets:
+        return None
+    header = f"[web_search: {query}]" if query else "[web_search]"
+    if snippets:
+        return f"{header} " + " | ".join(snippets)
+    return header
+
+
 def _convert_responses_input(
     inp: Union[str, List[Any]],
     instructions: Optional[str],
@@ -232,6 +344,13 @@ def _convert_responses_input(
         if not isinstance(item, dict):
             continue
         itype = str(item.get("type", "")).lower()
+        if itype == "reasoning":
+            continue
+        if itype == "web_search_call":
+            ws_summary = _format_web_search_call_summary(item)
+            if ws_summary:
+                messages.append({"role": "assistant", "content": ws_summary})
+            continue
         if itype == "function_call_output":
             out_val = str(item.get("output", ""))
             wrapped = (
@@ -459,6 +578,439 @@ class _StreamThinkSplitter(_StreamStructuredSplitter):
         return self.state == "think"
 
 
+class _OpenResponsesStreamState:
+    """
+    Stateful Open Responses SSE event builder shared by `/v1/responses` and `RelayWorker`.
+    Lazily opens `reasoning`, `message`, and `function_call` output items with monotonic `output_index`.
+    """
+
+    def __init__(
+        self,
+        *,
+        model_id: str,
+        instructions: Optional[str] = None,
+        resp_id: Optional[str] = None,
+        created_at: Optional[int] = None,
+    ) -> None:
+        self.resp_id = resp_id or f"resp_{uuid.uuid4().hex[:24]}"
+        self.created_at = int(created_at if created_at is not None else time.time())
+        self.model_id = model_id
+        self.instructions = instructions
+        self.next_output_index = 0
+        self.out_items: List[Dict[str, Any]] = []
+        self.open_reasoning: Optional[Dict[str, Any]] = None
+        self.open_message: Optional[Dict[str, Any]] = None
+        self.all_visible_parts: List[str] = []
+        self.all_reasoning_parts: List[str] = []
+        self.emitted_message_count = 0
+        self.emitted_fc_count = 0
+
+    def start_events(self) -> List[Tuple[str, Dict[str, Any]]]:
+        base_resp = {
+            "id": self.resp_id,
+            "object": "response",
+            "created_at": self.created_at,
+            "status": "in_progress",
+            "model": self.model_id,
+            "output": [],
+        }
+        return [
+            ("response.created", {"type": "response.created", "response": base_resp}),
+            ("response.in_progress", {"type": "response.in_progress", "response": base_resp}),
+        ]
+
+    def _close_reasoning(self) -> List[Tuple[str, Dict[str, Any]]]:
+        if self.open_reasoning is None:
+            return []
+        rs = self.open_reasoning
+        self.open_reasoning = None
+        text = "".join(rs["parts"]).strip()
+        item = {
+            "id": rs["id"],
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": text}],
+        }
+        self.out_items.append(item)
+        return [
+            (
+                "response.reasoning_summary_text.done",
+                {
+                    "type": "response.reasoning_summary_text.done",
+                    "item_id": rs["id"],
+                    "output_index": rs["output_index"],
+                    "summary_index": 0,
+                    "text": text,
+                },
+            ),
+            (
+                "response.output_item.done",
+                {
+                    "type": "response.output_item.done",
+                    "output_index": rs["output_index"],
+                    "item": item,
+                },
+            ),
+        ]
+
+    def _close_message(self) -> List[Tuple[str, Dict[str, Any]]]:
+        if self.open_message is None:
+            return []
+        msg = self.open_message
+        self.open_message = None
+        text = "".join(msg["parts"])
+        part = {"type": "output_text", "text": text, "annotations": []}
+        item = {
+            "id": msg["id"],
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [part],
+        }
+        self.out_items.append(item)
+        return [
+            (
+                "response.output_text.done",
+                {
+                    "type": "response.output_text.done",
+                    "item_id": msg["id"],
+                    "output_index": msg["output_index"],
+                    "content_index": 0,
+                    "text": text,
+                },
+            ),
+            (
+                "response.content_part.done",
+                {
+                    "type": "response.content_part.done",
+                    "item_id": msg["id"],
+                    "output_index": msg["output_index"],
+                    "content_index": 0,
+                    "part": part,
+                },
+            ),
+            (
+                "response.output_item.done",
+                {
+                    "type": "response.output_item.done",
+                    "output_index": msg["output_index"],
+                    "item": item,
+                },
+            ),
+        ]
+
+    def handle_piece(self, field_name: str, piece: Any) -> List[Tuple[str, Dict[str, Any]]]:
+        events: List[Tuple[str, Dict[str, Any]]] = []
+        if field_name == "reasoning_content":
+            piece_str = str(piece)
+            if not piece_str:
+                return []
+            events.extend(self._close_message())
+            if self.open_reasoning is None:
+                rs_id = f"rs_{uuid.uuid4().hex[:24]}"
+                idx = self.next_output_index
+                self.next_output_index += 1
+                self.open_reasoning = {"id": rs_id, "output_index": idx, "parts": []}
+                events.append(
+                    (
+                        "response.output_item.added",
+                        {
+                            "type": "response.output_item.added",
+                            "output_index": idx,
+                            "item": {
+                                "id": rs_id,
+                                "type": "reasoning",
+                                "status": "in_progress",
+                                "summary": [],
+                            },
+                        },
+                    )
+                )
+            rs = self.open_reasoning
+            rs["parts"].append(piece_str)
+            self.all_reasoning_parts.append(piece_str)
+            events.append(
+                (
+                    "response.reasoning_summary_text.delta",
+                    {
+                        "type": "response.reasoning_summary_text.delta",
+                        "item_id": rs["id"],
+                        "output_index": rs["output_index"],
+                        "summary_index": 0,
+                        "delta": piece_str,
+                    },
+                )
+            )
+            return events
+
+        if field_name == "tool_call":
+            events.extend(self._close_reasoning())
+            events.extend(self._close_message())
+            fc_id = f"fc_{uuid.uuid4().hex[:24]}"
+            idx = self.next_output_index
+            self.next_output_index += 1
+            self.emitted_fc_count += 1
+            call_id = str(piece.get("id") or f"call_{uuid.uuid4().hex[:24]}")
+            fn = piece.get("function") if isinstance(piece.get("function"), dict) else {}
+            name = str(fn.get("name") or "")
+            args_str = str(fn.get("arguments") or "{}")
+            added_item = {
+                "id": fc_id,
+                "type": "function_call",
+                "status": "in_progress",
+                "call_id": call_id,
+                "name": name,
+                "arguments": "",
+            }
+            done_item = {
+                "id": fc_id,
+                "type": "function_call",
+                "status": "completed",
+                "call_id": call_id,
+                "name": name,
+                "arguments": args_str,
+            }
+            self.out_items.append(done_item)
+            events.append(
+                (
+                    "response.output_item.added",
+                    {
+                        "type": "response.output_item.added",
+                        "output_index": idx,
+                        "item": added_item,
+                    },
+                )
+            )
+            events.append(
+                (
+                    "response.function_call_arguments.delta",
+                    {
+                        "type": "response.function_call_arguments.delta",
+                        "item_id": fc_id,
+                        "output_index": idx,
+                        "delta": args_str,
+                    },
+                )
+            )
+            events.append(
+                (
+                    "response.function_call_arguments.done",
+                    {
+                        "type": "response.function_call_arguments.done",
+                        "item_id": fc_id,
+                        "output_index": idx,
+                        "name": name,
+                        "arguments": args_str,
+                    },
+                )
+            )
+            events.append(
+                (
+                    "response.output_item.done",
+                    {
+                        "type": "response.output_item.done",
+                        "output_index": idx,
+                        "item": done_item,
+                    },
+                )
+            )
+            return events
+
+        # Default: visible text content ("content")
+        piece_str = str(piece)
+        if not piece_str:
+            return []
+        events.extend(self._close_reasoning())
+        if self.open_message is None:
+            msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+            idx = self.next_output_index
+            self.next_output_index += 1
+            self.emitted_message_count += 1
+            self.open_message = {"id": msg_id, "output_index": idx, "parts": []}
+            events.append(
+                (
+                    "response.output_item.added",
+                    {
+                        "type": "response.output_item.added",
+                        "output_index": idx,
+                        "item": {
+                            "id": msg_id,
+                            "type": "message",
+                            "status": "in_progress",
+                            "role": "assistant",
+                            "content": [],
+                        },
+                    },
+                )
+            )
+            events.append(
+                (
+                    "response.content_part.added",
+                    {
+                        "type": "response.content_part.added",
+                        "item_id": msg_id,
+                        "output_index": idx,
+                        "content_index": 0,
+                        "part": {"type": "output_text", "text": "", "annotations": []},
+                    },
+                )
+            )
+        msg = self.open_message
+        msg["parts"].append(piece_str)
+        self.all_visible_parts.append(piece_str)
+        events.append(
+            (
+                "response.output_text.delta",
+                {
+                    "type": "response.output_text.delta",
+                    "item_id": msg["id"],
+                    "output_index": msg["output_index"],
+                    "content_index": 0,
+                    "delta": piece_str,
+                },
+            )
+        )
+        return events
+
+    def finish_events(
+        self,
+        done_ev: Optional[Dict[str, Any]],
+        *,
+        effort_label: Optional[str],
+        enable_thinking: Optional[bool],
+        include_tinkmind_always: bool = False,
+        early_exit_fallback: Optional[float] = None,
+    ) -> Tuple[List[Tuple[str, Dict[str, Any]]], Dict[str, Any]]:
+        events: List[Tuple[str, Dict[str, Any]]] = []
+        events.extend(self._close_reasoning())
+        events.extend(self._close_message())
+
+        if self.emitted_message_count == 0 and self.emitted_fc_count == 0:
+            msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+            idx = self.next_output_index
+            self.next_output_index += 1
+            self.emitted_message_count += 1
+            empty_part = {"type": "output_text", "text": "", "annotations": []}
+            empty_item = {
+                "id": msg_id,
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [empty_part],
+            }
+            events.append(
+                (
+                    "response.output_item.added",
+                    {
+                        "type": "response.output_item.added",
+                        "output_index": idx,
+                        "item": {
+                            "id": msg_id,
+                            "type": "message",
+                            "status": "in_progress",
+                            "role": "assistant",
+                            "content": [],
+                        },
+                    },
+                )
+            )
+            events.append(
+                (
+                    "response.content_part.added",
+                    {
+                        "type": "response.content_part.added",
+                        "item_id": msg_id,
+                        "output_index": idx,
+                        "content_index": 0,
+                        "part": empty_part,
+                    },
+                )
+            )
+            events.append(
+                (
+                    "response.output_text.done",
+                    {
+                        "type": "response.output_text.done",
+                        "item_id": msg_id,
+                        "output_index": idx,
+                        "content_index": 0,
+                        "text": "",
+                    },
+                )
+            )
+            events.append(
+                (
+                    "response.content_part.done",
+                    {
+                        "type": "response.content_part.done",
+                        "item_id": msg_id,
+                        "output_index": idx,
+                        "content_index": 0,
+                        "part": empty_part,
+                    },
+                )
+            )
+            events.append(
+                (
+                    "response.output_item.done",
+                    {
+                        "type": "response.output_item.done",
+                        "output_index": idx,
+                        "item": empty_item,
+                    },
+                )
+            )
+            self.out_items.append(empty_item)
+
+        full_text = "".join(self.all_visible_parts)
+        done_data = done_ev or {}
+        in_tok = int(done_data.get("prompt_tokens") or 0)
+        out_tok = int(done_data.get("completion_tokens") or 0)
+        completed_resp: Dict[str, Any] = {
+            "id": self.resp_id,
+            "object": "response",
+            "created_at": self.created_at,
+            "status": "completed",
+            "error": None,
+            "incomplete_details": (
+                {"reason": "max_output_tokens"}
+                if done_data.get("finish_reason") == "length"
+                else None
+            ),
+            "instructions": self.instructions,
+            "model": self.model_id,
+            "output": self.out_items,
+            "output_text": full_text,
+            "usage": {
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "total_tokens": in_tok + out_tok,
+            },
+        }
+        if done_ev is not None or include_tinkmind_always:
+            latency_ms = done_data.get("latency_ms", 0.0)
+            ee_thr = done_data.get("early_exit_threshold")
+            if ee_thr is None:
+                ee_thr = early_exit_fallback
+            completed_resp["tinkmind"] = {
+                "avg_exit_steps": done_data.get("avg_exit_steps", 0.0),
+                "exit_distribution": done_data.get("exit_distribution", []),
+                "latency_ms": latency_ms,
+                "elapsed_ms": latency_ms,
+                "tokens_per_sec": done_data.get("tokens_per_sec", 0.0),
+                "early_exit_threshold": ee_thr,
+                "reasoning_effort": effort_label,
+                "enable_thinking": bool(enable_thinking),
+            }
+        events.append(
+            (
+                "response.completed",
+                {"type": "response.completed", "response": completed_resp},
+            )
+        )
+        return events, completed_resp
+
+
 async def _async_stream_from_sync(
     mm: ModelManager,
     prompt: str,
@@ -559,7 +1111,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
 
         msgs = _inject_tools_into_messages(_convert_chat_messages(req.messages), req.tools)
         max_new = req.max_completion_tokens or req.max_tokens
-        stop_seqs = _normalize_stop(req.stop)
+        stop_seqs = _resolve_stop_with_tools(req.stop, req.tools)
         resolved, effort_label = mm.resolve_inference_params(
             reasoning_effort=req.reasoning_effort,
             early_exit_threshold=req.early_exit_threshold,
@@ -854,11 +1406,19 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                 code="model_not_loaded",
             )
 
+        if (isinstance(req.input, str) and not req.input) or (isinstance(req.input, list) and not req.input):
+            return _openai_error(
+                "input must be a non-empty string or array",
+                status_code=400,
+                err_type="invalid_request_error",
+                code="invalid_request",
+            )
+
         msgs = _inject_tools_into_messages(
             _convert_responses_input(req.input, req.instructions),
             req.tools,
         )
-        stop_seqs = _normalize_stop(req.stop)
+        stop_seqs = _resolve_stop_with_tools(req.stop, req.tools)
         raw_effort = req.reasoning_effort or (
             req.reasoning.get("effort") if isinstance(req.reasoning, dict) else None
         )
@@ -977,146 +1537,58 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
             def _fmt(event: str, payload: Dict[str, Any]) -> str:
                 return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
-            base_resp = {
-                "id": resp_id,
-                "object": "response",
-                "created_at": created_at,
-                "status": "in_progress",
-                "model": model_id,
-                "output": [],
-            }
-            yield _fmt("response.created", {"type": "response.created", "response": base_resp})
-            yield _fmt(
-                "response.output_item.added",
-                {
-                    "type": "response.output_item.added",
-                    "output_index": 0,
-                    "item": {
-                        "id": msg_id,
-                        "type": "message",
-                        "status": "in_progress",
-                        "role": "assistant",
-                        "content": [],
-                    },
-                },
+            stream_state = _OpenResponsesStreamState(
+                model_id=model_id,
+                instructions=req.instructions,
+                resp_id=resp_id,
+                created_at=created_at,
             )
-            yield _fmt(
-                "response.content_part.added",
-                {
-                    "type": "response.content_part.added",
-                    "item_id": msg_id,
-                    "output_index": 0,
-                    "content_index": 0,
-                    "part": {"type": "output_text", "text": "", "annotations": []},
-                },
-            )
+            for ev_name, ev_payload in stream_state.start_events():
+                yield _fmt(ev_name, ev_payload)
 
-            acc_parts: List[str] = []
-            acc_reasoning: List[str] = []
-            splitter = _StreamThinkSplitter(start_in_think=(req.enable_thinking is True))
+            splitter = _StreamStructuredSplitter(
+                start_in_think=(req.enable_thinking is True),
+                parse_tools=True,
+            )
             done_ev: Optional[Dict[str, Any]] = None
-
-            def _emit_response_delta(field_name: str, piece: str) -> str:
-                if field_name == "reasoning_content":
-                    acc_reasoning.append(piece)
-                    return _fmt(
-                        "response.reasoning_summary_text.delta",
-                        {
-                            "type": "response.reasoning_summary_text.delta",
-                            "item_id": msg_id,
-                            "output_index": 0,
-                            "summary_index": 0,
-                            "delta": piece,
-                        },
-                    )
-                acc_parts.append(piece)
-                return _fmt(
-                    "response.output_text.delta",
-                    {
-                        "type": "response.output_text.delta",
-                        "item_id": msg_id,
-                        "output_index": 0,
-                        "content_index": 0,
-                        "delta": piece,
-                    },
-                )
 
             async for ev in _async_stream_from_sync(mm, prompt, gen_kwargs):
                 if ev["type"] == "delta":
                     for field_name, piece in splitter.feed(ev["delta"]):
-                        yield _emit_response_delta(field_name, piece)
+                        for ev_name, ev_payload in stream_state.handle_piece(field_name, piece):
+                            yield _fmt(ev_name, ev_payload)
                 elif ev["type"] == "done":
                     done_ev = ev
                 elif ev["type"] == "error":
-                    yield _fmt("error", {"type": "error", "message": ev["error"]})
+                    yield _fmt(
+                        "response.failed",
+                        {
+                            "type": "response.failed",
+                            "response": {
+                                "id": resp_id,
+                                "object": "response",
+                                "created_at": created_at,
+                                "status": "failed",
+                                "model": model_id,
+                                "error": {"message": ev["error"], "code": "server_error"},
+                            },
+                        },
+                    )
                     return
 
             for field_name, piece in splitter.flush():
-                yield _emit_response_delta(field_name, piece)
+                for ev_name, ev_payload in stream_state.handle_piece(field_name, piece):
+                    yield _fmt(ev_name, ev_payload)
 
-            full_text = "".join(acc_parts)
-            full_reasoning = "".join(acc_reasoning).strip()
-            yield _fmt(
-                "response.output_text.done",
-                {
-                    "type": "response.output_text.done",
-                    "item_id": msg_id,
-                    "output_index": 0,
-                    "content_index": 0,
-                    "text": full_text,
-                },
+            end_events, _ = stream_state.finish_events(
+                done_ev,
+                effort_label=effort_label,
+                enable_thinking=req.enable_thinking,
+                include_tinkmind_always=False,
+                early_exit_fallback=resolved.get("early_exit_threshold"),
             )
-
-            final_msg = {
-                "id": msg_id,
-                "type": "message",
-                "status": "completed",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": full_text, "annotations": []}],
-            }
-            yield _fmt(
-                "response.output_item.done",
-                {"type": "response.output_item.done", "output_index": 0, "item": final_msg},
-            )
-
-            out_items: List[Dict[str, Any]] = []
-            if full_reasoning:
-                out_items.append(
-                    {
-                        "id": f"rs_{uuid.uuid4().hex[:24]}",
-                        "type": "reasoning",
-                        "summary": [{"type": "summary_text", "text": full_reasoning}],
-                    }
-                )
-            out_items.append(final_msg)
-
-            in_tok = int((done_ev or {}).get("prompt_tokens", 0))
-            out_tok = int((done_ev or {}).get("completion_tokens", 0))
-            completed_resp: Dict[str, Any] = {
-                "id": resp_id,
-                "object": "response",
-                "created_at": created_at,
-                "status": "completed",
-                "model": model_id,
-                "output": out_items,
-                "output_text": full_text,
-                "usage": {
-                    "input_tokens": in_tok,
-                    "output_tokens": out_tok,
-                    "total_tokens": in_tok + out_tok,
-                },
-            }
-            if done_ev is not None:
-                completed_resp["tinkmind"] = {
-                    "avg_exit_steps": done_ev["avg_exit_steps"],
-                    "exit_distribution": done_ev["exit_distribution"],
-                    "latency_ms": done_ev["latency_ms"],
-                    "tokens_per_sec": done_ev["tokens_per_sec"],
-                    "early_exit_threshold": done_ev["early_exit_threshold"],
-                    "reasoning_effort": effort_label,
-                    "enable_thinking": bool(req.enable_thinking),
-                }
-            yield _fmt("response.completed", {"type": "response.completed", "response": completed_resp})
+            for ev_name, ev_payload in end_events:
+                yield _fmt(ev_name, ev_payload)
 
         return StreamingResponse(
             _sse_responses(),

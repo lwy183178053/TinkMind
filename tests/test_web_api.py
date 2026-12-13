@@ -789,3 +789,129 @@ def test_responses_stream_flush_reasoning_delta_and_think_splitter_contract() ->
     assert reasoning_deltas[-1] == "<"
     completed = [d for ev, d in sse_events if ev == "response.completed"][-1]["response"]
     assert completed["output"][0]["summary"][0]["text"] == "thinking step<"
+
+
+def test_responses_structured_tool_call_lazy_message_and_input_helpers() -> None:
+    """Verify /v1/responses lazy message creation for <think>...<tool_call>, _convert_responses_input, and _format_tools_block."""
+    from myllm.serve.openai_api import _convert_responses_input, _format_tools_block
+
+    # 1. _convert_responses_input ignores `reasoning` items and summarizes `web_search_call` items
+    converted = _convert_responses_input(
+        [
+            {"type": "message", "role": "user", "content": "查一下天气"},
+            {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "内部思考"}]},
+            {
+                "type": "web_search_call",
+                "id": "ws_1",
+                "action": {"type": "search", "query": "北京天气"},
+                "results": [{"title": "北京预报", "snippet": "晴 22°C", "url": "https://weather.example/bj"}],
+            },
+            {"type": "web_search_call", "id": "ws_empty"},
+            {"type": "function_call", "call_id": "call_1", "name": "calculator", "arguments": '{"expression":"1+1"}'},
+            {"type": "function_call_output", "call_id": "call_1", "output": '{"result":2}'},
+        ],
+        instructions="Be helpful.",
+    )
+    assert converted[0] == {"role": "system", "content": "Be helpful."}
+    assert not any("内部思考" in m["content"] for m in converted)
+    ws_msgs = [m for m in converted if "[web_search: 北京天气]" in m["content"]]
+    assert len(ws_msgs) == 1 and ws_msgs[0]["role"] == "assistant" and "晴 22°C" in ws_msgs[0]["content"]
+    assert len(converted) == 5  # system + user + ws_summary + function_call + function_call_output
+
+    # 2. _format_tools_block handles {"type": "web_search"} and deduplicates same-name client function override
+    block_builtin = _format_tools_block(
+        [
+            {"type": "web_search"},
+            {"type": "function", "name": "calculator", "description": "calc", "parameters": {"type": "object"}},
+        ]
+    )
+    assert '"name": "web_search"' in block_builtin
+    assert '"name": "calculator"' in block_builtin
+
+    block_override = _format_tools_block(
+        [
+            {"type": "web_search"},
+            {"type": "function", "name": "web_search", "description": "client override", "parameters": {"type": "object"}},
+        ]
+    )
+    assert block_override.count('"name": "web_search"') == 1
+    assert "client override" in block_override
+
+    # 3. /v1/responses SSE <think>...<tool_call> lazy message (no phantom empty message) + <tool_response> stop
+    seen_stops: list = []
+
+    class _StubToolResponsesMM:
+        def get_status(self):
+            return {"loaded": True, "model_name": "TinkMind-1.3B"}
+
+        def get_active_preset_bundle(self):
+            return {"profile_key": "TinkMind-1.3B", "presets": {"medium": {"early_exit_threshold": 0.78}}}
+
+        def resolve_inference_params(self, **kw):
+            return (
+                {
+                    "early_exit_threshold": 0.78,
+                    "max_new_tokens": 64,
+                    "temperature": 0.0,
+                    "top_p": 1.0,
+                    "repetition_penalty": 1.0,
+                    "top_k": 0,
+                    "no_repeat_ngram_size": 0,
+                    "frequency_penalty": 0.0,
+                },
+                "medium",
+            )
+
+        def build_chat_prompt(self, messages, system_prompt=None, enable_thinking=None) -> str:
+            return "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+
+        def extract_prior_assistant_tokens(self, messages):
+            return []
+
+        def stream_generate(self, prompt: str, **kw) -> Iterator[dict]:
+            seen_stops.append(kw.get("stop"))
+            yield {"type": "delta", "delta": "先思考用计算器</think>\n"}
+            yield {"type": "delta", "delta": '<tool_call>\n{"name":"calculator","arguments":{"expression":"6*7"}}\n</tool_call>'}
+            yield {
+                "type": "done",
+                "prompt_tokens": 12,
+                "completion_tokens": 9,
+                "finish_reason": "stop",
+                "avg_exit_steps": 1.5,
+                "exit_distribution": [0.5, 0.5],
+                "latency_ms": 12.0,
+                "tokens_per_sec": 75.0,
+                "early_exit_threshold": 0.78,
+            }
+
+    app = create_app(config=AppConfig(), model_manager=_StubToolResponsesMM())  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        with client.stream(
+            "POST",
+            "/v1/responses",
+            json={
+                "model": "TinkMind-1.3B",
+                "input": "6*7=?",
+                "tools": [{"type": "function", "name": "calculator", "parameters": {"type": "object"}}],
+                "enable_thinking": True,
+                "stream": True,
+            },
+        ) as resp:
+            assert resp.status_code == 200
+            sse_events = []
+            cur_ev = None
+            for ln in resp.iter_lines():
+                if ln.startswith("event: "):
+                    cur_ev = ln[7:]
+                elif ln.startswith("data: "):
+                    sse_events.append((cur_ev, json.loads(ln[6:])))
+
+    assert seen_stops == [["<tool_response>"]]
+    added_types = [d["item"]["type"] for ev, d in sse_events if ev == "response.output_item.added"]
+    assert added_types == ["reasoning", "function_call"]
+    assert not any(ev == "response.output_text.delta" for ev, _ in sse_events)
+    fc_done = [d for ev, d in sse_events if ev == "response.function_call_arguments.done"]
+    assert len(fc_done) == 1 and fc_done[0]["name"] == "calculator"
+    assert json.loads(fc_done[0]["arguments"]) == {"expression": "6*7"}
+    completed = [d for ev, d in sse_events if ev == "response.completed"][-1]["response"]
+    assert [it["type"] for it in completed["output"]] == ["reasoning", "function_call"]

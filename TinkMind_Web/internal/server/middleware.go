@@ -138,28 +138,6 @@ func ModelAdminGateMiddleware(cfg config.Config) gin.HandlerFunc {
 	}
 }
 
-func AdminTokenGateMiddleware(cfg config.Config) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		expected := strings.TrimSpace(cfg.AdminToken)
-		provided := strings.TrimSpace(c.GetHeader("X-Admin-Token"))
-		if expected == "" || provided == "" {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-				"detail": "admin token required",
-				"error":  "unauthorized",
-			})
-			return
-		}
-		if len(provided) != len(expected) || subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
-				"detail": "invalid admin token",
-				"error":  "forbidden",
-			})
-			return
-		}
-		c.Next()
-	}
-}
-
 const (
 	ConsoleCookieName = "tinkmind_console"
 	consoleCookieTTL  = 24 * time.Hour
