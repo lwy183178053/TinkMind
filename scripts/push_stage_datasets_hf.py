@@ -17,14 +17,12 @@ Security & Safety:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import sys
-import tempfile
 import time
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 os.environ.setdefault("PYTHONUNBUFFERED", "1")
 
@@ -35,6 +33,13 @@ if str(PROJECT_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 from audit_datasets import VOCAB_SIZE, audit_grpo_jsonl, audit_tokenized_jsonl  # noqa: E402
+from push_dataset_hf import (  # noqa: E402
+    _is_readme_path,
+    _sha256_file,
+    resolve_hf_token,
+    validate_no_readme_in_paths,
+    verify_no_remote_readme,
+)
 
 DEFAULT_DATASET_REPO = "applewen/loopmind-datasets"
 
@@ -45,63 +50,6 @@ PRESERVED_UNTOUCHED_PATHS = (
     "specialty/",
     "dataset_manifest.json",
 )
-
-
-def resolve_hf_token() -> Optional[str]:
-    """Resolve HF token strictly from environment variables or local HF CLI cache."""
-    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
-        val = os.environ.get(key, "").strip()
-        if val:
-            return val
-    try:
-        from huggingface_hub import get_token
-
-        tok = get_token()
-        return tok.strip() if isinstance(tok, str) and tok.strip() else None
-    except Exception:
-        return None
-
-
-def _is_readme_path(path_str: str) -> bool:
-    norm = str(path_str).replace("\\", "/").strip("/")
-    if not norm:
-        return False
-    return any(part.strip().lower().startswith("readme") for part in norm.split("/") if part.strip())
-
-
-def validate_no_readme_in_paths(
-    paths: Iterable[str],
-    repo_id: Optional[str] = None,
-) -> None:
-    """Reject any case-insensitive `readme*` file in staged upload paths."""
-    offending = sorted({str(p) for p in paths if _is_readme_path(str(p))})
-    if offending:
-        target = repo_id or DEFAULT_DATASET_REPO
-        raise ValueError(
-            f"NO-README policy violation for {target}: refusing to stage/upload README files: {offending}"
-        )
-
-
-def verify_no_remote_readme(api: Any, repo_id: str) -> List[str]:
-    """Verify via `HfApi.list_repo_files()` that zero `readme*` entries exist in `repo_id`."""
-    repo_files = list(api.list_repo_files(repo_id=repo_id, repo_type="dataset"))
-    offending = sorted(f for f in repo_files if _is_readme_path(f))
-    if offending:
-        raise RuntimeError(
-            f"Remote NO-README policy violation in {repo_id}: found forbidden files {offending}"
-        )
-    return repo_files
-
-
-def _sha256_file(path: Path, chunk_size: int = 4 * 1024 * 1024) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while True:
-            buf = f.read(chunk_size)
-            if not buf:
-                break
-            h.update(buf)
-    return h.hexdigest()
 
 
 def build_posttrain_upload_plan(

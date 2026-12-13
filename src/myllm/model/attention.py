@@ -1,13 +1,71 @@
 from __future__ import annotations
 
-from typing import Optional, Tuple
+import sys
+from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from ..config import ModelConfig
-from .layers import RMSNorm, apply_rotary_pos_emb
+from .layers import RMSNorm, apply_rotary_pos_emb, isolated_probe_ctx
+
+
+_NATIVE_GQA_SDPA_CACHE: Dict[Tuple[int, torch.dtype], bool] = {}
+
+
+@torch.compiler.disable
+def _is_native_gqa_sdpa_fast(device: torch.device, dtype: torch.dtype) -> bool:
+    """
+    One-time probe checking whether `F.scaled_dot_product_attention(..., is_causal=True, enable_gqa=True)`
+    dispatches a fused Flash/cuDNN/Efficient kernel (never the slow O(T^2) MATH fallback).
+    Always returns False on Windows where PyTorch CUDA SDPA falls back to MATH for `enable_gqa=True`.
+    """
+    if sys.platform == "win32" or device.type != "cuda" or dtype not in (torch.bfloat16, torch.float16):
+        return False
+    dev_idx = int(device.index) if device.index is not None else int(torch.cuda.current_device())
+    key = (dev_idx, dtype)
+    cached = _NATIVE_GQA_SDPA_CACHE.get(key)
+    if cached is not None:
+        return cached
+    ok = False
+    try:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        with isolated_probe_ctx():
+            q = (
+                torch.linspace(-0.5, 0.5, 12 * 128 * 128, device=device, dtype=dtype)
+                .view(1, 12, 128, 128)
+                .detach()
+                .requires_grad_(True)
+            )
+            k = (
+                torch.linspace(-0.4, 0.4, 4 * 128 * 128, device=device, dtype=dtype)
+                .view(1, 4, 128, 128)
+                .detach()
+                .requires_grad_(True)
+            )
+            v = (
+                torch.linspace(-0.3, 0.3, 4 * 128 * 128, device=device, dtype=dtype)
+                .view(1, 4, 128, 128)
+                .detach()
+                .requires_grad_(True)
+            )
+            with sdpa_kernel(
+                [SDPBackend.FLASH_ATTENTION, SDPBackend.CUDNN_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]
+            ):
+                out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+                out.sum().backward()
+            ok = (
+                out.shape == q.shape
+                and k.grad is not None
+                and v.grad is not None
+                and bool(torch.isfinite(out).all().item())
+            )
+    except Exception:
+        ok = False
+    _NATIVE_GQA_SDPA_CACHE[key] = ok
+    return ok
 
 
 class GQAAttention(nn.Module):
@@ -39,6 +97,9 @@ class GQAAttention(nn.Module):
         self.use_gated_attn = bool(getattr(config, "use_gated_attn", False))
         if self.use_gated_attn:
             self.g_proj = nn.Linear(self.d_model, self.n_q_heads * self.head_dim, bias=False)
+        # Pre-probed per-dtype constant flags set by `maybe_compile_model` to avoid Dynamo graph breaks
+        self._native_gqa_fast_bf16: Optional[bool] = None
+        self._native_gqa_fast_fp16: Optional[bool] = None
 
     def forward(
         self,
@@ -100,55 +161,84 @@ class GQAAttention(nn.Module):
 
         kv_len = k.shape[2]
 
-        # Explicitly expand KV heads to Q heads so PyTorch dispatches fast cuDNN /
-        # Memory-Efficient SDPA instead of falling back to the slow MATH kernel
-        # when `enable_gqa=True` is set on Windows CUDA builds.
-        if self.n_kv_heads != self.n_q_heads:
-            n_rep = self.n_q_heads // self.n_kv_heads
-            k_attn = (
-                k[:, :, None, :, :]
-                .expand(bsz, self.n_kv_heads, n_rep, kv_len, self.head_dim)
-                .reshape(bsz, self.n_q_heads, kv_len, self.head_dim)
-            )
-            v_attn = (
-                v[:, :, None, :, :]
-                .expand(bsz, self.n_kv_heads, n_rep, kv_len, self.head_dim)
-                .reshape(bsz, self.n_q_heads, kv_len, self.head_dim)
-            )
-        else:
-            k_attn, v_attn = k, v
-
-        if attn_mask is not None:
+        # Fast path: native fused GQA Flash/cuDNN SDPA (zero 3x K/V expansion copy) when verified fast.
+        can_native_gqa = (
+            self.n_kv_heads != self.n_q_heads
+            and attn_mask is None
+            and q_len > 1
+            and past_len == 0
+            and q.is_cuda
+            and k.dtype == q.dtype
+            and v.dtype == q.dtype
+            and q.dtype in (torch.bfloat16, torch.float16)
+        )
+        native_flag = (
+            self._native_gqa_fast_bf16
+            if q.dtype == torch.bfloat16
+            else self._native_gqa_fast_fp16
+        )
+        if can_native_gqa and (
+            native_flag
+            if native_flag is not None
+            else _is_native_gqa_sdpa_fast(q.device, q.dtype)
+        ):
             out = F.scaled_dot_product_attention(
                 q,
-                k_attn,
-                v_attn,
-                attn_mask=attn_mask,
-            )
-        elif q_len > 1 and past_len > 0:
-            q_pos = torch.arange(past_len, past_len + q_len, device=q.device).unsqueeze(1)
-            k_pos = torch.arange(kv_len, device=q.device).unsqueeze(0)
-            causal_mask = (k_pos <= q_pos).view(1, 1, q_len, kv_len)
-            out = F.scaled_dot_product_attention(
-                q,
-                k_attn,
-                v_attn,
-                attn_mask=causal_mask,
-            )
-        elif q_len > 1:
-            out = F.scaled_dot_product_attention(
-                q,
-                k_attn,
-                v_attn,
+                k,
+                v,
                 is_causal=True,
+                enable_gqa=True,
             )
         else:
-            out = F.scaled_dot_product_attention(
-                q,
-                k_attn,
-                v_attn,
-                is_causal=False,
-            )
+            # Explicitly expand KV heads to Q heads so PyTorch dispatches fast cuDNN /
+            # Memory-Efficient SDPA instead of falling back to the slow MATH kernel
+            # when `enable_gqa=True` is set on Windows CUDA builds.
+            if self.n_kv_heads != self.n_q_heads:
+                n_rep = self.n_q_heads // self.n_kv_heads
+                k_attn = (
+                    k[:, :, None, :, :]
+                    .expand(bsz, self.n_kv_heads, n_rep, kv_len, self.head_dim)
+                    .reshape(bsz, self.n_q_heads, kv_len, self.head_dim)
+                )
+                v_attn = (
+                    v[:, :, None, :, :]
+                    .expand(bsz, self.n_kv_heads, n_rep, kv_len, self.head_dim)
+                    .reshape(bsz, self.n_q_heads, kv_len, self.head_dim)
+                )
+            else:
+                k_attn, v_attn = k, v
+
+            if attn_mask is not None:
+                out = F.scaled_dot_product_attention(
+                    q,
+                    k_attn,
+                    v_attn,
+                    attn_mask=attn_mask,
+                )
+            elif q_len > 1 and past_len > 0:
+                q_pos = torch.arange(past_len, past_len + q_len, device=q.device).unsqueeze(1)
+                k_pos = torch.arange(kv_len, device=q.device).unsqueeze(0)
+                causal_mask = (k_pos <= q_pos).view(1, 1, q_len, kv_len)
+                out = F.scaled_dot_product_attention(
+                    q,
+                    k_attn,
+                    v_attn,
+                    attn_mask=causal_mask,
+                )
+            elif q_len > 1:
+                out = F.scaled_dot_product_attention(
+                    q,
+                    k_attn,
+                    v_attn,
+                    is_causal=True,
+                )
+            else:
+                out = F.scaled_dot_product_attention(
+                    q,
+                    k_attn,
+                    v_attn,
+                    is_causal=False,
+                )
 
         out = out.transpose(1, 2).contiguous().view(bsz, q_len, self.n_q_heads * self.head_dim)
         if self.use_gated_attn:

@@ -18,29 +18,11 @@ if TYPE_CHECKING:
     from ..data.tokenizer import BilingualTokenizer
 
 
-def _unwrap_model(model: Any) -> Any:
-    """Return the underlying `MyLLMLoopMoE` module from wrapper containers."""
-    cur = model
-    if hasattr(cur, "_orig_mod"):
-        cur = cur._orig_mod
-    while hasattr(cur, "model") and not hasattr(cur, "tok_embeddings"):
-        cur = cur.model
-    return cur
-
-
 def _ensure_fp32_moe_biases(model: Any) -> None:
-    """Keep MoE `load_bias` and MGAH EMA buffers in FP32."""
-    import torch
+    """Keep MoE `load_bias` and MGAH EMA buffers in FP32 (lazy-delegating to `train.weights`)."""
+    from ..train.weights import ensure_fp32_moe_biases
 
-    base = _unwrap_model(model)
-    for mod in base.modules():
-        for attr in ("load_bias", "_accum_counts", "_accum_tokens"):
-            val = getattr(mod, attr, None)
-            if isinstance(val, torch.Tensor) and val.dtype != torch.float32:
-                setattr(mod, attr, val.float())
-    for buf_name, buf in list(base.named_buffers(recurse=False)):
-        if buf_name.startswith(("mgah_", "_mgah_")) and buf.dtype != torch.float32:
-            setattr(base, buf_name, buf.float())
+    ensure_fp32_moe_biases(model)
 
 REASONING_EFFORT_THRESHOLDS: Dict[str, float] = {
     "low": 0.55,
@@ -712,16 +694,14 @@ class ModelManager:
         if not bias_path.is_file():
             return
         import torch
+        from ..train.weights import load_moe_bias_state_dict
 
         payload = torch.load(str(bias_path), map_location="cpu", weights_only=True)
-        buffers = dict(model.named_buffers())
         if isinstance(payload, dict):
-            for k, v in payload.items():
-                if not isinstance(v, torch.Tensor):
-                    continue
-                if k in buffers:
-                    buffers[k].data.copy_(v.to(dtype=buffers[k].dtype, device=buffers[k].device))
+            tensor_biases = {k: v for k, v in payload.items() if isinstance(v, torch.Tensor)}
+            load_moe_bias_state_dict(model, tensor_biases)
         elif isinstance(payload, (list, tuple)):
+            buffers = dict(model.named_buffers())
             bias_keys = [name for name in buffers if name.endswith("load_bias")]
             for key, tensor in zip(bias_keys, payload):
                 if isinstance(tensor, torch.Tensor):
@@ -988,7 +968,9 @@ class ModelManager:
             if old_model is not None:
                 base_old: Any = None
                 try:
-                    base_old = _unwrap_model(old_model)
+                    from ..train.weights import unwrap_model
+
+                    base_old = unwrap_model(old_model)
                     if hasattr(base_old, "clear_inference_cache"):
                         base_old.clear_inference_cache()
                     elif hasattr(old_model, "clear_inference_cache"):
@@ -1260,6 +1242,126 @@ class ModelManager:
             "truncated": bool(cur_tokens >= max_ctx),
         }
 
+    def _prepare_generation_session(
+        self,
+        prompt: str,
+        early_exit_threshold: Optional[float],
+        max_new_tokens: Optional[int],
+        temperature: Optional[float],
+        top_p: Optional[float],
+        repetition_penalty: Optional[float],
+        stop: Optional[Sequence[str]],
+        seed: Optional[int],
+        top_k: Optional[int],
+        no_repeat_ngram_size: Optional[int],
+        frequency_penalty: Optional[float],
+        context_penalty_tokens: Optional[Sequence[int]],
+    ) -> Tuple[Any, Any, List[int], float, int, List[str], Dict[str, Any], float]:
+        import torch
+
+        if self.model is None or self.tokenizer is None or self.device is None:
+            raise RuntimeError("No model is currently loaded. Load a checkpoint first.")
+
+        if seed is not None:
+            torch.manual_seed(int(seed))
+            if self.device.type == "cuda":
+                torch.cuda.manual_seed_all(int(seed))
+
+        ids, thr, max_new, temp, tp, rep, tk, ngram, freq_pen, rep_win = self._prepare_prompt_and_params(
+            prompt,
+            early_exit_threshold,
+            max_new_tokens,
+            temperature,
+            top_p,
+            repetition_penalty,
+            top_k=top_k,
+            no_repeat_ngram_size=no_repeat_ngram_size,
+            frequency_penalty=frequency_penalty,
+        )
+        input_ids = torch.tensor([ids], dtype=torch.long, device=self.device)
+        stop_seqs = [s for s in (stop or []) if s]
+
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+
+        stream_fn = getattr(self.model, "generate_stream", None)
+        if stream_fn is None:
+            raise RuntimeError("Loaded model does not expose generate_stream().")
+
+        stream_kwargs: Dict[str, Any] = {
+            "max_new_tokens": max_new,
+            "temperature": temp,
+            "top_p": tp,
+            "repetition_penalty": rep,
+            "early_exit_threshold": thr,
+            "eos_token_ids": (
+                self.tokenizer.eos_token_id,
+                self.tokenizer.im_end_token_id,
+            ),
+            "top_k": tk,
+            "no_repeat_ngram_size": ngram,
+            "frequency_penalty": freq_pen,
+            "repetition_window": rep_win,
+        }
+        if context_penalty_tokens:
+            stream_kwargs["context_penalty_tokens"] = context_penalty_tokens
+        return stream_fn, input_ids, ids, thr, max_new, stop_seqs, stream_kwargs, t0
+
+    def _finalize_generation_metrics(
+        self,
+        ids: Sequence[int],
+        token_ids: Sequence[int],
+        exit_steps: Sequence[int],
+        max_new: int,
+        hit_stop_str: bool,
+        stop_seqs: Sequence[str],
+        thr: float,
+        t0: float,
+    ) -> Dict[str, Any]:
+        import torch
+
+        assert self.device is not None and self.tokenizer is not None
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        elapsed_ms = max(0.001, (time.perf_counter() - t0) * 1000.0)
+
+        n_gen = len(token_ids)
+        n_loops = int(self._loaded_info.get("n_loops", 3)) if self._loaded_info else 3
+        avg_exit = float(sum(exit_steps) / n_gen) if n_gen > 0 else 0.0
+        exit_dist = [
+            round(float(sum(1 for s in exit_steps if s == k) / n_gen), 4) if n_gen > 0 else 0.0
+            for k in range(1, n_loops + 1)
+        ]
+        tok_per_sec = round(n_gen / (elapsed_ms / 1000.0), 2) if n_gen > 0 else 0.0
+        finish_reason = "length" if (n_gen >= max_new and not hit_stop_str) else "stop"
+
+        text = self.tokenizer.decode(token_ids, skip_special_tokens=True)
+        if stop_seqs:
+            for s in stop_seqs:
+                idx_s = text.find(s)
+                if idx_s != -1:
+                    text = text[:idx_s]
+
+        max_ctx = int(
+            self._loaded_info.get("max_context_length", self._loaded_info.get("max_seq_len", 1024))
+        ) if self._loaded_info else 1024
+        return {
+            "text": text,
+            "tokens": self._decode_token_items(token_ids, exit_steps),
+            "token_exit_steps": list(exit_steps),
+            "avg_exit_steps": round(avg_exit, 4),
+            "exit_distribution": exit_dist,
+            "latency_ms": round(elapsed_ms, 2),
+            "tokens_per_sec": tok_per_sec,
+            "prompt_tokens": len(ids),
+            "completion_tokens": n_gen,
+            "context_tokens": len(ids) + n_gen,
+            "max_context_length": max_ctx,
+            "early_exit_threshold": thr,
+            "finish_reason": finish_reason,
+        }
+
     def generate(
         self,
         prompt: str,
@@ -1278,57 +1380,27 @@ class ModelManager:
         import torch
 
         with torch.inference_mode(), self._lock:
-            if self.model is None or self.tokenizer is None or self.device is None:
-                raise RuntimeError("No model is currently loaded. Load a checkpoint first.")
-
-            if seed is not None:
-                torch.manual_seed(int(seed))
-                if self.device.type == "cuda":
-                    torch.cuda.manual_seed_all(int(seed))
-
-            ids, thr, max_new, temp, tp, rep, tk, ngram, freq_pen, rep_win = self._prepare_prompt_and_params(
-                prompt,
-                early_exit_threshold,
-                max_new_tokens,
-                temperature,
-                top_p,
-                repetition_penalty,
-                top_k=top_k,
-                no_repeat_ngram_size=no_repeat_ngram_size,
-                frequency_penalty=frequency_penalty,
+            stream_fn, input_ids, ids, thr, max_new, stop_seqs, stream_kwargs, t0 = (
+                self._prepare_generation_session(
+                    prompt=prompt,
+                    early_exit_threshold=early_exit_threshold,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    repetition_penalty=repetition_penalty,
+                    stop=stop,
+                    seed=seed,
+                    top_k=top_k,
+                    no_repeat_ngram_size=no_repeat_ngram_size,
+                    frequency_penalty=frequency_penalty,
+                    context_penalty_tokens=context_penalty_tokens,
+                )
             )
-            input_ids = torch.tensor([ids], dtype=torch.long, device=self.device)
-            stop_seqs = [s for s in (stop or []) if s]
-
-            if self.device.type == "cuda":
-                torch.cuda.synchronize()
-            t0 = time.perf_counter()
-
-            stream_fn = getattr(self.model, "generate_stream", None)
-            if stream_fn is None:
-                raise RuntimeError("Loaded model does not expose generate_stream().")
-
+            assert self.tokenizer is not None
             token_ids: List[int] = []
             exit_steps: List[int] = []
             hit_stop_str = False
             inc_dec = _IncrementalVisibleDecoder(self.tokenizer, stop_seqs) if stop_seqs else None
-            stream_kwargs: Dict[str, Any] = {
-                "max_new_tokens": max_new,
-                "temperature": temp,
-                "top_p": tp,
-                "repetition_penalty": rep,
-                "early_exit_threshold": thr,
-                "eos_token_ids": (
-                    self.tokenizer.eos_token_id,
-                    self.tokenizer.im_end_token_id,
-                ),
-                "top_k": tk,
-                "no_repeat_ngram_size": ngram,
-                "frequency_penalty": freq_pen,
-                "repetition_window": rep_win,
-            }
-            if context_penalty_tokens:
-                stream_kwargs["context_penalty_tokens"] = context_penalty_tokens
 
             for tid, estep in stream_fn(input_ids, **stream_kwargs):
                 tid_int = int(tid)
@@ -1340,52 +1412,25 @@ class ModelManager:
                         hit_stop_str = True
                         break
 
-            if self.device.type == "cuda":
-                torch.cuda.synchronize()
-            elapsed_ms = max(0.001, (time.perf_counter() - t0) * 1000.0)
-
-            n_gen = len(token_ids)
-            n_loops = int(self._loaded_info.get("n_loops", 3)) if self._loaded_info else 3
-            avg_exit = float(sum(exit_steps) / n_gen) if n_gen > 0 else 0.0
-            exit_dist = [
-                round(float(sum(1 for s in exit_steps if s == k) / n_gen), 4) if n_gen > 0 else 0.0
-                for k in range(1, n_loops + 1)
-            ]
-            tok_per_sec = round(n_gen / (elapsed_ms / 1000.0), 2) if n_gen > 0 else 0.0
-
-            text = self.tokenizer.decode(token_ids, skip_special_tokens=True)
             raw_text = self._decode_visible(token_ids)
-            if stop_seqs:
-                for s in stop_seqs:
-                    idx_s = text.find(s)
-                    if idx_s != -1:
-                        text = text[:idx_s]
-                    idx_r = raw_text.find(s)
-                    if idx_r != -1:
-                        raw_text = raw_text[:idx_r]
+            for s in stop_seqs:
+                idx_r = raw_text.find(s)
+                if idx_r != -1:
+                    raw_text = raw_text[:idx_r]
 
-            finish_reason = "length" if (n_gen >= max_new and not hit_stop_str) else "stop"
-
-            max_ctx = int(
-                self._loaded_info.get("max_context_length", self._loaded_info.get("max_seq_len", 1024))
-            ) if self._loaded_info else 1024
-            return {
-                "text": text,
-                "raw_text": raw_text,
-                "token_ids": token_ids,
-                "tokens": self._decode_token_items(token_ids, exit_steps),
-                "token_exit_steps": exit_steps,
-                "avg_exit_steps": round(avg_exit, 4),
-                "exit_distribution": exit_dist,
-                "latency_ms": round(elapsed_ms, 2),
-                "tokens_per_sec": tok_per_sec,
-                "prompt_tokens": len(ids),
-                "completion_tokens": n_gen,
-                "context_tokens": len(ids) + n_gen,
-                "max_context_length": max_ctx,
-                "early_exit_threshold": thr,
-                "finish_reason": finish_reason,
-            }
+            res = self._finalize_generation_metrics(
+                ids=ids,
+                token_ids=token_ids,
+                exit_steps=exit_steps,
+                max_new=max_new,
+                hit_stop_str=hit_stop_str,
+                stop_seqs=stop_seqs,
+                thr=thr,
+                t0=t0,
+            )
+            res["raw_text"] = raw_text
+            res["token_ids"] = token_ids
+            return res
 
     def stream_generate(
         self,
@@ -1411,57 +1456,26 @@ class ModelManager:
         with torch.inference_mode(), self._lock:
             if cancel_event is not None and cancel_event.is_set():
                 return
-            if self.model is None or self.tokenizer is None or self.device is None:
-                raise RuntimeError("No model is currently loaded. Load a checkpoint first.")
-
-            if seed is not None:
-                torch.manual_seed(int(seed))
-                if self.device.type == "cuda":
-                    torch.cuda.manual_seed_all(int(seed))
-
-            ids, thr, max_new, temp, tp, rep, tk, ngram, freq_pen, rep_win = self._prepare_prompt_and_params(
-                prompt,
-                early_exit_threshold,
-                max_new_tokens,
-                temperature,
-                top_p,
-                repetition_penalty,
-                top_k=top_k,
-                no_repeat_ngram_size=no_repeat_ngram_size,
-                frequency_penalty=frequency_penalty,
+            stream_fn, input_ids, ids, thr, max_new, stop_seqs, stream_kwargs, t0 = (
+                self._prepare_generation_session(
+                    prompt=prompt,
+                    early_exit_threshold=early_exit_threshold,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    repetition_penalty=repetition_penalty,
+                    stop=stop,
+                    seed=seed,
+                    top_k=top_k,
+                    no_repeat_ngram_size=no_repeat_ngram_size,
+                    frequency_penalty=frequency_penalty,
+                    context_penalty_tokens=context_penalty_tokens,
+                )
             )
-            input_ids = torch.tensor([ids], dtype=torch.long, device=self.device)
-            stop_seqs = [s for s in (stop or []) if s]
-
-            if self.device.type == "cuda":
-                torch.cuda.synchronize()
-            t0 = time.perf_counter()
-
-            stream_fn = getattr(self.model, "generate_stream", None)
-            if stream_fn is None:
-                raise RuntimeError("Loaded model does not expose generate_stream().")
-
+            assert self.tokenizer is not None
             token_ids: List[int] = []
             exit_steps: List[int] = []
             inc_dec = _IncrementalVisibleDecoder(self.tokenizer, stop_seqs)
-
-            stream_kwargs: Dict[str, Any] = {
-                "max_new_tokens": max_new,
-                "temperature": temp,
-                "top_p": tp,
-                "repetition_penalty": rep,
-                "early_exit_threshold": thr,
-                "eos_token_ids": (
-                    self.tokenizer.eos_token_id,
-                    self.tokenizer.im_end_token_id,
-                ),
-                "top_k": tk,
-                "no_repeat_ngram_size": ngram,
-                "frequency_penalty": freq_pen,
-                "repetition_window": rep_win,
-            }
-            if context_penalty_tokens:
-                stream_kwargs["context_penalty_tokens"] = context_penalty_tokens
 
             for tid, estep in stream_fn(input_ids, **stream_kwargs):
                 if cancel_event is not None and cancel_event.is_set():
@@ -1484,49 +1498,19 @@ class ModelManager:
                     "delta": tail_chunk,
                     "exit_step": int(exit_steps[-1]) if exit_steps else 1,
                 }
-            full_vis = inc_dec.full_text()
-            hit_stop_str = inc_dec.hit_stop_str
-
-            if self.device.type == "cuda":
-                torch.cuda.synchronize()
-            elapsed_ms = max(0.001, (time.perf_counter() - t0) * 1000.0)
-            n_gen = len(token_ids)
-            n_loops = int(self._loaded_info.get("n_loops", 3)) if self._loaded_info else 3
-            avg_exit = float(sum(exit_steps) / n_gen) if n_gen > 0 else 0.0
-            exit_dist = [
-                round(float(sum(1 for s in exit_steps if s == k) / n_gen), 4) if n_gen > 0 else 0.0
-                for k in range(1, n_loops + 1)
-            ]
-            tok_per_sec = round(n_gen / (elapsed_ms / 1000.0), 2) if n_gen > 0 else 0.0
-            finish_reason = "length" if (n_gen >= max_new and not hit_stop_str) else "stop"
-
-            text = self.tokenizer.decode(token_ids, skip_special_tokens=True)
-            if stop_seqs:
-                for s in stop_seqs:
-                    idx_s = text.find(s)
-                    if idx_s != -1:
-                        text = text[:idx_s]
-
-            max_ctx = int(
-                self._loaded_info.get("max_context_length", self._loaded_info.get("max_seq_len", 1024))
-            ) if self._loaded_info else 1024
-            yield {
-                "type": "done",
-                "text": text,
-                "raw_text": full_vis,
-                "tokens": self._decode_token_items(token_ids, exit_steps),
-                "token_exit_steps": exit_steps,
-                "prompt_tokens": len(ids),
-                "completion_tokens": n_gen,
-                "context_tokens": len(ids) + n_gen,
-                "max_context_length": max_ctx,
-                "avg_exit_steps": round(avg_exit, 4),
-                "exit_distribution": exit_dist,
-                "latency_ms": round(elapsed_ms, 2),
-                "tokens_per_sec": tok_per_sec,
-                "early_exit_threshold": thr,
-                "finish_reason": finish_reason,
-            }
+            res = self._finalize_generation_metrics(
+                ids=ids,
+                token_ids=token_ids,
+                exit_steps=exit_steps,
+                max_new=max_new,
+                hit_stop_str=inc_dec.hit_stop_str,
+                stop_seqs=stop_seqs,
+                thr=thr,
+                t0=t0,
+            )
+            res["type"] = "done"
+            res["raw_text"] = inc_dec.full_text()
+            yield res
 
     def chat(
         self,

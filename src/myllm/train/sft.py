@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 from functools import partial
-import json
 import logging
 from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Sequence
-import warnings
 
 import torch
 from torch.utils.data import DataLoader, Dataset
@@ -20,42 +18,25 @@ from .checkpoint import CheckpointManager, CursorDataLoader
 from .common import (
     append_jsonl as _append_jsonl,
     configure_cuda_backend,
+    finalize_training_run,
     get_vram_gb,
+    guard_flash_causal_only,
+    load_stage_resume_state,
+    load_stage_weights,
     resolve_device_and_dtype as _resolve_device_and_dtype,
+    resolve_stage_base_checkpoint,
     seed_everything as _seed_everything,
 )
 from .controller import TrainingController
 from .scheduler import WSDScheduler
-from .weights import (
-    ensure_fp32_moe_biases,
-    load_base_safetensors,
-    load_moe_bias_state_dict,
-    unwrap_model,
-)
+from .weights import ensure_fp32_moe_biases, unwrap_model
 
 logger = logging.getLogger(__name__)
 
 
 def _guard_flash_causal_only(mcfg: Any, model: Optional[torch.nn.Module] = None) -> None:
     """Ensure `use_flash_causal_only` is False during SFT so padding/doc_ids masks are enforced."""
-    targets: List[Any] = []
-    seen_ids: set[int] = set()
-    for obj in (mcfg, unwrap_model(model) if model is not None else None, model):
-        if obj is None:
-            continue
-        cfg_obj = getattr(obj, "config", obj)
-        if cfg_obj is not None and hasattr(cfg_obj, "use_flash_causal_only") and id(cfg_obj) not in seen_ids:
-            seen_ids.add(id(cfg_obj))
-            targets.append(cfg_obj)
-    if any(bool(getattr(t, "use_flash_causal_only", False)) for t in targets):
-        msg = (
-            "[SFT] Disabling `use_flash_causal_only=True` inherited from Stage 1C pretrain "
-            "config/checkpoint so padding and `doc_ids` attention masks are never bypassed."
-        )
-        logger.warning(msg)
-        warnings.warn(msg, UserWarning, stacklevel=3)
-        for t in targets:
-            t.use_flash_causal_only = False
+    guard_flash_causal_only(mcfg, model, stage_label="SFT")
 
 
 def _raw_items_collate(batch: Sequence[Dict[str, torch.Tensor]]) -> Dict[str, Any]:
@@ -167,55 +148,24 @@ class SFTTrainer:
             keep_last=self.tcfg.keep_last_checkpoints,
         )
         resume_dir = self.ckpt_mgr.resolve_resume(resume)
-        resume_has_weights = (resume_dir is not None) and (resume_dir / "model.safetensors").exists()
-
-        if base_checkpoint is None and resume_has_weights:
-            ts_path = resume_dir / "trainer_state.json"
-            if ts_path.exists():
-                try:
-                    ts_data = json.loads(ts_path.read_text(encoding="utf-8"))
-                    orig_base = ts_data.get("base_checkpoint")
-                    if isinstance(orig_base, str) and orig_base.strip():
-                        if (Path(orig_base.strip()) / "model.safetensors").is_file():
-                            base_checkpoint = orig_base.strip()
-                except Exception:
-                    pass
-
-        if base_checkpoint is None:
-            s1_mgr = CheckpointManager(self.tcfg.checkpoints_dir, stage=1)
-            if s1_mgr.final_dir.is_dir():
-                base_checkpoint = str(s1_mgr.final_dir)
-            else:
-                latest_s1 = s1_mgr.resolve_latest()
-                if latest_s1 is not None:
-                    base_checkpoint = str(latest_s1)
-
-        if base_checkpoint is None and resume_has_weights:
-            base_checkpoint = str(resume_dir)
-
-        if not resume_has_weights and (
-            base_checkpoint is None or not (Path(base_checkpoint) / "model.safetensors").exists()
-        ):
-            raise FileNotFoundError(
-                f"Stage 1 base checkpoint (model.safetensors) not found: {base_checkpoint}"
-            )
-        self.base_checkpoint = str(Path(base_checkpoint))
+        self.base_checkpoint, resume_has_weights = resolve_stage_base_checkpoint(
+            self.tcfg.checkpoints_dir,
+            prev_stages=(1,),
+            base_checkpoint=base_checkpoint,
+            resume_dir=resume_dir,
+            require_base_weights=False,
+            missing_error_prefix="Stage 1 base checkpoint (model.safetensors) not found",
+        )
 
         master_dtype = torch.float32 if self.use_amp else self.dtype
         self.model = MyLLMLoopMoE(self.mcfg)
         if not resume_has_weights:
-            load_base_safetensors(
+            load_stage_weights(
                 self.model,
-                Path(self.base_checkpoint) / "model.safetensors",
-                target_device=self.device,
-                target_dtype=master_dtype,
+                self.base_checkpoint,
+                device=self.device,
+                dtype=master_dtype,
             )
-            bias_file = Path(self.base_checkpoint) / "moe_biases.pt"
-            if bias_file.exists():
-                load_moe_bias_state_dict(
-                    self.model,
-                    torch.load(bias_file, map_location="cpu", weights_only=True),
-                )
 
         _guard_flash_causal_only(self.mcfg, self.model)
         self.model.to(device=self.device, dtype=master_dtype)
@@ -243,36 +193,22 @@ class SFTTrainer:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.log_path = self.logs_dir / "metrics_stage2.jsonl"
 
-        self.global_step: int = 0
-        self.epoch: int = 0
-        self.dataset_cursor: int = 0
-        self.best_val_loss: Optional[float] = None
-        self.metrics_history: List[Dict[str, Any]] = []
-        self._last_saved_step: int = -1
-
-        if resume_dir is not None:
-            loaded = self.ckpt_mgr.load_checkpoint(
-                resume_dir,
-                self.model,
-                optimizer=self.optimizer,
-                scheduler=self.scheduler,
-                restore_rng=True,
-                device=self.device,
-            )
-            ts = loaded["trainer_state"]
-            self.global_step = int(ts.get("global_step", 0))
-            self.epoch = int(ts.get("epoch", 0))
-            self.dataset_cursor = int(ts.get("dataset_cursor", 0))
-            self.best_val_loss = ts.get("best_val_loss")
-            self.metrics_history = list(loaded.get("metrics_history", []))
-            self._last_saved_step = self.global_step
-            if self.scheduler.total_steps != self.schedule_total_steps:
-                self.scheduler.total_steps = self.schedule_total_steps
-                self.scheduler.decay_start_step = max(
-                    self.scheduler.warmup_steps,
-                    min(self.schedule_total_steps, int(self.tcfg.sft_warmup_steps)),
-                )
-                self.scheduler._apply_lr(self.global_step)
+        resume_state = load_stage_resume_state(
+            self.ckpt_mgr,
+            resume_dir,
+            self.model,
+            self.optimizer,
+            self.scheduler,
+            device=self.device,
+            schedule_total_steps=self.schedule_total_steps,
+            warmup_steps=int(self.tcfg.sft_warmup_steps),
+        )
+        self.global_step: int = resume_state["global_step"]
+        self.epoch: int = resume_state["epoch"]
+        self.dataset_cursor: int = resume_state["dataset_cursor"]
+        self.best_val_loss: Optional[float] = resume_state["best_val"]
+        self.metrics_history: List[Dict[str, Any]] = resume_state["metrics_history"]
+        self._last_saved_step: int = resume_state["last_saved_step"]
 
         if tokenizer is not None:
             self.tokenizer: Optional[BilingualTokenizer] = tokenizer
@@ -445,21 +381,21 @@ class SFTTrainer:
                 self.model.train()
                 self.optimizer.zero_grad(set_to_none=True)
 
-                sum_loss = 0.0
-                sum_ce = 0.0
-                sum_aux = 0.0
-                sum_z = 0.0
-                sum_kl = 0.0
-                sum_exp_loops = 0.0
-                sum_mgah_conf = 0.0
-                sum_mgah_corr = 0.0
+                sum_loss_t = torch.zeros((), device=self.device, dtype=torch.float32)
+                sum_ce_t = torch.zeros((), device=self.device, dtype=torch.float32)
+                sum_aux_t = torch.zeros((), device=self.device, dtype=torch.float32)
+                sum_z_t = torch.zeros((), device=self.device, dtype=torch.float32)
+                sum_kl_t = torch.zeros((), device=self.device, dtype=torch.float32)
+                sum_exp_loops_t = torch.zeros((), device=self.device, dtype=torch.float32)
+                sum_mgah_conf_t = torch.zeros((), device=self.device, dtype=torch.float32)
+                sum_mgah_corr_t = torch.zeros((), device=self.device, dtype=torch.float32)
                 mgah_weight_sum = 0.0
-                per_loop_ce_acc = None
-                exit_probs_acc = None
-                moe_loads_acc = None
-                router_ent_acc = None
-                hidden_delta_acc = None
-                gate_means_acc = None
+                per_loop_ce_acc: Optional[torch.Tensor] = None
+                exit_probs_acc: Optional[torch.Tensor] = None
+                moe_loads_acc: Optional[torch.Tensor] = None
+                router_ent_acc: Optional[torch.Tensor] = None
+                hidden_delta_acc: Optional[torch.Tensor] = None
+                gate_means_acc: Optional[torch.Tensor] = None
                 step_tokens = 0
 
                 if self._dynamic_token_budget > 0:
@@ -487,11 +423,11 @@ class SFTTrainer:
                         micro_batches.append((batch, fixed_w))
 
                 for batch, mb_weight in micro_batches:
+                    step_tokens += int(batch["attention_mask"].sum().item())
                     input_ids = batch["input_ids"].to(self.device, non_blocking=True)
                     labels = batch["labels"].to(self.device, non_blocking=True)
                     doc_ids = batch["doc_ids"].to(self.device, non_blocking=True)
                     attention_mask = batch["attention_mask"].to(self.device, non_blocking=True)
-                    step_tokens += int(attention_mask.sum().item())
 
                     with torch.amp.autocast(
                         device_type=self.device.type, dtype=self.dtype, enabled=self.use_amp
@@ -509,30 +445,32 @@ class SFTTrainer:
                     assert out.loss is not None
                     (out.loss * mb_weight).backward()
 
-                    sum_loss += mb_weight * float(out.loss.item())
-                    sum_ce += mb_weight * (float(out.ce_loss.item()) if out.ce_loss is not None else 0.0)
-                    sum_aux += mb_weight * float(out.aux_loss.item())
-                    sum_z += mb_weight * float(out.z_loss.item())
-                    sum_kl += mb_weight * float(out.kl_loss.item())
-                    sum_exp_loops += mb_weight * float(out.expected_loops.item())
-                    if out.mgah_mem_conf is not None and out.mgah_exit_corr is not None:
-                        sum_mgah_conf += mb_weight * float(out.mgah_mem_conf.item())
-                        sum_mgah_corr += mb_weight * float(out.mgah_exit_corr.item())
-                        mgah_weight_sum += mb_weight
+                    with torch.no_grad():
+                        sum_loss_t.add_(out.loss.detach().float(), alpha=mb_weight)
+                        if out.ce_loss is not None:
+                            sum_ce_t.add_(out.ce_loss.detach().float(), alpha=mb_weight)
+                        sum_aux_t.add_(out.aux_loss.detach().float(), alpha=mb_weight)
+                        sum_z_t.add_(out.z_loss.detach().float(), alpha=mb_weight)
+                        sum_kl_t.add_(out.kl_loss.detach().float(), alpha=mb_weight)
+                        sum_exp_loops_t.add_(out.expected_loops.detach().float(), alpha=mb_weight)
+                        if out.mgah_mem_conf is not None and out.mgah_exit_corr is not None:
+                            sum_mgah_conf_t.add_(out.mgah_mem_conf.detach().float(), alpha=mb_weight)
+                            sum_mgah_corr_t.add_(out.mgah_exit_corr.detach().float(), alpha=mb_weight)
+                            mgah_weight_sum += mb_weight
 
-                    if out.per_loop_ce is not None:
-                        t = out.per_loop_ce.detach().cpu().float() * mb_weight
-                        per_loop_ce_acc = t if per_loop_ce_acc is None else (per_loop_ce_acc + t)
-                    ep = out.exit_probs.detach().cpu().float() * mb_weight
-                    exit_probs_acc = ep if exit_probs_acc is None else (exit_probs_acc + ep)
-                    ml = out.moe_loads.detach().cpu().float() * mb_weight
-                    moe_loads_acc = ml if moe_loads_acc is None else (moe_loads_acc + ml)
-                    re_t = out.router_entropy.detach().cpu().float() * mb_weight
-                    router_ent_acc = re_t if router_ent_acc is None else (router_ent_acc + re_t)
-                    hd = out.hidden_delta.detach().cpu().float() * mb_weight
-                    hidden_delta_acc = hd if hidden_delta_acc is None else (hidden_delta_acc + hd)
-                    gm = out.gate_means.detach().cpu().float() * mb_weight
-                    gate_means_acc = gm if gate_means_acc is None else (gate_means_acc + gm)
+                        if out.per_loop_ce is not None:
+                            t = out.per_loop_ce.detach().float()
+                            per_loop_ce_acc = (t * mb_weight) if per_loop_ce_acc is None else per_loop_ce_acc.add_(t, alpha=mb_weight)
+                        ep = out.exit_probs.detach().float()
+                        exit_probs_acc = (ep * mb_weight) if exit_probs_acc is None else exit_probs_acc.add_(ep, alpha=mb_weight)
+                        ml = out.moe_loads.detach().float()
+                        moe_loads_acc = (ml * mb_weight) if moe_loads_acc is None else moe_loads_acc.add_(ml, alpha=mb_weight)
+                        re_t = out.router_entropy.detach().float()
+                        router_ent_acc = (re_t * mb_weight) if router_ent_acc is None else router_ent_acc.add_(re_t, alpha=mb_weight)
+                        hd = out.hidden_delta.detach().float()
+                        hidden_delta_acc = (hd * mb_weight) if hidden_delta_acc is None else hidden_delta_acc.add_(hd, alpha=mb_weight)
+                        gm = out.gate_means.detach().float()
+                        gate_means_acc = (gm * mb_weight) if gate_means_acc is None else gate_means_acc.add_(gm, alpha=mb_weight)
 
                 torch.nn.utils.clip_grad_norm_(self._trainable_params, float(self.tcfg.sft_grad_clip))
                 self.optimizer.step()
@@ -541,6 +479,45 @@ class SFTTrainer:
 
                 self.global_step += 1
                 self.scheduler.step(self.global_step)
+
+                vec_items = (
+                    ("per_loop_ce", per_loop_ce_acc),
+                    ("exit_probs", exit_probs_acc),
+                    ("moe_loads", moe_loads_acc),
+                    ("router_entropy", router_ent_acc),
+                    ("hidden_delta", hidden_delta_acc),
+                    ("gate_means", gate_means_acc),
+                )
+                pack_parts = [
+                    torch.stack(
+                        (
+                            sum_loss_t,
+                            sum_ce_t,
+                            sum_aux_t,
+                            sum_z_t,
+                            sum_kl_t,
+                            sum_exp_loops_t,
+                            sum_mgah_conf_t,
+                            sum_mgah_corr_t,
+                        )
+                    )
+                ]
+                for _, acc in vec_items:
+                    if acc is not None:
+                        pack_parts.append(acc.reshape(-1))
+                metrics_cpu = torch.cat(pack_parts).cpu()
+                sum_loss, sum_ce, sum_aux, sum_z, sum_kl, sum_exp_loops, sum_mgah_conf, sum_mgah_corr = (
+                    metrics_cpu[:8].tolist()
+                )
+                offset = 8
+                vec_out: Dict[str, Any] = {}
+                for key, acc in vec_items:
+                    if acc is None:
+                        vec_out[key] = []
+                    else:
+                        n = acc.numel()
+                        vec_out[key] = metrics_cpu[offset : offset + n].reshape(acc.shape).tolist()
+                        offset += n
 
                 elapsed = max(1e-6, time.perf_counter() - step_t0)
                 lr_val = float(self.optimizer.param_groups[0]["lr"])
@@ -558,13 +535,13 @@ class SFTTrainer:
                     "aux_loss": sum_aux,
                     "z_loss": sum_z,
                     "kl_loss": sum_kl,
-                    "per_loop_ce": per_loop_ce_acc.tolist() if per_loop_ce_acc is not None else [],
-                    "exit_probs": exit_probs_acc.tolist() if exit_probs_acc is not None else [],
+                    "per_loop_ce": vec_out["per_loop_ce"],
+                    "exit_probs": vec_out["exit_probs"],
                     "expected_loops": sum_exp_loops,
-                    "moe_loads": moe_loads_acc.tolist() if moe_loads_acc is not None else [],
-                    "router_entropy": router_ent_acc.tolist() if router_ent_acc is not None else [],
-                    "hidden_delta": hidden_delta_acc.tolist() if hidden_delta_acc is not None else [],
-                    "gate_means": gate_means_acc.tolist() if gate_means_acc is not None else [],
+                    "moe_loads": vec_out["moe_loads"],
+                    "router_entropy": vec_out["router_entropy"],
+                    "hidden_delta": vec_out["hidden_delta"],
+                    "gate_means": vec_out["gate_means"],
                     "lr": lr_val,
                     "vram_allocated_gb": vram_alloc,
                     "vram_peak_gb": vram_peak,
@@ -591,29 +568,16 @@ class SFTTrainer:
                     stopped = True
                     break
 
-            if stopped:
-                if self._last_saved_step != self.global_step:
-                    self._save_checkpoint(is_final=False)
-                self.controller.set_state(
-                    "stopped",
-                    stage=2,
-                    global_step=self.global_step,
-                    total_steps=self.schedule_total_steps,
-                )
-            else:
-                reached_end = self.global_step >= self.schedule_total_steps
-                if self._last_saved_step != self.global_step:
-                    self._save_checkpoint(is_final=reached_end)
-                elif reached_end and not self.ckpt_mgr.final_dir.is_dir():
-                    step_d = self.ckpt_mgr.step_dir(self.global_step)
-                    if step_d.is_dir():
-                        self.ckpt_mgr.mark_final(step_d)
-                self.controller.set_state(
-                    "completed",
-                    stage=2,
-                    global_step=self.global_step,
-                    total_steps=self.schedule_total_steps,
-                )
+            finalize_training_run(
+                stopped=stopped,
+                stage=2,
+                global_step=self.global_step,
+                schedule_total_steps=self.schedule_total_steps,
+                last_saved_step=self._last_saved_step,
+                ckpt_mgr=self.ckpt_mgr,
+                controller=self.controller,
+                save_checkpoint_fn=lambda is_final: self._save_checkpoint(is_final=is_final),
+            )
         except Exception as exc:
             self.controller.set_state(
                 "error",

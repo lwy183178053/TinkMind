@@ -5,17 +5,16 @@ import json
 from pathlib import Path
 import threading
 import time
-from typing import Dict, List
+from typing import Any, Dict, List
 
 import numpy as np
 import pytest
 import torch
 from torch.utils.data import Dataset
 
-from myllm.config import AppConfig, DataConfig, ModelConfig, ServeConfig, TrainConfig
+from myllm.config import AppConfig
 from myllm.data.dpo_dataset import DPODataset
 from myllm.data.sft_dataset import SFTDataset, SFTReplayDataset
-from myllm.data.tokenizer import train_bilingual_tokenizer
 from myllm.model import MyLLMLoopMoE
 from myllm.train import (
     DPOTrainer,
@@ -28,76 +27,6 @@ from myllm.train import (
     unwrap_model,
     zeropower_via_newtonschulz5,
 )
-
-
-def _small_app_config(tmp_path: Path, **train_overrides) -> AppConfig:
-    mcfg = ModelConfig(
-        vocab_size=256,
-        d_model=64,
-        max_seq_len=32,
-        n_q_heads=4,
-        n_kv_heads=2,
-        head_dim=16,
-        n_prelude=2,
-        n_coda=2,
-        n_core_layers=2,
-        n_loops=4,
-        d_ff_dense=128,
-        n_shared_experts=1,
-        n_routed_experts=8,
-        top_k=2,
-        d_ff_expert=64,
-        engram_buckets=128,
-        engram_dim=16,
-        engram_conv_kernel=4,
-        grad_checkpoint=False,
-    )
-    dcfg = DataConfig(
-        raw_dir=str(tmp_path / "raw"),
-        cleaned_dir=str(tmp_path / "cleaned"),
-        tokenizer_dir=str(tmp_path / "tokenizer"),
-        processed_dir=str(tmp_path / "processed"),
-        vocab_size=256,
-        max_seq_len=32,
-        sft_max_seq_len=32,
-        dpo_max_seq_len=32,
-    )
-    t_defaults = dict(
-        seed=123,
-        dtype="float32",
-        device="cpu",
-        checkpoints_dir=str(tmp_path / "checkpoints"),
-        logs_dir=str(tmp_path / "logs"),
-        pretrain_micro_batch_size=2,
-        pretrain_grad_accum_steps=2,
-        pretrain_total_steps=6,
-        pretrain_warmup_steps=2,
-        pretrain_phase_a_ratio=0.75,
-        pretrain_eval_interval=3,
-        pretrain_save_interval=3,
-        pretrain_log_interval=1,
-        pretrain_probe_interval=100,
-        sft_micro_batch_size=2,
-        sft_grad_accum_steps=2,
-        sft_total_steps=4,
-        sft_warmup_steps=1,
-        sft_eval_interval=2,
-        sft_save_interval=2,
-        sft_replay_ratio=0.10,
-        dpo_micro_batch_size=2,
-        dpo_grad_accum_steps=2,
-        dpo_total_steps=4,
-        dpo_warmup_steps=1,
-        dpo_eval_interval=2,
-        dpo_save_interval=2,
-    )
-    t_defaults.update(train_overrides)
-    return AppConfig(
-        model=mcfg,
-        data=dcfg,
-        train=TrainConfig(**t_defaults),
-        serve=ServeConfig(),
-    )
 
 
 class _SyntheticPretrainDataset(Dataset):
@@ -160,8 +89,8 @@ def _make_synthetic_dpo_records(n: int = 16, seq_len: int = 14, vocab_size: int 
     return recs
 
 
-def test_muon_adamw_disjoint_partition_and_newton_schulz():
-    cfg = _small_app_config(Path(".")).model
+def test_muon_adamw_disjoint_partition_and_newton_schulz(tiny_model_config):
+    cfg = tiny_model_config
     model = MyLLMLoopMoE(cfg)
 
     muon_params, adamw_params = partition_parameters(model)
@@ -253,8 +182,8 @@ def test_muon_adamw_disjoint_partition_and_newton_schulz():
                 assert st[k].dtype == torch.float32
 
 
-def test_wsd_scheduler_phases_and_state_dict():
-    cfg = _small_app_config(Path(".")).model
+def test_wsd_scheduler_phases_and_state_dict(tiny_model_config):
+    cfg = tiny_model_config
     model = MyLLMLoopMoE(cfg)
     opt = MuonAdamW(model, muon_lr=3e-3, adamw_lr=6e-4)
 
@@ -292,7 +221,7 @@ def test_wsd_scheduler_phases_and_state_dict():
     assert lrs_100[1] == pytest.approx(6e-4 * 0.1, rel=1e-5)
 
 
-def test_atomic_checkpoint_and_bit_exact_stage1_resume(tmp_path: Path):
+def test_atomic_checkpoint_and_bit_exact_stage1_resume(tmp_path: Path, make_tiny_app_config):
     run1_dir = tmp_path / "run_uninterrupted"
     run2_dir = tmp_path / "run_resumed"
 
@@ -300,13 +229,16 @@ def test_atomic_checkpoint_and_bit_exact_stage1_resume(tmp_path: Path):
     ds_val = _SyntheticPretrainDataset(n_samples=6, seq_len=16, seed=11)
 
     # 1) Uninterrupted 4-step run
-    cfg1 = _small_app_config(
+    cfg1 = make_tiny_app_config(
         run1_dir,
-        pretrain_total_steps=4,
-        pretrain_warmup_steps=1,
-        pretrain_phase_a_ratio=0.75,  # phase_a_steps=3 -> steps 0,1,2 Phase A; step 3 Phase B
-        pretrain_save_interval=2,
-        pretrain_eval_interval=2,
+        preset="train",
+        train_overrides=dict(
+            pretrain_total_steps=4,
+            pretrain_warmup_steps=1,
+            pretrain_phase_a_ratio=0.75,  # phase_a_steps=3 -> steps 0,1,2 Phase A; step 3 Phase B
+            pretrain_save_interval=2,
+            pretrain_eval_interval=2,
+        ),
     )
     trainer1 = PretrainTrainer(cfg1, train_dataset=ds_train, val_dataset=ds_val)
     res1 = trainer1.train()
@@ -330,13 +262,16 @@ def test_atomic_checkpoint_and_bit_exact_stage1_resume(tmp_path: Path):
     assert remnants == []
 
     # 2) Run 2 steps, stop, then resume with --resume auto to step 4
-    cfg2 = _small_app_config(
+    cfg2 = make_tiny_app_config(
         run2_dir,
-        pretrain_total_steps=4,
-        pretrain_warmup_steps=1,
-        pretrain_phase_a_ratio=0.75,
-        pretrain_save_interval=2,
-        pretrain_eval_interval=2,
+        preset="train",
+        train_overrides=dict(
+            pretrain_total_steps=4,
+            pretrain_warmup_steps=1,
+            pretrain_phase_a_ratio=0.75,
+            pretrain_save_interval=2,
+            pretrain_eval_interval=2,
+        ),
     )
     trainer2a = PretrainTrainer(cfg2, max_steps=2, train_dataset=ds_train, val_dataset=ds_val)
     res2a = trainer2a.train()
@@ -382,13 +317,16 @@ def test_atomic_checkpoint_and_bit_exact_stage1_resume(tmp_path: Path):
             assert b2.dtype == torch.float32
 
 
-def test_in_process_controller_pause_saves_checkpoint_and_resumes(tmp_path: Path):
+def test_in_process_controller_pause_saves_checkpoint_and_resumes(tmp_path: Path, make_tiny_app_config):
     ds_train = _SyntheticPretrainDataset(n_samples=20, seq_len=16, seed=21)
-    cfg = _small_app_config(
+    cfg = make_tiny_app_config(
         tmp_path,
-        pretrain_total_steps=4,
-        pretrain_warmup_steps=1,
-        pretrain_save_interval=10,
+        preset="train",
+        train_overrides=dict(
+            pretrain_total_steps=4,
+            pretrain_warmup_steps=1,
+            pretrain_save_interval=10,
+        ),
     )
     ctrl = TrainingController()
     seen_steps: List[int] = []
@@ -430,19 +368,22 @@ def test_in_process_controller_pause_saves_checkpoint_and_resumes(tmp_path: Path
     assert ctrl.get_status()["state"] == "completed"
 
 
-def test_stage2_full_sft_replay_masking_and_resume(tmp_path: Path):
+def test_stage2_full_sft_replay_masking_and_resume(tmp_path: Path, make_tiny_app_config):
     # First produce a minimal Stage 1 final checkpoint
     pre_ds = _SyntheticPretrainDataset(n_samples=20, seq_len=16, seed=31)
-    cfg = _small_app_config(
+    cfg = make_tiny_app_config(
         tmp_path,
-        pretrain_total_steps=2,
-        pretrain_warmup_steps=1,
-        pretrain_save_interval=2,
-        sft_lr=2e-4,
-        sft_total_steps=4,
-        sft_warmup_steps=1,
-        sft_save_interval=2,
-        sft_replay_ratio=0.10,
+        preset="train",
+        train_overrides=dict(
+            pretrain_total_steps=2,
+            pretrain_warmup_steps=1,
+            pretrain_save_interval=2,
+            sft_lr=2e-4,
+            sft_total_steps=4,
+            sft_warmup_steps=1,
+            sft_save_interval=2,
+            sft_replay_ratio=0.10,
+        ),
     )
     PretrainTrainer(cfg, train_dataset=pre_ds).train()
     assert (tmp_path / "checkpoints/stage1/final/model.safetensors").exists()
@@ -491,20 +432,23 @@ def test_stage2_full_sft_replay_masking_and_resume(tmp_path: Path):
     assert (tmp_path / "checkpoints/stage2/final/model.safetensors").exists()
 
 
-def test_stage4_full_parameter_dpo_and_simpo_resume(tmp_path: Path):
+def test_stage4_full_parameter_dpo_and_simpo_resume(tmp_path: Path, make_tiny_app_config):
     pre_ds = _SyntheticPretrainDataset(n_samples=20, seq_len=16, seed=41)
-    cfg = _small_app_config(
+    cfg = make_tiny_app_config(
         tmp_path,
-        pretrain_total_steps=2,
-        pretrain_warmup_steps=1,
-        pretrain_save_interval=2,
-        sft_lr=2e-4,
-        sft_total_steps=2,
-        sft_warmup_steps=1,
-        sft_save_interval=2,
-        dpo_total_steps=4,
-        dpo_warmup_steps=1,
-        dpo_save_interval=2,
+        preset="train",
+        train_overrides=dict(
+            pretrain_total_steps=2,
+            pretrain_warmup_steps=1,
+            pretrain_save_interval=2,
+            sft_lr=2e-4,
+            sft_total_steps=2,
+            sft_warmup_steps=1,
+            sft_save_interval=2,
+            dpo_total_steps=4,
+            dpo_warmup_steps=1,
+            dpo_save_interval=2,
+        ),
     )
     PretrainTrainer(cfg, train_dataset=pre_ds).train()
 
@@ -566,13 +510,16 @@ def test_stage4_full_parameter_dpo_and_simpo_resume(tmp_path: Path):
 
     # Reference-free SimPO mode verification
     simpo_dir = tmp_path / "simpo_run"
-    cfg_simpo = _small_app_config(
+    cfg_simpo = make_tiny_app_config(
         simpo_dir,
-        dpo_total_steps=2,
-        dpo_warmup_steps=1,
-        dpo_save_interval=2,
-        use_simpo=True,
-        simpo_gamma=0.5,
+        preset="train",
+        train_overrides=dict(
+            dpo_total_steps=2,
+            dpo_warmup_steps=1,
+            dpo_save_interval=2,
+            use_simpo=True,
+            simpo_gamma=0.5,
+        ),
     )
     simpo_trainer = DPOTrainer(
         cfg_simpo,
@@ -585,7 +532,7 @@ def test_stage4_full_parameter_dpo_and_simpo_resume(tmp_path: Path):
     assert simpo_trainer.metrics_history[-1]["phase"] == "SimPO"
 
 
-def test_stage1_reset_cursor_wsd_extension_and_64k_rope_resume(tmp_path: Path):
+def test_stage1_reset_cursor_wsd_extension_and_64k_rope_resume(tmp_path: Path, make_tiny_app_config):
     """Verify Stage 1A -> Stage 1B (--reset-cursor, WSD extension) -> Stage 1C (64K seq + RoPE theta)."""
     from myllm.config import load_config
 
@@ -599,15 +546,18 @@ def test_stage1_reset_cursor_wsd_extension_and_64k_rope_resume(tmp_path: Path):
 
     # 2) Stage 1A: run to step 3 (stable_end snapshot at decay_start_steps=3 of total_steps=4)
     ds_1a = _SyntheticPretrainDataset(n_samples=24, seq_len=16, seed=51)
-    cfg_1a = _small_app_config(
+    cfg_1a = make_tiny_app_config(
         tmp_path / "run_1a",
-        pretrain_total_steps=4,
-        pretrain_warmup_steps=1,
-        pretrain_phase_a_ratio=0.5,
-        pretrain_decay_start_ratio=0.75,  # decay_start = 3 -> saves stable_end with full optimizer
-        pretrain_save_stable_snapshot=True,
-        pretrain_save_interval=2,
-        pretrain_eval_interval=2,
+        preset="train",
+        train_overrides=dict(
+            pretrain_total_steps=4,
+            pretrain_warmup_steps=1,
+            pretrain_phase_a_ratio=0.5,
+            pretrain_decay_start_ratio=0.75,  # decay_start = 3 -> saves stable_end with full optimizer
+            pretrain_save_stable_snapshot=True,
+            pretrain_save_interval=2,
+            pretrain_eval_interval=2,
+        ),
     )
     t_1a = PretrainTrainer(cfg_1a, train_dataset=ds_1a)
     t_1a.train()
@@ -617,15 +567,18 @@ def test_stage1_reset_cursor_wsd_extension_and_64k_rope_resume(tmp_path: Path):
 
     # 3) Stage 1B: resume from stable_end with reset_cursor=True & extended WSD total_steps=8, stop at max_steps=6
     ds_1b = _SyntheticPretrainDataset(n_samples=24, seq_len=16, seed=52)
-    cfg_1b = _small_app_config(
+    cfg_1b = make_tiny_app_config(
         tmp_path / "run_1b",
-        pretrain_total_steps=8,
-        pretrain_warmup_steps=1,
-        pretrain_phase_a_ratio=0.25,
-        pretrain_decay_start_ratio=0.75,  # decay_start = 6
-        pretrain_save_stable_snapshot=False,
-        pretrain_save_interval=3,
-        pretrain_eval_interval=3,
+        preset="train",
+        train_overrides=dict(
+            pretrain_total_steps=8,
+            pretrain_warmup_steps=1,
+            pretrain_phase_a_ratio=0.25,
+            pretrain_decay_start_ratio=0.75,  # decay_start = 6
+            pretrain_save_stable_snapshot=False,
+            pretrain_save_interval=3,
+            pretrain_eval_interval=3,
+        ),
     )
     t_1b = PretrainTrainer(
         cfg_1b,
@@ -650,20 +603,20 @@ def test_stage1_reset_cursor_wsd_extension_and_64k_rope_resume(tmp_path: Path):
 
     # 4) Stage 1C: resume from step_000006 into 2x seq_len + 4x rope_theta + grad_checkpoint=True + coda_grad_checkpoint=True
     ds_1c = _SyntheticPretrainDataset(n_samples=24, seq_len=32, seed=53)
-    cfg_1c = _small_app_config(
+    cfg_1c = make_tiny_app_config(
         tmp_path / "run_1c",
-        pretrain_total_steps=8,
-        pretrain_warmup_steps=1,
-        pretrain_phase_a_ratio=0.25,
-        pretrain_decay_start_ratio=0.75,  # decay_start = 6 -> cosine decays steps 6 -> 8
-        pretrain_save_stable_snapshot=False,
-        pretrain_save_interval=2,
-        pretrain_eval_interval=2,
+        preset="train",
+        model_overrides=dict(max_seq_len=64, rope_theta=200000.0, grad_checkpoint=True, coda_grad_checkpoint=True),
+        train_overrides=dict(
+            pretrain_total_steps=8,
+            pretrain_warmup_steps=1,
+            pretrain_phase_a_ratio=0.25,
+            pretrain_decay_start_ratio=0.75,  # decay_start = 6 -> cosine decays steps 6 -> 8
+            pretrain_save_stable_snapshot=False,
+            pretrain_save_interval=2,
+            pretrain_eval_interval=2,
+        ),
     )
-    cfg_1c.model.max_seq_len = 64
-    cfg_1c.model.rope_theta = 200000.0
-    cfg_1c.model.grad_checkpoint = True
-    cfg_1c.model.coda_grad_checkpoint = True
 
     t_1c = PretrainTrainer(
         cfg_1c,
@@ -685,7 +638,7 @@ def test_stage1_reset_cursor_wsd_extension_and_64k_rope_resume(tmp_path: Path):
     )
 
 
-def test_stage2_sft_dynamic_token_budget_packing_and_resume(tmp_path: Path):
+def test_stage2_sft_dynamic_token_budget_packing_and_resume(tmp_path: Path, make_tiny_app_config):
     """Verify intra-step length-sorted token-budget micro-batching and exact cursor resume."""
     from myllm.train.sft import _pack_sorted_microbatches
 
@@ -702,17 +655,20 @@ def test_stage2_sft_dynamic_token_budget_packing_and_resume(tmp_path: Path):
 
     # 2) End-to-end SFT training + checkpoint resume from legacy fixed-batch step -> dynamic token budget
     pre_ds = _SyntheticPretrainDataset(n_samples=16, seq_len=16, seed=61)
-    cfg = _small_app_config(
+    cfg = make_tiny_app_config(
         tmp_path,
-        pretrain_total_steps=2,
-        pretrain_warmup_steps=1,
-        pretrain_save_interval=2,
-        sft_micro_batch_size=2,
-        sft_grad_accum_steps=3,  # eff_batch = 6
-        sft_total_steps=4,
-        sft_warmup_steps=1,
-        sft_save_interval=2,
-        sft_replay_ratio=0.0,
+        preset="train",
+        train_overrides=dict(
+            pretrain_total_steps=2,
+            pretrain_warmup_steps=1,
+            pretrain_save_interval=2,
+            sft_micro_batch_size=2,
+            sft_grad_accum_steps=3,  # eff_batch = 6
+            sft_total_steps=4,
+            sft_warmup_steps=1,
+            sft_save_interval=2,
+            sft_replay_ratio=0.0,
+        ),
     )
     PretrainTrainer(cfg, train_dataset=pre_ds).train()
 
@@ -747,7 +703,7 @@ def test_stage2_sft_dynamic_token_budget_packing_and_resume(tmp_path: Path):
     assert all(np.isfinite(m["loss"]) for m in t2.metrics_history)
 
 
-def test_stage2_full_sft_and_stage4_full_dpo_end_to_end(tmp_path: Path):
+def test_stage2_full_sft_and_stage4_full_dpo_end_to_end(tmp_path: Path, make_tiny_app_config):
     """Verify pure full-parameter Stage 2 SFT -> Stage 4 DPO directly from `loopmind_1.3b_posttrain.yaml`."""
     from myllm.config import load_config
 
@@ -756,19 +712,22 @@ def test_stage2_full_sft_and_stage4_full_dpo_end_to_end(tmp_path: Path):
     assert not any("lora" in k.lower() for k in post_cfg.train.to_dict())
 
     pre_ds = _SyntheticPretrainDataset(n_samples=20, seq_len=16, seed=71)
-    cfg = _small_app_config(
+    cfg = make_tiny_app_config(
         tmp_path,
-        pretrain_total_steps=2,
-        pretrain_warmup_steps=1,
-        pretrain_save_interval=2,
-        sft_total_steps=4,
-        sft_warmup_steps=1,
-        sft_save_interval=2,
-        sft_lr=5e-4,
-        sft_replay_ratio=0.10,
-        dpo_total_steps=2,
-        dpo_warmup_steps=1,
-        dpo_save_interval=2,
+        preset="train",
+        train_overrides=dict(
+            pretrain_total_steps=2,
+            pretrain_warmup_steps=1,
+            pretrain_save_interval=2,
+            sft_total_steps=4,
+            sft_warmup_steps=1,
+            sft_save_interval=2,
+            sft_lr=5e-4,
+            sft_replay_ratio=0.10,
+            dpo_total_steps=2,
+            dpo_warmup_steps=1,
+            dpo_save_interval=2,
+        ),
     )
 
     PretrainTrainer(cfg, train_dataset=pre_ds).train()
@@ -807,17 +766,20 @@ def test_stage2_full_sft_and_stage4_full_dpo_end_to_end(tmp_path: Path):
     assert hashlib.sha256(s4_final.read_bytes()).hexdigest() != hashlib.sha256(s2_final.read_bytes()).hexdigest()
 
 
-def test_sft_resume_auto_stale_base_checkpoint_fallback(tmp_path: Path) -> None:
+def test_sft_resume_auto_stale_base_checkpoint_fallback(tmp_path: Path, make_tiny_app_config) -> None:
     pre_ds = _SyntheticPretrainDataset(n_samples=16, seq_len=16, seed=81)
-    cfg = _small_app_config(
+    cfg = make_tiny_app_config(
         tmp_path,
-        pretrain_total_steps=2,
-        pretrain_warmup_steps=1,
-        pretrain_save_interval=2,
-        sft_total_steps=2,
-        sft_warmup_steps=1,
-        sft_save_interval=1,
-        sft_replay_ratio=0.0,
+        preset="train",
+        train_overrides=dict(
+            pretrain_total_steps=2,
+            pretrain_warmup_steps=1,
+            pretrain_save_interval=2,
+            sft_total_steps=2,
+            sft_warmup_steps=1,
+            sft_save_interval=1,
+            sft_replay_ratio=0.0,
+        ),
     )
     PretrainTrainer(cfg, train_dataset=pre_ds).train()
 
@@ -840,36 +802,42 @@ def test_sft_resume_auto_stale_base_checkpoint_fallback(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Stage 1A->1B->1C BF16 empirical test")
-def test_stage1_abc_cuda_bf16_use_bf16_weights_per_block_ckpt_and_probes(tmp_path: Path) -> None:
-    tok = train_bilingual_tokenizer(
-        ["Hello world! Deep learning loop transformer. 你好世界，循环思考与深度学习。"],
-        save_dir=tmp_path / "tokenizer",
+def test_stage1_abc_cuda_bf16_use_bf16_weights_per_block_ckpt_and_probes(
+    tmp_path: Path, make_tiny_app_config, make_synthetic_tokenizer
+) -> None:
+    tok = make_synthetic_tokenizer(
+        tmp_path / "tokenizer",
         vocab_size=256,
-        min_frequency=1,
+        corpus=["Hello world! Deep learning loop transformer. 你好世界，循环思考与深度学习。"],
     )
     try:
         # Stage 1A: active_loops=1, BF16 weights + FP32 MuonAdamW master weights, coda_grad_checkpoint=True
         ds_1a = _SyntheticPretrainDataset(n_samples=20, seq_len=16, vocab_size=tok.vocab_size, seed=101)
-        cfg_1a = _small_app_config(
+        cfg_1a = make_tiny_app_config(
             tmp_path / "run_1a",
-            device="cuda",
-            dtype="bfloat16",
-            use_bf16_weights=True,
-            use_compile=False,
-            pretrain_total_steps=4,
-            pretrain_warmup_steps=1,
-            pretrain_phase_a_ratio=0.5,
-            pretrain_save_interval=2,
-            pretrain_eval_interval=2,
-            pretrain_probe_interval=2,
-            probe_prompts=["Hello world", "你好世界"],
+            preset="train",
+            model_overrides=dict(
+                vocab_size=tok.vocab_size,
+                active_loops=1,
+                grad_checkpoint=False,
+                coda_grad_checkpoint=True,
+                use_flash_causal_only=True,
+            ),
+            data_overrides=dict(tokenizer_dir=str(tmp_path / "tokenizer")),
+            train_overrides=dict(
+                device="cuda",
+                dtype="bfloat16",
+                use_bf16_weights=True,
+                use_compile=False,
+                pretrain_total_steps=4,
+                pretrain_warmup_steps=1,
+                pretrain_phase_a_ratio=0.5,
+                pretrain_save_interval=2,
+                pretrain_eval_interval=2,
+                pretrain_probe_interval=2,
+                probe_prompts=["Hello world", "你好世界"],
+            ),
         )
-        cfg_1a.data.tokenizer_dir = str(tmp_path / "tokenizer")
-        cfg_1a.model.vocab_size = tok.vocab_size
-        cfg_1a.model.active_loops = 1
-        cfg_1a.model.grad_checkpoint = False
-        cfg_1a.model.coda_grad_checkpoint = True
-        cfg_1a.model.use_flash_causal_only = True
 
         t_1a = PretrainTrainer(cfg_1a, max_steps=2, train_dataset=ds_1a, val_dataset=ds_1a, tokenizer=tok)
         assert t_1a._raw_model.tok_embeddings.weight.dtype == torch.bfloat16
@@ -889,28 +857,33 @@ def test_stage1_abc_cuda_bf16_use_bf16_weights_per_block_ckpt_and_probes(tmp_pat
 
         # Stage 1B: active_loops=None, reset_cursor=True, save stable_end at decay_start=4
         ds_1b = _SyntheticPretrainDataset(n_samples=20, seq_len=16, vocab_size=tok.vocab_size, seed=102)
-        cfg_1b = _small_app_config(
+        cfg_1b = make_tiny_app_config(
             tmp_path / "run_1b",
-            device="cuda",
-            dtype="bfloat16",
-            use_bf16_weights=True,
-            use_compile=False,
-            pretrain_total_steps=6,
-            pretrain_warmup_steps=1,
-            pretrain_phase_a_ratio=0.5,  # phase_a=3 -> step 3 is B
-            pretrain_decay_start_ratio=2.0 / 3.0,  # decay_start = 4
-            pretrain_save_stable_snapshot=True,
-            pretrain_save_interval=2,
-            pretrain_eval_interval=2,
-            pretrain_probe_interval=2,
-            probe_prompts=["Hello world"],
+            preset="train",
+            model_overrides=dict(
+                vocab_size=tok.vocab_size,
+                active_loops=None,
+                grad_checkpoint=False,
+                coda_grad_checkpoint=True,
+                use_flash_causal_only=True,
+            ),
+            data_overrides=dict(tokenizer_dir=str(tmp_path / "tokenizer")),
+            train_overrides=dict(
+                device="cuda",
+                dtype="bfloat16",
+                use_bf16_weights=True,
+                use_compile=False,
+                pretrain_total_steps=6,
+                pretrain_warmup_steps=1,
+                pretrain_phase_a_ratio=0.5,  # phase_a=3 -> step 3 is B
+                pretrain_decay_start_ratio=2.0 / 3.0,  # decay_start = 4
+                pretrain_save_stable_snapshot=True,
+                pretrain_save_interval=2,
+                pretrain_eval_interval=2,
+                pretrain_probe_interval=2,
+                probe_prompts=["Hello world"],
+            ),
         )
-        cfg_1b.data.tokenizer_dir = str(tmp_path / "tokenizer")
-        cfg_1b.model.vocab_size = tok.vocab_size
-        cfg_1b.model.active_loops = None
-        cfg_1b.model.grad_checkpoint = False
-        cfg_1b.model.coda_grad_checkpoint = True
-        cfg_1b.model.use_flash_causal_only = True
 
         t_1b = PretrainTrainer(
             cfg_1b,
@@ -936,31 +909,35 @@ def test_stage1_abc_cuda_bf16_use_bf16_weights_per_block_ckpt_and_probes(tmp_pat
         # Stage 1C: per-block grad_checkpoint=True + coda_grad_checkpoint=True + use_flash_causal_only=True
         #           + use_bf16_weights=True + rope_theta extension
         ds_1c = _SyntheticPretrainDataset(n_samples=20, seq_len=32, vocab_size=tok.vocab_size, seed=103)
-        cfg_1c = _small_app_config(
+        cfg_1c = make_tiny_app_config(
             tmp_path / "run_1c",
-            device="cuda",
-            dtype="bfloat16",
-            use_bf16_weights=True,
-            use_compile=False,
-            pretrain_total_steps=6,
-            pretrain_warmup_steps=1,
-            pretrain_phase_a_ratio=0.5,
-            pretrain_decay_start_ratio=2.0 / 3.0,
-            pretrain_save_stable_snapshot=False,
-            pretrain_save_interval=2,
-            pretrain_eval_interval=2,
-            pretrain_probe_interval=2,
-            probe_prompts=["Hello world", "你好世界"],
+            preset="train",
+            model_overrides=dict(
+                vocab_size=tok.vocab_size,
+                max_seq_len=64,
+                rope_theta=200000.0,
+                active_loops=None,
+                grad_checkpoint=True,
+                coda_grad_checkpoint=True,
+                use_flash_causal_only=True,
+            ),
+            data_overrides=dict(tokenizer_dir=str(tmp_path / "tokenizer"), max_seq_len=64),
+            train_overrides=dict(
+                device="cuda",
+                dtype="bfloat16",
+                use_bf16_weights=True,
+                use_compile=False,
+                pretrain_total_steps=6,
+                pretrain_warmup_steps=1,
+                pretrain_phase_a_ratio=0.5,
+                pretrain_decay_start_ratio=2.0 / 3.0,
+                pretrain_save_stable_snapshot=False,
+                pretrain_save_interval=2,
+                pretrain_eval_interval=2,
+                pretrain_probe_interval=2,
+                probe_prompts=["Hello world", "你好世界"],
+            ),
         )
-        cfg_1c.data.tokenizer_dir = str(tmp_path / "tokenizer")
-        cfg_1c.data.max_seq_len = 64
-        cfg_1c.model.vocab_size = tok.vocab_size
-        cfg_1c.model.max_seq_len = 64
-        cfg_1c.model.rope_theta = 200000.0
-        cfg_1c.model.active_loops = None
-        cfg_1c.model.grad_checkpoint = True
-        cfg_1c.model.coda_grad_checkpoint = True
-        cfg_1c.model.use_flash_causal_only = True
 
         t_1c = PretrainTrainer(
             cfg_1c,
@@ -1016,3 +993,84 @@ def test_stage1_abc_cuda_bf16_use_bf16_weights_per_block_ckpt_and_probes(tmp_pat
         assert all(1.0 <= p["avg_exit_steps"] <= cfg_1c.model.n_loops for p in probes_1c)
     finally:
         torch.cuda.empty_cache()
+
+
+def test_sft_step_end_telemetry_parity_and_cpu_tokens(
+    tmp_path: Path, make_tiny_app_config, create_synthetic_stage_checkpoint
+) -> None:
+    """Verify SFTTrainer step-end telemetry matches micro-batch weighted averages and counts CPU step_tokens."""
+    cfg = make_tiny_app_config(
+        tmp_path,
+        preset="train",
+        train_overrides=dict(
+            sft_micro_batch_size=2,
+            sft_grad_accum_steps=3,
+            sft_dynamic_token_budget=48,
+            sft_max_micro_batch_size=3,
+            sft_total_steps=1,
+            sft_warmup_steps=1,
+            sft_eval_interval=100,
+            sft_save_interval=100,
+            sft_replay_ratio=0.0,
+        ),
+    )
+    create_synthetic_stage_checkpoint(
+        tmp_path / "checkpoints" / "stage1" / "final",
+        cfg,
+        stage="stage1",
+        global_step=2,
+        mgah_stats=(0.25, 0.05, 1.0),
+    )
+
+    g = torch.Generator().manual_seed(2025)
+    recs = []
+    for L in (24, 24, 16, 12, 10, 8):
+        inp = torch.randint(8, cfg.model.vocab_size, (L,), generator=g).tolist()
+        inp[0], inp[-1] = 3, 4
+        recs.append({"input_ids": inp, "labels": [-100] * (L // 2) + inp[L // 2 :]})
+    sft_ds = SFTDataset(recs, max_seq_len=32, pad_to_max_len=False)
+
+    trainer = SFTTrainer(cfg, max_steps=1, train_dataset=sft_ds)
+    mb_records: List[Dict[str, Any]] = []
+    orig_forward = trainer.model.forward
+
+    def _spy_forward(*args: Any, **kwargs: Any):
+        out = orig_forward(*args, **kwargs)
+        mb_records.append(
+            {
+                "bs": int(kwargs["input_ids"].shape[0]),
+                "tokens": int(kwargs["attention_mask"].sum().item()),
+                "loss": float(out.loss.detach().cpu().item()),
+                "ce_loss": float(out.ce_loss.detach().cpu().item()),
+                "aux_loss": float(out.aux_loss.detach().cpu().item()),
+                "z_loss": float(out.z_loss.detach().cpu().item()),
+                "kl_loss": float(out.kl_loss.detach().cpu().item()),
+                "expected_loops": float(out.expected_loops.detach().cpu().item()),
+                "per_loop_ce": out.per_loop_ce.detach().cpu().clone(),
+                "exit_probs": out.exit_probs.detach().cpu().clone(),
+                "moe_loads": out.moe_loads.detach().cpu().clone(),
+                "router_entropy": out.router_entropy.detach().cpu().clone(),
+                "hidden_delta": out.hidden_delta.detach().cpu().clone(),
+                "gate_means": out.gate_means.detach().cpu().clone(),
+                "mgah_mem_conf": float(out.mgah_mem_conf.detach().cpu().item()),
+                "mgah_exit_corr": float(out.mgah_exit_corr.detach().cpu().item()),
+            }
+        )
+        return out
+
+    trainer.model.forward = _spy_forward  # type: ignore[method-assign]
+    trainer.train()
+
+    assert len(mb_records) >= 2  # dynamic token budget packed uneven micro-batches
+    total_bs = sum(r["bs"] for r in mb_records)
+    assert total_bs == 6
+    m = trainer.metrics_history[0]
+    assert m["tokens_per_sec"] > 0.0 and sum(r["tokens"] for r in mb_records) == sum(recs[i]["input_ids"].__len__() for i in range(6))
+
+    for key in ("loss", "ce_loss", "aux_loss", "z_loss", "kl_loss", "expected_loops", "mgah_mem_conf", "mgah_exit_corr"):
+        expected = sum(r[key] * (r["bs"] / total_bs) for r in mb_records)
+        assert m[key] == pytest.approx(expected, abs=1e-5, rel=1e-5), f"{key} telemetry mismatch"
+
+    for vec_key in ("per_loop_ce", "exit_probs", "moe_loads", "router_entropy", "hidden_delta", "gate_means"):
+        expected_t = sum(r[vec_key].float() * (r["bs"] / total_bs) for r in mb_records)
+        torch.testing.assert_close(torch.tensor(m[vec_key], dtype=torch.float32), expected_t, atol=1e-5, rtol=1e-5)

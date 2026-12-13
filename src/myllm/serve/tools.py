@@ -83,31 +83,43 @@ def build_tools_system_prompt(user_system_prompt: Optional[str] = None) -> str:
     return core
 
 
+def parse_tool_call_payload(raw_body: str) -> Optional[Dict[str, Any]]:
+    """Parse a single `<tool_call>` body (with optional markdown fence) into `{"name": str, "arguments": dict}`."""
+    body = str(raw_body or "").strip()
+    if not body:
+        return None
+    if body.startswith("```"):
+        body = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", body)
+        body = re.sub(r"\s*```$", "", body).strip()
+    try:
+        obj = json.loads(body)
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    raw_name = obj.get("name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return None
+    args = obj.get("arguments", {})
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            args = {"raw": args}
+    if not isinstance(args, dict):
+        args = {}
+    return {"name": raw_name.strip(), "arguments": args}
+
+
 def parse_tool_calls(text: str) -> List[Dict[str, Any]]:
     """Extract valid `<tool_call>{...}</tool_call>` payloads from model output."""
     calls: List[Dict[str, Any]] = []
     if not text or "<tool_call>" not in text:
         return calls
     for m in _TOOL_CALL_RE.finditer(text):
-        body = m.group(1).strip()
-        # Strip optional markdown code fences inside `<tool_call>`
-        if body.startswith("```"):
-            body = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", body)
-            body = re.sub(r"\s*```$", "", body).strip()
-        try:
-            obj = json.loads(body)
-        except Exception:
-            continue
-        if isinstance(obj, dict) and isinstance(obj.get("name"), str) and obj["name"].strip():
-            args = obj.get("arguments", {})
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except Exception:
-                    args = {"raw": args}
-            if not isinstance(args, dict):
-                args = {}
-            calls.append({"name": obj["name"].strip(), "arguments": args})
+        payload = parse_tool_call_payload(m.group(1))
+        if payload is not None:
+            calls.append(payload)
     return calls
 
 

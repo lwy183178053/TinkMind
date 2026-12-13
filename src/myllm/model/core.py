@@ -165,6 +165,54 @@ class RecurrentCore(nn.Module):
         alpha = F.softmax(logits, dim=0).to(h_stack.dtype).unsqueeze(-1)
         return (alpha * h_stack).sum(dim=0)
 
+    def _loop_input_state(self, history: Sequence[torch.Tensor], r: int) -> torch.Tensor:
+        if r >= 1 and self.config.residual_mode == "attnres":
+            return self.attnres_aggregate(list(history), self.depth_queries[r - 1])
+        return history[-1] if r >= 1 else history[0]
+
+    def _loop_exit_state(
+        self,
+        history: Sequence[torch.Tensor],
+        x: torch.Tensor,
+        r: int,
+    ) -> torch.Tensor:
+        if self.config.residual_mode == "attnres":
+            return self.attnres_aggregate(list(history), self.depth_queries[self.n_loops - 1 + r])
+        return x
+
+    def _step_survival(
+        self,
+        x_cur: torch.Tensor,
+        mem_cur: Optional[torch.Tensor],
+        surv_cur: torch.Tensor,
+        cum_cur: torch.Tensor,
+        r: int,
+        eff_loops: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        lambda_cur = self.exit_gate(x_cur, mem_features=mem_cur, loop_idx=r)
+        if r < eff_loops - 1:
+            p_cur = surv_cur * lambda_cur
+            surv_next = (surv_cur - p_cur).clamp_min(0.0)
+        else:
+            p_cur = surv_cur
+            surv_next = surv_cur
+        return surv_next, cum_cur + p_cur
+
+    def _compute_exit_mask(
+        self,
+        cum_prob: torch.Tensor,
+        r: int,
+        eff_loops: int,
+        early_exit_threshold: float,
+        active_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if r == eff_loops - 1:
+            return active_mask if active_mask is not None else torch.ones_like(cum_prob, dtype=torch.bool)
+        if self.config.use_early_exit:
+            hit = cum_prob >= early_exit_threshold
+            return (active_mask & hit) if active_mask is not None else hit
+        return torch.zeros_like(active_mask if active_mask is not None else cum_prob, dtype=torch.bool)
+
     def _run_core_layer_impl(
         self,
         x: torch.Tensor,
@@ -284,13 +332,7 @@ class RecurrentCore(nn.Module):
         *history: torch.Tensor,
     ) -> Tuple[torch.Tensor, ...]:
         """Run one recurrent core pass for arbitrary `n_core_layers` with full Loop-0 KV reuse."""
-        if loop_idx >= 1:
-            if self.config.residual_mode == "attnres":
-                x = self.attnres_aggregate(list(history), self.depth_queries[loop_idx - 1])
-            else:
-                x = history[-1]
-        else:
-            x = history[0]
+        x = self._loop_input_state(history, loop_idx)
 
         flat_new_kvs: List[torch.Tensor] = []
 
@@ -383,161 +425,164 @@ class RecurrentCore(nn.Module):
         denom = mask_f.sum().clamp_min(1.0) if mask_f is not None else None
 
         eff_loops = self.effective_n_loops
-        for r in range(eff_loops):
-            if use_ckpt:
-                if r >= 1:
-                    if self.config.residual_mode == "attnres":
-                        x = self.attnres_aggregate(history, self.depth_queries[r - 1])
-                    else:
-                        x = history[-1]
-                else:
-                    x = history[0]
+        share_moe_pack = (not use_ckpt) and (eff_loops > 1) and h_prelude.is_cuda
+        if share_moe_pack:
+            for block in self.layers:
+                if block.use_moe:
+                    block.moe._loop_packed_weights = None
+                    block.moe._share_packed_weights = True
+        try:
+            for r in range(eff_loops):
+                if use_ckpt:
+                    x = self._loop_input_state(history, r)
 
-                cache_loop0 = use_reuse_mode and r == 0
-                has_reuse = r >= 1 and use_reuse_mode
-                if has_reuse:
-                    assert reuse_kv_flat is not None and len(reuse_kv_flat) == n_kv_tensors
+                    cache_loop0 = use_reuse_mode and r == 0
+                    has_reuse = r >= 1 and use_reuse_mode
+                    if has_reuse:
+                        assert reuse_kv_flat is not None and len(reuse_kv_flat) == n_kv_tensors
 
-                kv_l0_list: List[torch.Tensor] = []
-                aux_losses: List[torch.Tensor] = []
-                z_losses: List[torch.Tensor] = []
-                entropies: List[torch.Tensor] = []
-                loads: List[torch.Tensor] = []
-                gate_vals: List[torch.Tensor] = []
+                    kv_l0_list: List[torch.Tensor] = []
+                    aux_losses: List[torch.Tensor] = []
+                    z_losses: List[torch.Tensor] = []
+                    entropies: List[torch.Tensor] = []
+                    loads: List[torch.Tensor] = []
+                    gate_vals: List[torch.Tensor] = []
 
-                for l_idx in range(self.n_core_layers):
-                    rk_l: Optional[torch.Tensor] = (
-                        reuse_kv_flat[2 * l_idx] if (has_reuse and reuse_kv_flat is not None) else None
-                    )
-                    rv_l: Optional[torch.Tensor] = (
-                        reuse_kv_flat[2 * l_idx + 1] if (has_reuse and reuse_kv_flat is not None) else None
-                    )
-
-                    def _layer_fn(
-                        *tensors: torch.Tensor,
-                        _l_idx: int = l_idx,
-                        _r: int = r,
-                        _has_mask: bool = attn_mask is not None,
-                        _has_tmask: bool = token_mask is not None,
-                        _has_reuse: bool = (rk_l is not None and rv_l is not None),
-                        _cache_loop0: bool = cache_loop0,
-                    ) -> Tuple[torch.Tensor, ...]:
-                        idx = 0
-                        x_t = tensors[idx]; idx += 1
-                        c_t = tensors[idx]; idx += 1
-                        s_t = tensors[idx]; idx += 1
-                        am = tensors[idx] if _has_mask else None
-                        if _has_mask:
-                            idx += 1
-                        tm = tensors[idx] if _has_tmask else None
-                        if _has_tmask:
-                            idx += 1
-                        if _has_reuse:
-                            rk_t: Optional[torch.Tensor] = tensors[idx]
-                            rv_t: Optional[torch.Tensor] = tensors[idx + 1]
-                        else:
-                            rk_t = None
-                            rv_t = None
-                        return self._run_core_layer(
-                            x_t,
-                            _l_idx,
-                            _r,
-                            c_t,
-                            s_t,
-                            am,
-                            tm,
-                            rk_t,
-                            rv_t,
-                            _cache_loop0,
+                    for l_idx in range(self.n_core_layers):
+                        rk_l: Optional[torch.Tensor] = (
+                            reuse_kv_flat[2 * l_idx] if (has_reuse and reuse_kv_flat is not None) else None
+                        )
+                        rv_l: Optional[torch.Tensor] = (
+                            reuse_kv_flat[2 * l_idx + 1] if (has_reuse and reuse_kv_flat is not None) else None
                         )
 
-                    layer_inputs: List[torch.Tensor] = [x, cos, sin]
-                    if attn_mask is not None:
-                        layer_inputs.append(attn_mask)
-                    if token_mask is not None:
-                        layer_inputs.append(token_mask)
-                    if rk_l is not None and rv_l is not None:
-                        layer_inputs.append(rk_l)
-                        layer_inputs.append(rv_l)
+                        def _layer_fn(
+                            *tensors: torch.Tensor,
+                            _l_idx: int = l_idx,
+                            _r: int = r,
+                            _has_mask: bool = attn_mask is not None,
+                            _has_tmask: bool = token_mask is not None,
+                            _has_reuse: bool = (rk_l is not None and rv_l is not None),
+                            _cache_loop0: bool = cache_loop0,
+                        ) -> Tuple[torch.Tensor, ...]:
+                            idx = 0
+                            x_t = tensors[idx]; idx += 1
+                            c_t = tensors[idx]; idx += 1
+                            s_t = tensors[idx]; idx += 1
+                            am = tensors[idx] if _has_mask else None
+                            if _has_mask:
+                                idx += 1
+                            tm = tensors[idx] if _has_tmask else None
+                            if _has_tmask:
+                                idx += 1
+                            if _has_reuse:
+                                rk_t: Optional[torch.Tensor] = tensors[idx]
+                                rv_t: Optional[torch.Tensor] = tensors[idx + 1]
+                            else:
+                                rk_t = None
+                                rv_t = None
+                            return self._run_core_layer(
+                                x_t,
+                                _l_idx,
+                                _r,
+                                c_t,
+                                s_t,
+                                am,
+                                tm,
+                                rk_t,
+                                rv_t,
+                                _cache_loop0,
+                            )
 
-                    layer_out = checkpoint(_layer_fn, *layer_inputs, use_reentrant=False)
-                    x, aux_l, z_l, ent_l, load_l, gate_l = layer_out[:6]
+                        layer_inputs: List[torch.Tensor] = [x, cos, sin]
+                        if attn_mask is not None:
+                            layer_inputs.append(attn_mask)
+                        if token_mask is not None:
+                            layer_inputs.append(token_mask)
+                        if rk_l is not None and rv_l is not None:
+                            layer_inputs.append(rk_l)
+                            layer_inputs.append(rv_l)
+
+                        layer_out = checkpoint(_layer_fn, *layer_inputs, use_reentrant=False)
+                        x, aux_l, z_l, ent_l, load_l, gate_l = layer_out[:6]
+                        if cache_loop0:
+                            kv_l0_list.append(layer_out[6])
+                            kv_l0_list.append(layer_out[7])
+                        aux_losses.append(aux_l)
+                        z_losses.append(z_l)
+                        entropies.append(ent_l)
+                        loads.append(load_l)
+                        gate_vals.append(gate_l)
+
+                    x_r = x
+                    lambda_r = self.exit_gate(x_r, mem_features=mem_features, loop_idx=r)
+                    aux_sum = torch.stack(aux_losses).sum()
+                    z_sum = torch.stack(z_losses).sum()
+                    entropy_layer = torch.stack(entropies)
+                    loads_layer = torch.stack(loads)
+                    gates_layer = torch.stack(gate_vals)
                     if cache_loop0:
-                        kv_l0_list.append(layer_out[6])
-                        kv_l0_list.append(layer_out[7])
-                    aux_losses.append(aux_l)
-                    z_losses.append(z_l)
-                    entropies.append(ent_l)
-                    loads.append(load_l)
-                    gate_vals.append(gate_l)
-
-                x_r = x
-                lambda_r = self.exit_gate(x_r, mem_features=mem_features, loop_idx=r)
-                aux_sum = torch.stack(aux_losses).sum()
-                z_sum = torch.stack(z_losses).sum()
-                entropy_layer = torch.stack(entropies)
-                loads_layer = torch.stack(loads)
-                gates_layer = torch.stack(gate_vals)
-                if cache_loop0:
-                    assert len(kv_l0_list) == n_kv_tensors, (
-                        f"Expected {n_kv_tensors} Loop-0 KV tensors for {self.n_core_layers} core layers, "
-                        f"got {len(kv_l0_list)}"
-                    )
-                    reuse_kv_flat = kv_l0_list
-            else:
-                rp_eager = (
-                    [
-                        (reuse_kv_flat[2 * li], reuse_kv_flat[2 * li + 1])
-                        for li in range(self.n_core_layers)
-                    ]
-                    if (r >= 1 and use_reuse_mode and reuse_kv_flat is not None)
-                    else None
-                )
-                out = self._run_loop_step(
-                    r,
-                    cos,
-                    sin,
-                    attn_mask,
-                    token_mask,
-                    rp_eager,
-                    mem_features,
-                    *history,
-                )
-
-                x_r, lambda_r, aux_sum, z_sum, entropy_layer, loads_layer, gates_layer = out[:7]
-                if r == 0 and use_reuse_mode:
-                    kv_returned = list(out[7:])
-                    assert len(kv_returned) == n_kv_tensors, (
-                        f"Expected {n_kv_tensors} Loop-0 KV tensors for {self.n_core_layers} core layers, "
-                        f"got {len(kv_returned)}"
-                    )
-                    reuse_kv_flat = kv_returned
-
-            h_prev = history[-1]
-            with torch.no_grad():
-                diff_norm = (x_r - h_prev).float().norm(dim=-1)
-                prev_norm = h_prev.float().norm(dim=-1).clamp_min(1e-6)
-                rel_delta = diff_norm / prev_norm
-                if mask_f is not None and denom is not None:
-                    delta_r = (rel_delta * mask_f).sum() / denom
+                        assert len(kv_l0_list) == n_kv_tensors, (
+                            f"Expected {n_kv_tensors} Loop-0 KV tensors for {self.n_core_layers} core layers, "
+                            f"got {len(kv_l0_list)}"
+                        )
+                        reuse_kv_flat = kv_l0_list
                 else:
-                    delta_r = rel_delta.mean()
-                deltas_list.append(delta_r)
+                    rp_eager = (
+                        [
+                            (reuse_kv_flat[2 * li], reuse_kv_flat[2 * li + 1])
+                            for li in range(self.n_core_layers)
+                        ]
+                        if (r >= 1 and use_reuse_mode and reuse_kv_flat is not None)
+                        else None
+                    )
+                    out = self._run_loop_step(
+                        r,
+                        cos,
+                        sin,
+                        attn_mask,
+                        token_mask,
+                        rp_eager,
+                        mem_features,
+                        *history,
+                    )
 
-            history.append(x_r)
-            lambdas.append(lambda_r)
+                    x_r, lambda_r, aux_sum, z_sum, entropy_layer, loads_layer, gates_layer = out[:7]
+                    if r == 0 and use_reuse_mode:
+                        kv_returned = list(out[7:])
+                        assert len(kv_returned) == n_kv_tensors, (
+                            f"Expected {n_kv_tensors} Loop-0 KV tensors for {self.n_core_layers} core layers, "
+                            f"got {len(kv_returned)}"
+                        )
+                        reuse_kv_flat = kv_returned
 
-            if self.config.residual_mode == "attnres":
-                exit_state_r = self.attnres_aggregate(history, self.depth_queries[self.n_loops - 1 + r])
-            else:
-                exit_state_r = x_r
-            exit_states.append(exit_state_r)
+                h_prev = history[-1]
+                with torch.no_grad():
+                    diff_norm = (x_r - h_prev).float().norm(dim=-1)
+                    prev_norm = h_prev.float().norm(dim=-1).clamp_min(1e-6)
+                    rel_delta = diff_norm / prev_norm
+                    if mask_f is not None and denom is not None:
+                        delta_r = (rel_delta * mask_f).sum() / denom
+                    else:
+                        delta_r = rel_delta.mean()
+                    deltas_list.append(delta_r)
 
-            aux_total = aux_total + aux_sum
-            z_total = z_total + z_sum
-            entropy_list.append(entropy_layer)
-            loads_list.append(loads_layer)
-            gates_list.append(gates_layer)
+                history.append(x_r)
+                lambdas.append(lambda_r)
+
+                exit_states.append(self._loop_exit_state(history, x_r, r))
+
+                aux_total = aux_total + aux_sum
+                z_total = z_total + z_sum
+                entropy_list.append(entropy_layer)
+                loads_list.append(loads_layer)
+                gates_list.append(gates_layer)
+        finally:
+            if share_moe_pack:
+                for block in self.layers:
+                    if block.use_moe:
+                        block.moe._share_packed_weights = False
+                        block.moe._loop_packed_weights = None
 
         exit_probs = ExitGate.compute_exit_probs(lambdas)
         n_total_moe = float(eff_loops * self.n_core_layers)
@@ -681,13 +726,7 @@ class RecurrentCore(nn.Module):
         )
         if no_early_exit:
             for r in range(eff_loops):
-                if r >= 1:
-                    if self.config.residual_mode == "attnres":
-                        x = self.attnres_aggregate(history, self.depth_queries[r - 1])
-                    else:
-                        x = history[-1]
-                else:
-                    x = history[0]
+                x = self._loop_input_state(history, r)
                 x = self._run_inference_core_layers(
                     x,
                     r=r,
@@ -702,12 +741,7 @@ class RecurrentCore(nn.Module):
                     static_core_kv=static_core_kv,
                 )
                 history.append(x)
-            if self.config.residual_mode == "attnres":
-                exit_state = self.attnres_aggregate(
-                    history, self.depth_queries[self.n_loops - 1 + (eff_loops - 1)]
-                )
-            else:
-                exit_state = history[-1]
+            exit_state = self._loop_exit_state(history, history[-1], eff_loops - 1)
             exit_steps = torch.full((bsz, seq_len), eff_loops, dtype=torch.long, device=device)
             if not use_cache:
                 new_core_kv = [None for _ in range(self.n_core_layers)]
@@ -724,13 +758,7 @@ class RecurrentCore(nn.Module):
                 else float(early_exit_threshold)
             )
             for r in range(eff_loops):
-                if r >= 1:
-                    if self.config.residual_mode == "attnres":
-                        x = self.attnres_aggregate(history, self.depth_queries[r - 1])
-                    else:
-                        x = history[-1]
-                else:
-                    x = history[0]
+                x = self._loop_input_state(history, r)
 
                 x = self._run_inference_core_layers(
                     x,
@@ -749,12 +777,7 @@ class RecurrentCore(nn.Module):
 
                 if r == eff_loops - 1:
                     exit_step_val = eff_loops
-                    if self.config.residual_mode == "attnres":
-                        exit_state = self.attnres_aggregate(
-                            history, self.depth_queries[self.n_loops - 1 + r]
-                        )
-                    else:
-                        exit_state = x
+                    exit_state = self._loop_exit_state(history, x, r)
                     break
 
                 if self.config.use_early_exit:
@@ -764,12 +787,7 @@ class RecurrentCore(nn.Module):
                     cum_p = cum_p + p_r
                     if float(cum_p[0, 0, 0].item()) >= thr_f32:
                         exit_step_val = r + 1
-                        if self.config.residual_mode == "attnres":
-                            exit_state = self.attnres_aggregate(
-                                history, self.depth_queries[self.n_loops - 1 + r]
-                            )
-                        else:
-                            exit_state = x
+                        exit_state = self._loop_exit_state(history, x, r)
                         break
 
             exit_steps = torch.full((1, 1), exit_step_val, dtype=torch.long, device=device)
@@ -802,139 +820,100 @@ class RecurrentCore(nn.Module):
                 and (int(exited[:, 0].sum().item()) * 4 >= bsz)
             )
 
-            if can_sparse_prefill:
-                active_pos = torch.nonzero(~exited[0], as_tuple=False).squeeze(-1)
-                hist_act = [h[:, active_pos, :] for h in history]
-                if self.config.residual_mode == "attnres":
-                    x_act = self.attnres_aggregate(hist_act, self.depth_queries[r - 1])
-                else:
-                    x_act = hist_act[-1]
-
-                cos_act = cos[:, :, active_pos, :]
-                sin_act = sin[:, :, active_pos, :]
-                if attn_mask is not None:
-                    mask_act = attn_mask[:, :, active_pos, :]
-                else:
-                    q_pos = (past_len + active_pos).unsqueeze(1)
-                    k_pos = torch.arange(kv_len, device=device).unsqueeze(0)
-                    mask_act = (k_pos <= q_pos).view(1, 1, active_pos.numel(), kv_len)
-
-                x_act = self._run_inference_core_layers(
-                    x_act,
-                    r=r,
-                    cos=cos_act,
-                    sin=sin_act,
-                    attn_mask=mask_act,
-                    kv_cache=kv_cache,
-                    new_core_kv=new_core_kv,
-                    past_len=past_len,
-                    use_cache=use_cache,
-                    use_reuse_mode=True,
-                )
-
-                # Maintain history tensor for remaining active tokens (exited slots never read again)
-                x_full = history[-1].clone()
-                x_full[:, active_pos, :] = x_act
-                history.append(x_full)
-
-                mem_act = mem_features[:, active_pos, :] if mem_features is not None else None
-                lambda_act = self.exit_gate(x_act, mem_features=mem_act, loop_idx=r)
-                surv_act = surv[:, active_pos, :]
-                if r < eff_loops - 1:
-                    p_act = surv_act * lambda_act
-                    surv[:, active_pos, :] = (surv_act - p_act).clamp_min(0.0)
-                else:
-                    p_act = surv_act
-                cum_p[:, active_pos, :] = cum_p[:, active_pos, :] + p_act
-                cum_act = cum_p[0, active_pos, 0]
-
-                if r == eff_loops - 1:
-                    exit_local = torch.ones_like(active_pos, dtype=torch.bool)
-                elif self.config.use_early_exit:
-                    exit_local = cum_act >= early_exit_threshold
-                else:
-                    exit_local = torch.zeros_like(active_pos, dtype=torch.bool)
-
-                if exit_local.any():
-                    newly_pos = active_pos[exit_local]
-                    if self.config.residual_mode == "attnres":
-                        hist_new = [h[:, newly_pos, :] for h in history]
-                        exit_new = self.attnres_aggregate(
-                            hist_new, self.depth_queries[self.n_loops - 1 + r]
-                        )
+            if can_sparse_prefill or can_sparse_batch_decode:
+                if can_sparse_prefill:
+                    active_idx = torch.nonzero(~exited[0], as_tuple=False).squeeze(-1)
+                    x_act = self._loop_input_state([h[:, active_idx, :] for h in history], r)
+                    cos_act = cos[:, :, active_idx, :]
+                    sin_act = sin[:, :, active_idx, :]
+                    if attn_mask is not None:
+                        mask_act = attn_mask[:, :, active_idx, :]
                     else:
-                        exit_new = x_act[:, exit_local, :]
-                    exit_state[:, newly_pos, :] = exit_new
-                    exit_steps[0, newly_pos] = r + 1
-                    exited[0, newly_pos] = True
-
-            elif can_sparse_batch_decode:
-                active_b = torch.nonzero(~exited[:, 0], as_tuple=False).squeeze(-1)
-                hist_act = [h[active_b] for h in history]
-                if self.config.residual_mode == "attnres":
-                    x_act = self.attnres_aggregate(hist_act, self.depth_queries[r - 1])
+                        q_pos = (past_len + active_idx).unsqueeze(1)
+                        k_pos = torch.arange(kv_len, device=device).unsqueeze(0)
+                        mask_act = (k_pos <= q_pos).view(1, 1, active_idx.numel(), kv_len)
+                    x_act = self._run_inference_core_layers(
+                        x_act,
+                        r=r,
+                        cos=cos_act,
+                        sin=sin_act,
+                        attn_mask=mask_act,
+                        kv_cache=kv_cache,
+                        new_core_kv=new_core_kv,
+                        past_len=past_len,
+                        use_cache=use_cache,
+                        use_reuse_mode=True,
+                    )
+                    # Maintain history tensor for remaining active tokens (exited slots never read again)
+                    x_full = history[-1].clone()
+                    x_full[:, active_idx, :] = x_act
+                    history.append(x_full)
+                    mem_act = mem_features[:, active_idx, :] if mem_features is not None else None
+                    surv_next, cum_next = self._step_survival(
+                        x_act, mem_act, surv[:, active_idx, :], cum_p[:, active_idx, :], r, eff_loops
+                    )
+                    if r < eff_loops - 1:
+                        surv[:, active_idx, :] = surv_next
+                    cum_p[:, active_idx, :] = cum_next
+                    cum_flat = cum_next[0, :, 0]
                 else:
-                    x_act = hist_act[-1]
+                    active_idx = torch.nonzero(~exited[:, 0], as_tuple=False).squeeze(-1)
+                    x_act = self._loop_input_state([h[active_idx] for h in history], r)
+                    mask_act = (
+                        attn_mask[active_idx]
+                        if (attn_mask is not None and attn_mask.shape[0] == bsz)
+                        else attn_mask
+                    )
+                    x_act = self._run_inference_core_layers(
+                        x_act,
+                        r=r,
+                        cos=cos,
+                        sin=sin,
+                        attn_mask=mask_act,
+                        kv_cache=kv_cache,
+                        new_core_kv=new_core_kv,
+                        past_len=past_len,
+                        use_cache=use_cache,
+                        use_reuse_mode=True,
+                        active_batch_idx=active_idx,
+                    )
+                    x_full = history[-1].clone()
+                    x_full[active_idx] = x_act
+                    history.append(x_full)
+                    mem_act = mem_features[active_idx] if mem_features is not None else None
+                    surv_next, cum_next = self._step_survival(
+                        x_act, mem_act, surv[active_idx], cum_p[active_idx], r, eff_loops
+                    )
+                    if r < eff_loops - 1:
+                        surv[active_idx] = surv_next
+                    cum_p[active_idx] = cum_next
+                    cum_flat = cum_next[:, 0, 0]
 
-                mask_act = attn_mask[active_b] if (attn_mask is not None and attn_mask.shape[0] == bsz) else attn_mask
-                x_act = self._run_inference_core_layers(
-                    x_act,
-                    r=r,
-                    cos=cos,
-                    sin=sin,
-                    attn_mask=mask_act,
-                    kv_cache=kv_cache,
-                    new_core_kv=new_core_kv,
-                    past_len=past_len,
-                    use_cache=use_cache,
-                    use_reuse_mode=True,
-                    active_batch_idx=active_b,
-                )
-
-                x_full = history[-1].clone()
-                x_full[active_b] = x_act
-                history.append(x_full)
-
-                mem_act = mem_features[active_b] if mem_features is not None else None
-                lambda_act = self.exit_gate(x_act, mem_features=mem_act, loop_idx=r)
-                surv_act = surv[active_b]
-                if r < eff_loops - 1:
-                    p_act = surv_act * lambda_act
-                    surv[active_b] = (surv_act - p_act).clamp_min(0.0)
-                else:
-                    p_act = surv_act
-                cum_p[active_b] = cum_p[active_b] + p_act
-                cum_act = cum_p[active_b, 0, 0]
-
-                if r == eff_loops - 1:
-                    exit_local = torch.ones_like(active_b, dtype=torch.bool)
-                elif self.config.use_early_exit:
-                    exit_local = cum_act >= early_exit_threshold
-                else:
-                    exit_local = torch.zeros_like(active_b, dtype=torch.bool)
-
+                exit_local = self._compute_exit_mask(cum_flat, r, eff_loops, early_exit_threshold)
                 if exit_local.any():
-                    newly_b = active_b[exit_local]
-                    if self.config.residual_mode == "attnres":
-                        hist_new = [h[newly_b] for h in history]
-                        exit_new = self.attnres_aggregate(
-                            hist_new, self.depth_queries[self.n_loops - 1 + r]
+                    newly = active_idx[exit_local]
+                    if can_sparse_prefill:
+                        hist_new = (
+                            [h[:, newly, :] for h in history]
+                            if self.config.residual_mode == "attnres"
+                            else ()
                         )
+                        exit_state[:, newly, :] = self._loop_exit_state(
+                            hist_new, x_act[:, exit_local, :], r
+                        )
+                        exit_steps[0, newly] = r + 1
+                        exited[0, newly] = True
                     else:
-                        exit_new = x_act[exit_local]
-                    exit_state[newly_b] = exit_new
-                    exit_steps[newly_b, 0] = r + 1
-                    exited[newly_b, 0] = True
-
+                        hist_new = (
+                            [h[newly] for h in history]
+                            if self.config.residual_mode == "attnres"
+                            else ()
+                        )
+                        exit_state[newly] = self._loop_exit_state(hist_new, x_act[exit_local], r)
+                        exit_steps[newly, 0] = r + 1
+                        exited[newly, 0] = True
             else:
-                if r >= 1:
-                    if self.config.residual_mode == "attnres":
-                        x = self.attnres_aggregate(history, self.depth_queries[r - 1])
-                    else:
-                        x = history[-1]
-                else:
-                    x = history[0]
-
+                x = self._loop_input_state(history, r)
                 x = self._run_inference_core_layers(
                     x,
                     r=r,
@@ -950,28 +929,12 @@ class RecurrentCore(nn.Module):
                 )
                 history.append(x)
 
-                lambda_r = self.exit_gate(x, mem_features=mem_features, loop_idx=r)
-                if r < eff_loops - 1:
-                    p_r = surv * lambda_r
-                    surv = (surv - p_r).clamp_min(0.0)
-                else:
-                    p_r = surv
-                cum_p = cum_p + p_r
-
-                if r == eff_loops - 1:
-                    should_exit = ~exited
-                elif self.config.use_early_exit:
-                    should_exit = (~exited) & (cum_p.squeeze(-1) >= early_exit_threshold)
-                else:
-                    should_exit = torch.zeros_like(exited)
-
+                surv, cum_p = self._step_survival(x, mem_features, surv, cum_p, r, eff_loops)
+                should_exit = self._compute_exit_mask(
+                    cum_p.squeeze(-1), r, eff_loops, early_exit_threshold, active_mask=~exited
+                )
                 if should_exit.any():
-                    if self.config.residual_mode == "attnres":
-                        exit_state_r = self.attnres_aggregate(
-                            history, self.depth_queries[self.n_loops - 1 + r]
-                        )
-                    else:
-                        exit_state_r = x
+                    exit_state_r = self._loop_exit_state(history, x, r)
                     exit_state = torch.where(should_exit.unsqueeze(-1), exit_state_r, exit_state)
                     exit_steps = torch.where(
                         should_exit,

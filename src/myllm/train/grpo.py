@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-import json
-import logging
 from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-import warnings
 
 import torch
 from torch.utils.data import Dataset
@@ -18,43 +15,24 @@ from .checkpoint import CheckpointManager, CursorDataLoader
 from .common import (
     append_jsonl as _append_jsonl,
     configure_cuda_backend,
+    finalize_training_run,
     get_vram_gb,
+    guard_flash_causal_only,
+    load_stage_resume_state,
+    load_stage_weights,
     resolve_device_and_dtype as _resolve_device_and_dtype,
+    resolve_stage_base_checkpoint,
     seed_everything as _seed_everything,
 )
 from .controller import TrainingController
 from .scheduler import WSDScheduler
 from .sft import build_full_param_groups
-from .weights import (
-    ensure_fp32_moe_biases,
-    load_base_safetensors,
-    load_moe_bias_state_dict,
-    unwrap_model,
-)
-
-logger = logging.getLogger(__name__)
+from .weights import ensure_fp32_moe_biases, unwrap_model
 
 
 def _guard_flash_causal_only(mcfg: Any, model: Optional[torch.nn.Module] = None) -> None:
     """Ensure `use_flash_causal_only` is False during GRPO so padded sequence masks are enforced."""
-    targets: List[Any] = []
-    seen_ids: set[int] = set()
-    for obj in (mcfg, unwrap_model(model) if model is not None else None, model):
-        if obj is None:
-            continue
-        cfg_obj = getattr(obj, "config", obj)
-        if cfg_obj is not None and hasattr(cfg_obj, "use_flash_causal_only") and id(cfg_obj) not in seen_ids:
-            seen_ids.add(id(cfg_obj))
-            targets.append(cfg_obj)
-    if any(bool(getattr(t, "use_flash_causal_only", False)) for t in targets):
-        msg = (
-            "[GRPO] Disabling `use_flash_causal_only=True` so padded completion batches "
-            "always apply explicit `attention_mask` masking."
-        )
-        logger.warning(msg)
-        warnings.warn(msg, UserWarning, stacklevel=3)
-        for t in targets:
-            t.use_flash_causal_only = False
+    guard_flash_causal_only(mcfg, model, stage_label="GRPO")
 
 
 def build_grpo_rollout_tensors(
@@ -166,53 +144,24 @@ class GRPOTrainer:
             keep_last=self.tcfg.keep_last_checkpoints,
         )
         resume_dir = self.ckpt_mgr.resolve_resume(resume)
-        resume_has_weights = (resume_dir is not None) and (resume_dir / "model.safetensors").exists()
-
-        if base_checkpoint is None and resume_has_weights:
-            ts_path = resume_dir / "trainer_state.json"
-            if ts_path.exists():
-                try:
-                    ts_data = json.loads(ts_path.read_text(encoding="utf-8"))
-                    orig_base = ts_data.get("base_checkpoint")
-                    if isinstance(orig_base, str) and orig_base.strip():
-                        if (Path(orig_base.strip()) / "model.safetensors").is_file():
-                            base_checkpoint = orig_base.strip()
-                except Exception:
-                    pass
-
-        if base_checkpoint is None:
-            s2_mgr = CheckpointManager(self.tcfg.checkpoints_dir, stage=2)
-            if s2_mgr.final_dir.is_dir():
-                base_checkpoint = str(s2_mgr.final_dir)
-            else:
-                latest_s2 = s2_mgr.resolve_latest()
-                if latest_s2 is not None:
-                    base_checkpoint = str(latest_s2)
-
-        if base_checkpoint is None and resume_has_weights:
-            base_checkpoint = str(resume_dir)
-
-        if base_checkpoint is None or not (Path(base_checkpoint) / "model.safetensors").exists():
-            raise FileNotFoundError(
-                f"Stage 2 base checkpoint (model.safetensors) for GRPO not found: {base_checkpoint}"
-            )
-        self.base_checkpoint = str(Path(base_checkpoint))
+        self.base_checkpoint, resume_has_weights = resolve_stage_base_checkpoint(
+            self.tcfg.checkpoints_dir,
+            prev_stages=(2,),
+            base_checkpoint=base_checkpoint,
+            resume_dir=resume_dir,
+            require_base_weights=True,
+            missing_error_prefix="Stage 2 base checkpoint (model.safetensors) for GRPO not found",
+        )
 
         master_dtype = torch.float32 if self.use_amp else self.dtype
         self.model = MyLLMLoopMoE(self.mcfg)
         if not resume_has_weights:
-            load_base_safetensors(
+            load_stage_weights(
                 self.model,
-                Path(self.base_checkpoint) / "model.safetensors",
-                target_device=self.device,
-                target_dtype=master_dtype,
+                self.base_checkpoint,
+                device=self.device,
+                dtype=master_dtype,
             )
-            bias_file = Path(self.base_checkpoint) / "moe_biases.pt"
-            if bias_file.exists():
-                load_moe_bias_state_dict(
-                    self.model,
-                    torch.load(bias_file, map_location="cpu", weights_only=True),
-                )
 
         _guard_flash_causal_only(self.mcfg, self.model)
         self.model.to(device=self.device, dtype=master_dtype)
@@ -226,18 +175,12 @@ class GRPOTrainer:
         if self.kl_beta > 0.0:
             ref_dtype = self.dtype if self.device.type == "cuda" else torch.float32
             self.ref_model = MyLLMLoopMoE(self.mcfg)
-            load_base_safetensors(
+            load_stage_weights(
                 self.ref_model,
-                Path(self.base_checkpoint) / "model.safetensors",
-                target_device=self.device,
-                target_dtype=ref_dtype,
+                self.base_checkpoint,
+                device=self.device,
+                dtype=ref_dtype,
             )
-            bias_file = Path(self.base_checkpoint) / "moe_biases.pt"
-            if bias_file.exists():
-                load_moe_bias_state_dict(
-                    self.ref_model,
-                    torch.load(bias_file, map_location="cpu", weights_only=True),
-                )
             _guard_flash_causal_only(self.mcfg, self.ref_model)
             self.ref_model.eval()
             for p in self.ref_model.parameters():
@@ -263,36 +206,22 @@ class GRPOTrainer:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.log_path = self.logs_dir / "metrics_stage3.jsonl"
 
-        self.global_step: int = 0
-        self.epoch: int = 0
-        self.dataset_cursor: int = 0
-        self.best_val_reward: Optional[float] = None
-        self.metrics_history: List[Dict[str, Any]] = []
-        self._last_saved_step: int = -1
-
-        if resume_dir is not None:
-            loaded = self.ckpt_mgr.load_checkpoint(
-                resume_dir,
-                self.model,
-                optimizer=self.optimizer,
-                scheduler=self.scheduler,
-                restore_rng=True,
-                device=self.device,
-            )
-            ts = loaded["trainer_state"]
-            self.global_step = int(ts.get("global_step", 0))
-            self.epoch = int(ts.get("epoch", 0))
-            self.dataset_cursor = int(ts.get("dataset_cursor", 0))
-            self.best_val_reward = ts.get("best_val_loss")
-            self.metrics_history = list(loaded.get("metrics_history", []))
-            self._last_saved_step = self.global_step
-            if self.scheduler.total_steps != self.schedule_total_steps:
-                self.scheduler.total_steps = self.schedule_total_steps
-                self.scheduler.decay_start_step = max(
-                    self.scheduler.warmup_steps,
-                    min(self.schedule_total_steps, int(self.tcfg.grpo_warmup_steps)),
-                )
-                self.scheduler._apply_lr(self.global_step)
+        resume_state = load_stage_resume_state(
+            self.ckpt_mgr,
+            resume_dir,
+            self.model,
+            self.optimizer,
+            self.scheduler,
+            device=self.device,
+            schedule_total_steps=self.schedule_total_steps,
+            warmup_steps=int(self.tcfg.grpo_warmup_steps),
+        )
+        self.global_step: int = resume_state["global_step"]
+        self.epoch: int = resume_state["epoch"]
+        self.dataset_cursor: int = resume_state["dataset_cursor"]
+        self.best_val_reward: Optional[float] = resume_state["best_val"]
+        self.metrics_history: List[Dict[str, Any]] = resume_state["metrics_history"]
+        self._last_saved_step: int = resume_state["last_saved_step"]
 
         if tokenizer is not None:
             self.tokenizer: BilingualTokenizer = tokenizer
@@ -648,29 +577,16 @@ class GRPOTrainer:
                     stopped = True
                     break
 
-            if stopped:
-                if self._last_saved_step != self.global_step:
-                    self._save_checkpoint(is_final=False)
-                self.controller.set_state(
-                    "stopped",
-                    stage=3,
-                    global_step=self.global_step,
-                    total_steps=self.schedule_total_steps,
-                )
-            else:
-                reached_end = self.global_step >= self.schedule_total_steps
-                if self._last_saved_step != self.global_step:
-                    self._save_checkpoint(is_final=reached_end)
-                elif reached_end and not self.ckpt_mgr.final_dir.is_dir():
-                    step_d = self.ckpt_mgr.step_dir(self.global_step)
-                    if step_d.is_dir():
-                        self.ckpt_mgr.mark_final(step_d)
-                self.controller.set_state(
-                    "completed",
-                    stage=3,
-                    global_step=self.global_step,
-                    total_steps=self.schedule_total_steps,
-                )
+            finalize_training_run(
+                stopped=stopped,
+                stage=3,
+                global_step=self.global_step,
+                schedule_total_steps=self.schedule_total_steps,
+                last_saved_step=self._last_saved_step,
+                ckpt_mgr=self.ckpt_mgr,
+                controller=self.controller,
+                save_checkpoint_fn=lambda is_final: self._save_checkpoint(is_final=is_final),
+            )
         except Exception as exc:
             self.controller.set_state(
                 "error",

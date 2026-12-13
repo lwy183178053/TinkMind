@@ -3,149 +3,54 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
-from typing import Dict
+from typing import Dict, Iterator
 
 import pytest
 import torch
 from fastapi.testclient import TestClient
-from safetensors.torch import save_model
 
-from myllm.config import AppConfig, DataConfig, ModelConfig, ServeConfig, TrainConfig
-from myllm.data.tokenizer import train_bilingual_tokenizer
-from myllm.model.architecture import MyLLMLoopMoE
+from myllm.config import AppConfig, ModelConfig
 from myllm.serve.app import create_app
 from myllm.serve.model_manager import ModelManager
 
 
-def _make_tiny_config(tmp_path: Path) -> AppConfig:
-    web_dir = Path(__file__).resolve().parents[1] / "web"
-    return AppConfig(
-        model=ModelConfig(
-            vocab_size=512,
-            d_model=64,
-            max_seq_len=64,
-            n_q_heads=4,
-            n_kv_heads=2,
-            head_dim=16,
-            n_prelude=1,
-            n_coda=1,
-            n_core_layers=1,
-            n_loops=4,
-            d_ff_dense=128,
-            n_shared_experts=1,
-            n_routed_experts=8,
-            top_k=2,
-            d_ff_expert=64,
-            engram_buckets=256,
-            engram_dim=16,
-            engram_conv_kernel=4,
-            grad_checkpoint=False,
-        ),
-        data=DataConfig(
-            tokenizer_dir=str(tmp_path / "tokenizer"),
-            vocab_size=512,
-            max_seq_len=64,
-        ),
-        train=TrainConfig(
-            checkpoints_dir=str(tmp_path / "checkpoints"),
-            logs_dir=str(tmp_path / "logs"),
-            pretrain_total_steps=10,
-            sft_total_steps=10,
-            dpo_total_steps=10,
-        ),
-        serve=ServeConfig(
-            web_dir=str(web_dir),
-            default_device="cuda" if torch.cuda.is_available() else "cpu",
-            default_max_new_tokens=12,
-        ),
-    )
-
-
-def _create_tiny_tokenizer(save_dir: Path) -> None:
-    corpus = [
-        "Hello world! Machine learning models process Chinese and English text cleanly.",
-        "你好世界！LoopMind 灵环循环混合专家模型能够流畅地理解和生成中英文回答。",
-        "Recurrent depth loops allow adaptive early exit per token.",
-        "深度学习中的注意力机制和混合专家网络可以提升推理效率。",
-    ] * 20
-    train_bilingual_tokenizer(corpus, vocab_size=512, min_frequency=1, save_dir=save_dir)
-
-
-def _create_stage1_and_stage2_checkpoints(cfg: AppConfig) -> Dict[str, Path]:
+def _create_stage_checkpoints(create_synthetic_stage_checkpoint, cfg: AppConfig) -> Dict[str, Path]:
     ckpt_root = Path(cfg.train.checkpoints_dir)
-    s1_dir = ckpt_root / "stage1" / "step_000010"
-    s1_dir.mkdir(parents=True, exist_ok=True)
-
-    torch.manual_seed(42)
-    base_model = MyLLMLoopMoE(cfg.model).to(dtype=torch.bfloat16)
-    base_model.core.layers[0].moe.load_bias = base_model.core.layers[0].moe.load_bias.float()
-    base_model.core.layers[0].moe.load_bias.fill_(0.25)
-
-    save_model(base_model, str(s1_dir / "model.safetensors"))
-    torch.save(
-        {"core.layers.0.moe.load_bias": base_model.core.layers[0].moe.load_bias.clone()},
-        str(s1_dir / "moe_biases.pt"),
+    s1_dir, _ = create_synthetic_stage_checkpoint(
+        ckpt_root / "stage1" / "step_000010",
+        cfg,
+        stage="stage1",
+        global_step=10,
+        dtype=torch.bfloat16,
+        seed=42,
+        moe_load_bias_fill=0.25,
+        extra_trainer_state={"phase": "A", "best_val_loss": 4.21},
     )
-    (s1_dir / "trainer_state.json").write_text(
-        json.dumps(
-            {
-                "stage": "stage1",
-                "global_step": 10,
-                "phase": "A",
-                "best_val_loss": 4.21,
-                "config": cfg.to_dict(),
-            }
-        ),
-        encoding="utf-8",
+    s2_dir, _ = create_synthetic_stage_checkpoint(
+        ckpt_root / "stage2" / "final",
+        cfg,
+        stage="stage2",
+        global_step=20,
+        dtype=torch.bfloat16,
+        seed=42,
+        moe_load_bias_fill=0.75,
+        extra_trainer_state={"best_val_loss": 3.55},
     )
-
-    # Stage 2 Full-Parameter SFT checkpoint
-    s2_dir = ckpt_root / "stage2" / "final"
-    s2_dir.mkdir(parents=True, exist_ok=True)
-    with torch.no_grad():
-        base_model.core.layers[0].moe.load_bias.fill_(0.75)
-    save_model(base_model, str(s2_dir / "model.safetensors"))
-    torch.save(
-        {"core.layers.0.moe.load_bias": base_model.core.layers[0].moe.load_bias.clone()},
-        str(s2_dir / "moe_biases.pt"),
+    s4_dir, _ = create_synthetic_stage_checkpoint(
+        ckpt_root / "stage4" / "final",
+        cfg,
+        stage="stage4",
+        global_step=30,
+        dtype=torch.bfloat16,
+        seed=42,
+        moe_load_bias_fill=0.75,
+        extra_trainer_state={"best_val_loss": 3.10},
     )
-    (s2_dir / "trainer_state.json").write_text(
-        json.dumps(
-            {
-                "stage": "stage2",
-                "global_step": 20,
-                "best_val_loss": 3.55,
-                "config": cfg.to_dict(),
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    # Stage 4 Full-Parameter DPO checkpoint
-    s4_dir = ckpt_root / "stage4" / "final"
-    s4_dir.mkdir(parents=True, exist_ok=True)
-    save_model(base_model, str(s4_dir / "model.safetensors"))
-    torch.save(
-        {"core.layers.0.moe.load_bias": base_model.core.layers[0].moe.load_bias.clone()},
-        str(s4_dir / "moe_biases.pt"),
-    )
-    (s4_dir / "trainer_state.json").write_text(
-        json.dumps(
-            {
-                "stage": "stage4",
-                "global_step": 30,
-                "best_val_loss": 3.10,
-                "config": cfg.to_dict(),
-            }
-        ),
-        encoding="utf-8",
-    )
-
     return {"stage1": s1_dir, "stage2": s2_dir, "stage4": s4_dir}
 
 
-def test_zero_cdn_static_serving_and_loopmind_brand(tmp_path: Path) -> None:
-    cfg = _make_tiny_config(tmp_path)
+def test_zero_cdn_static_serving_and_loopmind_brand(tmp_path: Path, make_tiny_app_config) -> None:
+    cfg = make_tiny_app_config(tmp_path)
     web_dir = Path(cfg.serve.web_dir)
 
     for fname in ("index.html", "styles.css", "app.js"):
@@ -199,10 +104,15 @@ def test_zero_cdn_static_serving_and_loopmind_brand(tmp_path: Path) -> None:
             assert k in vram
 
 
-def test_checkpoints_load_infer_and_unload_vram(tmp_path: Path) -> None:
-    cfg = _make_tiny_config(tmp_path)
-    _create_tiny_tokenizer(Path(cfg.data.tokenizer_dir))
-    paths = _create_stage1_and_stage2_checkpoints(cfg)
+def test_checkpoints_load_infer_and_unload_vram(
+    tmp_path: Path,
+    make_tiny_app_config,
+    make_synthetic_tokenizer,
+    create_synthetic_stage_checkpoint,
+) -> None:
+    cfg = make_tiny_app_config(tmp_path)
+    make_synthetic_tokenizer(Path(cfg.data.tokenizer_dir))
+    paths = _create_stage_checkpoints(create_synthetic_stage_checkpoint, cfg)
 
     app = create_app(config=cfg)
     with TestClient(app) as client:
@@ -322,7 +232,12 @@ def test_checkpoints_load_infer_and_unload_vram(tmp_path: Path) -> None:
         assert client.post("/api/model/unload").status_code == 200
 
 
-def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
+def test_openai_chat_completions_and_responses_api(
+    tmp_path: Path,
+    make_tiny_app_config,
+    make_synthetic_tokenizer,
+    create_synthetic_stage_checkpoint,
+) -> None:
     """Verify /v1/models, /v1/chat/completions (sync & SSE), /v1/responses (sync & SSE), and structured parsing."""
     from myllm.serve.openai_api import parse_structured_output
 
@@ -338,9 +253,9 @@ def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
     assert tcs[0]["function"]["name"] == "get_weather"
     assert json.loads(tcs[0]["function"]["arguments"]) == {"city": "北京"}
 
-    cfg = _make_tiny_config(tmp_path)
-    _create_tiny_tokenizer(Path(cfg.data.tokenizer_dir))
-    paths = _create_stage1_and_stage2_checkpoints(cfg)
+    cfg = make_tiny_app_config(tmp_path)
+    make_synthetic_tokenizer(Path(cfg.data.tokenizer_dir))
+    paths = _create_stage_checkpoints(create_synthetic_stage_checkpoint, cfg)
 
     app = create_app(config=cfg)
     with TestClient(app) as client:
@@ -620,11 +535,16 @@ def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
         assert client.post("/api/model/unload").status_code == 200
 
 
-def test_web_and_openai_sampling_params_wiring_and_validation(tmp_path: Path) -> None:
+def test_web_and_openai_sampling_params_wiring_and_validation(
+    tmp_path: Path,
+    make_tiny_app_config,
+    make_synthetic_tokenizer,
+    create_synthetic_stage_checkpoint,
+) -> None:
     """Verify /api/infer/* and /v1/* accept & validate top_k, no_repeat_ngram_size, frequency_penalty."""
-    cfg = _make_tiny_config(tmp_path)
-    _create_tiny_tokenizer(Path(cfg.data.tokenizer_dir))
-    paths = _create_stage1_and_stage2_checkpoints(cfg)
+    cfg = make_tiny_app_config(tmp_path)
+    make_synthetic_tokenizer(Path(cfg.data.tokenizer_dir))
+    paths = _create_stage_checkpoints(create_synthetic_stage_checkpoint, cfg)
 
     app = create_app(config=cfg)
     with TestClient(app) as client:
@@ -786,3 +706,82 @@ def test_unified_inference_presets_yaml_matching() -> None:
     assert tiny["presets"]["low"]["early_exit_threshold"] == pytest.approx(0.55)
     assert tiny["presets"]["medium"]["early_exit_threshold"] == pytest.approx(0.78)
     assert tiny["presets"]["high"]["early_exit_threshold"] == pytest.approx(0.92)
+
+
+def test_responses_stream_flush_reasoning_delta_and_think_splitter_contract() -> None:
+    """Regression: /v1/responses flush emits buffered trailing <think> delta & _StreamThinkSplitter keeps .in_think / </think>\\n."""
+    from myllm.serve.openai_api import _StreamThinkSplitter
+
+    splitter = _StreamThinkSplitter(start_in_think=False)
+    assert splitter.in_think is False
+    ev_open = splitter.feed("<think>\nstep1")
+    assert splitter.in_think is True
+    assert "".join(v for k, v in ev_open if k == "reasoning_content") == "\nstep1"
+    ev_close = splitter.feed("</think>\nfinal")
+    assert splitter.in_think is False
+    assert "".join(v for k, v in ev_close if k == "content") == "final"
+
+    class _StubResponsesMM:
+        def get_status(self):
+            return {"loaded": True, "model_name": "LoopMind-1.3B"}
+
+        def get_active_preset_bundle(self):
+            return {"profile_key": "LoopMind-1.3B", "presets": {"medium": {"early_exit_threshold": 0.78}}}
+
+        def resolve_inference_params(self, **kw):
+            return (
+                {
+                    "early_exit_threshold": 0.78,
+                    "max_new_tokens": 64,
+                    "temperature": 0.0,
+                    "top_p": 1.0,
+                    "repetition_penalty": 1.0,
+                    "top_k": 0,
+                    "no_repeat_ngram_size": 0,
+                    "frequency_penalty": 0.0,
+                },
+                "medium",
+            )
+
+        def build_chat_prompt(self, messages, system_prompt=None, enable_thinking=None) -> str:
+            return "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+
+        def extract_prior_assistant_tokens(self, messages):
+            return []
+
+        def stream_generate(self, prompt: str, **kw) -> Iterator[dict]:
+            # Trailing '<' inside unclosed <think> is held in splitter._buf until flush()
+            yield {"type": "delta", "delta": "thinking step<"}
+            yield {
+                "type": "done",
+                "prompt_tokens": 8,
+                "completion_tokens": 4,
+                "finish_reason": "length",
+                "avg_exit_steps": 2.0,
+                "exit_distribution": [0.0, 1.0, 0.0],
+                "latency_ms": 10.0,
+                "tokens_per_sec": 40.0,
+                "early_exit_threshold": 0.78,
+            }
+
+    app = create_app(config=AppConfig(), model_manager=_StubResponsesMM())  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        with client.stream(
+            "POST",
+            "/v1/responses",
+            json={"model": "LoopMind-1.3B", "input": "hi", "enable_thinking": True, "stream": True},
+        ) as resp:
+            assert resp.status_code == 200
+            sse_events = []
+            cur_ev = None
+            for ln in resp.iter_lines():
+                if ln.startswith("event: "):
+                    cur_ev = ln[7:]
+                elif ln.startswith("data: "):
+                    sse_events.append((cur_ev, json.loads(ln[6:])))
+
+    reasoning_deltas = [d["delta"] for ev, d in sse_events if ev == "response.reasoning_summary_text.delta"]
+    assert "".join(reasoning_deltas) == "thinking step<"
+    assert reasoning_deltas[-1] == "<"
+    completed = [d for ev, d in sse_events if ev == "response.completed"][-1]["response"]
+    assert completed["output"][0]["summary"][0]["text"] == "thinking step<"

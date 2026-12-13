@@ -344,6 +344,247 @@ class _GraphBucket:
         self.g_coda = g_coda
 
 
+def _ce_chunk_loss_and_dlogits_inplace(
+    logits_c: torch.Tensor,
+    labels_c: torch.Tensor,
+    tw_c: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute exact FP32 per-token CE and weighted dlogits in-place over one chunk."""
+    log_probs = F.log_softmax(logits_c.float(), dim=-1)
+    valid = labels_c != -100
+    safe_y = torch.where(valid, labels_c, torch.zeros_like(labels_c))
+    nll = -log_probs.gather(-1, safe_y.unsqueeze(-1)).squeeze(-1)
+    ce_c = torch.where(valid, nll, torch.zeros_like(nll))
+
+    eff_tw = torch.where(valid, tw_c.float(), torch.zeros_like(tw_c, dtype=torch.float32))
+    probs = log_probs.exp_()
+    probs.scatter_add_(
+        -1,
+        safe_y.unsqueeze(-1),
+        (-valid.to(probs.dtype)).unsqueeze(-1),
+    )
+    probs.mul_(eff_tw.unsqueeze(-1))
+    return ce_c, probs
+
+
+def _ce_chunk_loss_and_dlogits_compiled_target(
+    logits_c: torch.Tensor,
+    labels_c: torch.Tensor,
+    tw_c: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Pure functional variant of CE chunk loss+dlogits for Triton/Inductor fusion (returns logits_c.dtype dlogits)."""
+    log_probs = F.log_softmax(logits_c.float(), dim=-1)
+    valid = labels_c != -100
+    safe_y = torch.where(valid, labels_c, torch.zeros_like(labels_c))
+    nll = -log_probs.gather(-1, safe_y.unsqueeze(-1)).squeeze(-1)
+    ce_c = torch.where(valid, nll, torch.zeros_like(nll))
+
+    eff_tw = torch.where(valid, tw_c.float(), torch.zeros_like(tw_c, dtype=torch.float32))
+    probs = log_probs.exp()
+    probs = probs.scatter_add(
+        -1,
+        safe_y.unsqueeze(-1),
+        (-valid.to(probs.dtype)).unsqueeze(-1),
+    )
+    dlogits_c = (probs * eff_tw.unsqueeze(-1)).to(logits_c.dtype)
+    return ce_c, dlogits_c
+
+
+class _FusedChunkedLinearCE(torch.autograd.Function):
+    """
+    Zero-recomputation chunked LM-head + FP32 Cross-Entropy with pre-weighted scalar reduction.
+
+    Computes `sum_i tw_i * CE(x_i @ W^T, labels_i)` chunk-by-chunk in forward, computing `dx` and
+    accumulating `dW` immediately while each chunk's logits are hot in memory and freeing the
+    `(chunk, vocab)` buffer before moving to the next chunk. Eliminates both O(N*V) saved logits
+    AND gradient-checkpoint recomputation of `lm_head` + `log_softmax`, while remaining 100%
+    differentiable w.r.t. `x_flat`, `weight`, and `token_weights_flat` (for Phase B PonderNet/MGAH).
+    """
+
+    @staticmethod
+    @torch.amp.custom_fwd(device_type="cuda")
+    def forward(
+        ctx: Any,
+        x_flat: torch.Tensor,
+        weight: torch.Tensor,
+        labels_flat: torch.Tensor,
+        token_weights_flat: torch.Tensor,
+        chunk_size: int,
+        compiled_ce_fn: Optional[Any] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        n_tok, dim = x_flat.shape
+        vocab_size = weight.shape[0]
+        dev_type = x_flat.device.type
+        compute_dtype = (
+            torch.get_autocast_dtype(dev_type)
+            if torch.is_autocast_enabled(dev_type)
+            else x_flat.dtype
+        )
+        w_compute = weight if weight.dtype == compute_dtype else weight.to(compute_dtype)
+        need_x_grad = bool(ctx.needs_input_grad[0])
+        need_w_grad = bool(ctx.needs_input_grad[1])
+        need_tw_grad = bool(ctx.needs_input_grad[3])
+        compute_bwd = need_x_grad or need_w_grad
+
+        # For FP16, keep dlogits GEMMs AND saved dx/dw in FP32 so O(1/N) gradients neither
+        # underflow in forward nor overflow/NaN when GradScaler multiplies by grad_loss (e.g. 65536).
+        # BF16 shares FP32 exponent range (min normal ~1.18e-38) and stays natively on Tensor Cores.
+        fp16_safe = (
+            compute_dtype == torch.float16
+            or x_flat.dtype == torch.float16
+            or weight.dtype == torch.float16
+        )
+        dx_dtype = torch.float32 if fp16_safe else compute_dtype
+
+        ce_out = torch.empty((n_tok,), device=x_flat.device, dtype=torch.float32)
+        dx = (
+            torch.empty((n_tok, dim), device=x_flat.device, dtype=dx_dtype)
+            if need_x_grad
+            else None
+        )
+        dw_acc: Optional[torch.Tensor] = None
+        dw_direct: Optional[torch.Tensor] = None
+
+        w_fp32 = w_compute.float() if (compute_bwd and fp16_safe) else None
+        use_compiled_chunk = (
+            (compiled_ce_fn is not None)
+            and (not fp16_safe)
+            and x_flat.is_cuda
+        )
+
+        eff_chunk = max(1, int(chunk_size))
+        single_chunk_direct_dw = (
+            need_w_grad
+            and (not fp16_safe)
+            and (0 < n_tok <= eff_chunk)
+            and (weight.dtype == compute_dtype)
+        )
+        for start in range(0, n_tok, eff_chunk):
+            end = min(start + eff_chunk, n_tok)
+            xc_raw = x_flat[start:end]
+            xc = xc_raw if xc_raw.dtype == compute_dtype else xc_raw.to(compute_dtype)
+            yc = labels_flat[start:end]
+            logits_c = F.linear(xc, w_compute)
+
+            if compute_bwd:
+                if use_compiled_chunk:
+                    ce_c, dlogits_c = compiled_ce_fn(
+                        logits_c, yc, token_weights_flat[start:end]
+                    )
+                    del logits_c
+                    ce_out[start:end] = ce_c
+                    if dx is not None:
+                        torch.mm(dlogits_c, w_compute, out=dx[start:end])
+                    if need_w_grad:
+                        if single_chunk_direct_dw:
+                            dw_direct = torch.mm(dlogits_c.t(), xc)
+                        elif dw_acc is None:
+                            dw_acc = torch.mm(dlogits_c.t(), xc).float()
+                        else:
+                            dw_acc.add_(torch.mm(dlogits_c.t(), xc))
+                    del dlogits_c
+                else:
+                    ce_c, dlogits_fp32 = _ce_chunk_loss_and_dlogits_inplace(
+                        logits_c, yc, token_weights_flat[start:end]
+                    )
+                    del logits_c
+                    ce_out[start:end] = ce_c
+                    if fp16_safe:
+                        assert w_fp32 is not None
+                        if dx is not None:
+                            torch.mm(dlogits_fp32, w_fp32, out=dx[start:end])
+                        if need_w_grad:
+                            chunk_dw = torch.mm(dlogits_fp32.t(), xc.float())
+                            dw_acc = chunk_dw if dw_acc is None else dw_acc.add_(chunk_dw)
+                        del dlogits_fp32
+                    else:
+                        dlogits_c = dlogits_fp32.to(w_compute.dtype)
+                        del dlogits_fp32
+                        if dx is not None:
+                            torch.mm(dlogits_c, w_compute, out=dx[start:end])
+                        if need_w_grad:
+                            if single_chunk_direct_dw:
+                                dw_direct = torch.mm(dlogits_c.t(), xc)
+                            elif dw_acc is None:
+                                dw_acc = torch.mm(dlogits_c.t(), xc).float()
+                            else:
+                                dw_acc.add_(torch.mm(dlogits_c.t(), xc))
+                        del dlogits_c
+            else:
+                ce_out[start:end] = F.cross_entropy(
+                    logits_c.float(),
+                    yc,
+                    reduction="none",
+                    ignore_index=-100,
+                )
+                del logits_c
+
+        weighted_loss = (ce_out * token_weights_flat.float()).sum()
+        ctx.x_dtype = x_flat.dtype
+        ctx.w_dtype = weight.dtype
+        ctx.tw_dtype = token_weights_flat.dtype
+        if compute_bwd or need_tw_grad:
+            dw_saved: Optional[torch.Tensor] = None
+            if need_w_grad:
+                if dw_direct is not None:
+                    dw_saved = dw_direct
+                elif dw_acc is None:
+                    dw_saved = torch.zeros(
+                        (vocab_size, dim),
+                        device=x_flat.device,
+                        dtype=torch.float32 if fp16_safe else weight.dtype,
+                    )
+                elif fp16_safe or weight.dtype == torch.float32:
+                    dw_saved = dw_acc
+                else:
+                    dw_saved = dw_acc.to(weight.dtype)
+            empty = torch.empty(0, device=x_flat.device)
+            ctx.save_for_backward(
+                dx if dx is not None else empty,
+                dw_saved if dw_saved is not None else empty,
+                ce_out if need_tw_grad else empty,
+            )
+            ctx.flags = (dx is not None, dw_saved is not None, need_tw_grad)
+        else:
+            ctx.flags = (False, False, False)
+        return weighted_loss, ce_out.detach()
+
+    @staticmethod
+    @torch.amp.custom_bwd(device_type="cuda")
+    def backward(
+        ctx: Any,
+        grad_loss: Optional[torch.Tensor],
+        _grad_ce_detached: Optional[torch.Tensor],
+    ) -> Tuple[
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        None,
+        Optional[torch.Tensor],
+        None,
+        None,
+    ]:
+        if grad_loss is None:
+            return None, None, None, None, None, None
+        has_dx, has_dw, has_tw = ctx.flags
+        dx, dw, ce_out = ctx.saved_tensors
+        if has_dx:
+            if dx.dtype == torch.float32 or ctx.x_dtype == torch.float16:
+                gx: Optional[torch.Tensor] = (dx.float() * grad_loss.float()).to(ctx.x_dtype)
+            else:
+                gx = (dx * grad_loss.to(dx.dtype)).to(ctx.x_dtype)
+        else:
+            gx = None
+        if has_dw:
+            if dw.dtype == torch.float32 or ctx.w_dtype == torch.float16:
+                gw: Optional[torch.Tensor] = (dw.float() * grad_loss.float()).to(ctx.w_dtype)
+            else:
+                gw = (dw * grad_loss.to(dw.dtype)).to(ctx.w_dtype)
+        else:
+            gw = None
+        gtw = (ce_out * grad_loss.float()).to(ctx.tw_dtype) if has_tw else None
+        return gx, gw, None, gtw, None, None
+
+
 class MyLLMLoopMoE(nn.Module):
     """LoopMind (灵环): Prelude + Mini-Engram + Recurrent MoE Core + Coda + Weight-Tied LM Head."""
 
@@ -399,6 +640,7 @@ class MyLLMLoopMoE(nn.Module):
         self._graph_buckets: Dict[Tuple[int, int], _GraphBucket] = {}
         self._graph_state: Optional[_GraphRuntimeBuffers] = None
         self._exit_steps_const: Dict[Tuple[torch.device, int], torch.Tensor] = {}
+        self._compiled_ce_chunk_fn: Optional[Any] = None
 
     def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, nn.Linear):
@@ -617,6 +859,42 @@ class MyLLMLoopMoE(nn.Module):
         mask = mask | (~has_any & first_col)
         return mask
 
+    def _run_coda_hidden(
+        self,
+        hidden: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attn_mask: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        x = hidden
+        for block in self.coda:
+            x, _ = block(x, cos, sin, attn_mask=attn_mask)
+        return self.final_norm(x)
+
+    def _run_coda_hidden_maybe_ckpt(
+        self,
+        hidden: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attn_mask: Optional[torch.Tensor],
+        use_coda_ckpt: bool,
+    ) -> torch.Tensor:
+        if use_coda_ckpt:
+            def _coda_blocks(
+                h_in: torch.Tensor,
+                c_t: torch.Tensor,
+                s_t: torch.Tensor,
+                *opt_mask: torch.Tensor,
+            ) -> torch.Tensor:
+                am = opt_mask[0] if len(opt_mask) > 0 else None
+                return self._run_coda_hidden(h_in, c_t, s_t, am)
+
+            ckpt_args: List[torch.Tensor] = [hidden, cos, sin]
+            if attn_mask is not None:
+                ckpt_args.append(attn_mask)
+            return checkpoint(_coda_blocks, *ckpt_args, use_reentrant=False)
+        return self._run_coda_hidden(hidden, cos, sin, attn_mask)
+
     def _run_coda_logits(
         self,
         hidden: torch.Tensor,
@@ -624,25 +902,15 @@ class MyLLMLoopMoE(nn.Module):
         sin: torch.Tensor,
         attn_mask: Optional[torch.Tensor],
     ) -> torch.Tensor:
-        x = hidden
-        for block in self.coda:
-            x, _ = block(x, cos, sin, attn_mask=attn_mask)
-        x = self.final_norm(x)
+        x = self._run_coda_hidden(hidden, cos, sin, attn_mask)
         return self.lm_head(x)
 
-    def _coda_ce_tail(
+    def _lm_head_ce_from_hidden(
         self,
-        hidden: torch.Tensor,
+        x: torch.Tensor,
         labels: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        attn_mask: Optional[torch.Tensor],
         chunk_tokens: Optional[int] = None,
     ) -> torch.Tensor:
-        x = hidden
-        for block in self.coda:
-            x, _ = block(x, cos, sin, attn_mask=attn_mask)
-        x = self.final_norm(x)
         bsz, seq_len, dim = x.shape
         n_tok = bsz * seq_len
         eff_chunk = int(
@@ -700,6 +968,18 @@ class MyLLMLoopMoE(nn.Module):
             else:
                 ce_chunks.append(_chunk_ce(x_flat[start:end], w, lbl_flat[start:end]))
         return torch.cat(ce_chunks, dim=0).view(bsz, seq_len)
+
+    def _coda_ce_tail(
+        self,
+        hidden: torch.Tensor,
+        labels: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attn_mask: Optional[torch.Tensor],
+        chunk_tokens: Optional[int] = None,
+    ) -> torch.Tensor:
+        x = self._run_coda_hidden(hidden, cos, sin, attn_mask)
+        return self._lm_head_ce_from_hidden(x, labels, chunk_tokens=chunk_tokens)
 
     def _coda_logprob_tail(
         self,
@@ -962,28 +1242,38 @@ class MyLLMLoopMoE(nn.Module):
         ce_loss: Optional[torch.Tensor] = None
         ponder_ce_out: Optional[torch.Tensor] = None
         if labels is not None:
-            def _run_coda_ce_ckpt(h_r: torch.Tensor) -> torch.Tensor:
-                if use_coda_ckpt:
-                    def _tail(
-                        h_in: torch.Tensor,
-                        lbl: torch.Tensor,
-                        c_t: torch.Tensor,
-                        s_t: torch.Tensor,
-                        *opt_mask: torch.Tensor,
-                    ) -> torch.Tensor:
-                        am = opt_mask[0] if len(opt_mask) > 0 else None
-                        return self._coda_ce_tail(h_in, lbl, c_t, s_t, am)
+            use_fused_ce = bool(getattr(self.config, "use_chunked_ce", False))
+            eff_chunk = max(1, int(getattr(self.config, "ce_chunk_size", 2048)))
+            lbl_flat = labels.reshape(-1)
+            norm_valid_tw = (valid_f / valid_count).reshape(-1)
 
-                    tail_args: List[torch.Tensor] = [h_r, labels, cos, sin]
-                    if attn_mask is not None:
-                        tail_args.append(attn_mask)
-                    return checkpoint(_tail, *tail_args, use_reentrant=False)
-                return self._coda_ce_tail(h_r, labels, cos, sin, attn_mask)
+            def _run_coda_weighted_ce(
+                h_r: torch.Tensor,
+                tw_flat: torch.Tensor,
+            ) -> Tuple[torch.Tensor, torch.Tensor]:
+                # Checkpoint ONLY the Coda DenseBlocks + final_norm when `use_coda_ckpt=True`,
+                # never nesting chunked LM-head/CE inside an outer checkpoint (prevents 3x CE fwd!).
+                x_coda = self._run_coda_hidden_maybe_ckpt(
+                    h_r, cos, sin, attn_mask, use_coda_ckpt=use_coda_ckpt
+                )
+                if use_fused_ce:
+                    x_flat = x_coda.reshape(-1, x_coda.shape[-1])
+                    weighted_ce, ce_det_flat = _FusedChunkedLinearCE.apply(
+                        x_flat,
+                        self.lm_head.weight,
+                        lbl_flat,
+                        tw_flat,
+                        eff_chunk,
+                        self._compiled_ce_chunk_fn,
+                    )
+                    return weighted_ce, ce_det_flat.view(bsz, seq_len)
+                ce_tok = self._lm_head_ce_from_hidden(x_coda, labels)
+                weighted_ce = (ce_tok.reshape(-1) * tw_flat).sum()
+                return weighted_ce, ce_tok.detach()
 
             if (not self.config.use_early_exit) or eff_loops == 1:
                 # Fixed K_max ablation (e.g. A4) or Stage 1A 1-loop fast pass: supervise final loop only
-                ce_last_tok = _run_coda_ce_ckpt(exit_states[-1])
-                ce_loss = (ce_last_tok * valid_f).sum() / valid_count
+                ce_loss, _ = _run_coda_weighted_ce(exit_states[-1], norm_valid_tw)
                 per_loop_ce = ce_loss.detach().expand(eff_loops).clone()
                 if eff_loops == 1:
                     ponder_ce_out = ce_loss.detach()
@@ -991,8 +1281,7 @@ class MyLLMLoopMoE(nn.Module):
                 # Phase A: primarily supervise final K_max state (1 - w_aux) while stochastically
                 # warming up 1 intermediate exit (w_aux) so shallow exits stay aligned with Coda
                 # before Phase B starts (uses torch RNG for bit-exact checkpoint resume).
-                ce_last_tok = _run_coda_ce_ckpt(exit_states[-1])
-                ce_last = (ce_last_tok * valid_f).sum() / valid_count
+                ce_last, _ = _run_coda_weighted_ce(exit_states[-1], norm_valid_tw)
 
                 w_aux = float(getattr(self.config, "phase_a_aux_exit_weight", 0.15))
                 if eff_loops > 1 and w_aux > 0.0:
@@ -1000,8 +1289,7 @@ class MyLLMLoopMoE(nn.Module):
                         r_aux = int(aux_exit_idx) % (eff_loops - 1)
                     else:
                         r_aux = int(input_ids.sum().item()) % (eff_loops - 1)
-                    ce_aux_tok = _run_coda_ce_ckpt(exit_states[r_aux])
-                    ce_aux = (ce_aux_tok * valid_f).sum() / valid_count
+                    ce_aux, _ = _run_coda_weighted_ce(exit_states[r_aux], norm_valid_tw)
                     ce_loss = (1.0 - w_aux) * ce_last + w_aux * ce_aux
                     plc = ce_last.detach().expand(eff_loops).clone()
                     plc[r_aux] = ce_aux.detach()
@@ -1009,15 +1297,37 @@ class MyLLMLoopMoE(nn.Module):
                 else:
                     ce_loss = ce_last
                     per_loop_ce = ce_last.detach().expand(eff_loops).clone()
+            elif phase.upper() == "A":
+                # Eval or non-training Phase A: only final exit contributes to ce_loss;
+                # shallower exits are scored without autograd for continuous logging metrics.
+                ce_det_list: List[torch.Tensor] = []
+                ce_last_out: Optional[torch.Tensor] = None
+                for r in range(eff_loops):
+                    if r == eff_loops - 1:
+                        ce_last_out, ce_r_det = _run_coda_weighted_ce(exit_states[r], norm_valid_tw)
+                    else:
+                        with torch.no_grad():
+                            _, ce_r_det = _run_coda_weighted_ce(exit_states[r], norm_valid_tw)
+                    ce_det_list.append(ce_r_det)
+                assert ce_last_out is not None
+                ce_stack_det = torch.stack(ce_det_list, dim=0)
+                per_loop_ce = ((ce_stack_det * valid_f.unsqueeze(0)).sum(dim=(1, 2)) / valid_count).detach()
+                ponder_ce_out = (
+                    ((exit_probs_tok.detach() * ce_stack_det).sum(dim=0) * valid_f).sum() / valid_count
+                ).detach()
+                ce_loss = ce_last_out
             else:
-                ce_per_loop_tok: List[torch.Tensor] = [
-                    _run_coda_ce_ckpt(exit_states[r]) for r in range(eff_loops)
-                ]
-                ce_stack = torch.stack(ce_per_loop_tok, dim=0)
-                per_loop_ce_t = (ce_stack * valid_f.unsqueeze(0)).sum(dim=(1, 2)) / valid_count
-                ponder_ce = ((exit_probs_tok * ce_stack).sum(dim=0) * valid_f).sum() / valid_count
-                ce_loss = per_loop_ce_t[-1] if phase.upper() == "A" else ponder_ce
-                per_loop_ce = per_loop_ce_t.detach()
+                ponder_terms: List[torch.Tensor] = []
+                ce_det_list_b: List[torch.Tensor] = []
+                for r in range(eff_loops):
+                    tw_r = (exit_probs_tok[r] * valid_f / valid_count).reshape(-1)
+                    ponder_r, ce_r_det = _run_coda_weighted_ce(exit_states[r], tw_r)
+                    ponder_terms.append(ponder_r)
+                    ce_det_list_b.append(ce_r_det)
+                ce_stack_det_b = torch.stack(ce_det_list_b, dim=0)
+                per_loop_ce = ((ce_stack_det_b * valid_f.unsqueeze(0)).sum(dim=(1, 2)) / valid_count).detach()
+                ponder_ce = torch.stack(ponder_terms, dim=0).sum()
+                ce_loss = ponder_ce
                 ponder_ce_out = ponder_ce.detach()
 
         logits: Optional[torch.Tensor] = None
@@ -1073,18 +1383,17 @@ class MyLLMLoopMoE(nn.Module):
             with torch.no_grad():
                 mgah_mem_conf = (mem_conf * valid_f).sum() / valid_count
                 exp_loops_tok = (p_tok.detach() * loop_indices.view(1, 1, -1)).sum(dim=-1)
-                c_valid = mem_conf[valid_mask]
-                e_valid = exp_loops_tok[valid_mask]
-                if c_valid.numel() >= 2:
-                    c_cent = c_valid - c_valid.mean()
-                    e_cent = e_valid - e_valid.mean()
-                    denom_corr = c_cent.pow(2).sum().sqrt() * e_cent.pow(2).sum().sqrt()
-                    if float(denom_corr.item()) > 1e-8:
-                        mgah_exit_corr = (c_cent * e_cent).sum() / denom_corr
-                    else:
-                        mgah_exit_corr = torch.zeros((), device=device, dtype=torch.float32)
-                else:
-                    mgah_exit_corr = torch.zeros((), device=device, dtype=torch.float32)
+                # Zero-sync branchless masked Pearson correlation (avoids nonzero() & .item() GPU stalls)
+                e_mean = (exp_loops_tok * valid_f).sum() / valid_count
+                c_cent = (mem_conf - mgah_mem_conf) * valid_f
+                e_cent = (exp_loops_tok - e_mean) * valid_f
+                denom_corr = c_cent.pow(2).sum().sqrt() * e_cent.pow(2).sum().sqrt()
+                has_var = (valid_f.sum() >= 2.0) & (denom_corr > 1e-8)
+                mgah_exit_corr = torch.where(
+                    has_var,
+                    (c_cent * e_cent).sum() / denom_corr.clamp_min(1e-8),
+                    torch.zeros((), device=device, dtype=torch.float32),
+                )
 
         total_loss: Optional[torch.Tensor] = None
         if ce_loss is not None:
@@ -1176,22 +1485,10 @@ class MyLLMLoopMoE(nn.Module):
         )
 
         def _eval_lp_loop(h_r: torch.Tensor) -> torch.Tensor:
-            if use_coda_ckpt:
-                def _lp_tail(
-                    h_in: torch.Tensor,
-                    lbl: torch.Tensor,
-                    c_t: torch.Tensor,
-                    s_t: torch.Tensor,
-                    *opt_mask: torch.Tensor,
-                ) -> torch.Tensor:
-                    am = opt_mask[0] if len(opt_mask) > 0 else None
-                    return self._coda_logprob_tail(h_in, lbl, c_t, s_t, am)
-
-                tail_args: List[torch.Tensor] = [h_r, labels, cos, sin]
-                if attn_mask is not None:
-                    tail_args.append(attn_mask)
-                return checkpoint(_lp_tail, *tail_args, use_reentrant=False)
-            return self._coda_logprob_tail(h_r, labels, cos, sin, attn_mask)
+            x_coda = self._run_coda_hidden_maybe_ckpt(
+                h_r, cos, sin, attn_mask, use_coda_ckpt=use_coda_ckpt
+            )
+            return -self._lm_head_ce_from_hidden(x_coda, labels)
 
         eff_loops = len(exit_states)
         valid_mask = labels != -100
@@ -1786,9 +2083,72 @@ class MyLLMLoopMoE(nn.Module):
             )
 
         # Standard legacy eager path (unprepared model, use_cache=False, or loop_kv_mode != "reuse_loop0")
-        prelude_past = kv_cache["prelude_kv"] if kv_cache is not None else [None] * self.config.n_prelude
-        core_past = kv_cache["core_kv"] if kv_cache is not None else [None] * self.config.n_core_layers
-        coda_past = kv_cache["coda_kv"] if kv_cache is not None else [None] * self.config.n_coda
+        return self._forward_inference_eager_impl(
+            input_ids=input_ids,
+            past_len=past_len,
+            engram_state=engram_state,
+            threshold=threshold,
+            kv_cache=kv_cache,
+            attention_mask=attention_mask,
+            doc_ids=doc_ids,
+            use_cache=use_cache,
+            static_ws=None,
+            build_cache_dict=False,
+        )
+
+    def _forward_inference_static_eager(
+        self,
+        input_ids: torch.Tensor,
+        ws: _InferenceKVWorkspace,
+        past_len: int,
+        engram_state: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        threshold: float,
+        attention_mask: Optional[torch.Tensor] = None,
+        doc_ids: Optional[torch.Tensor] = None,
+        build_cache_dict: bool = True,
+    ) -> Dict[str, Any]:
+        """Run one prefill or decode step directly against a pre-allocated `_InferenceKVWorkspace`."""
+        return self._forward_inference_eager_impl(
+            input_ids=input_ids,
+            past_len=past_len,
+            engram_state=engram_state,
+            threshold=threshold,
+            kv_cache=None,
+            attention_mask=attention_mask,
+            doc_ids=doc_ids,
+            use_cache=True,
+            static_ws=ws,
+            build_cache_dict=build_cache_dict,
+        )
+
+    def _forward_inference_eager_impl(
+        self,
+        input_ids: torch.Tensor,
+        past_len: int,
+        engram_state: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        threshold: float,
+        kv_cache: Optional[Dict[str, Any]] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        doc_ids: Optional[torch.Tensor] = None,
+        use_cache: bool = True,
+        static_ws: Optional[_InferenceKVWorkspace] = None,
+        build_cache_dict: bool = True,
+    ) -> Dict[str, Any]:
+        """Unified eager inference forward for legacy KV dicts and pre-allocated `_InferenceKVWorkspace`."""
+        _, seq_len = input_ids.shape
+        device = input_ids.device
+        kv_len = past_len + seq_len
+        is_static = static_ws is not None
+        eff_use_cache = True if is_static else use_cache
+
+        if not is_static:
+            prelude_past = kv_cache["prelude_kv"] if kv_cache is not None else [None] * self.config.n_prelude
+            core_past = kv_cache["core_kv"] if kv_cache is not None else [None] * self.config.n_core_layers
+            coda_past = kv_cache["coda_kv"] if kv_cache is not None else [None] * self.config.n_coda
+        else:
+            prelude_past = []
+            core_past = None
+            coda_past = []
 
         h = self.tok_embeddings(input_ids)
         if torch.is_autocast_enabled(h.device.type):
@@ -1811,7 +2171,7 @@ class MyLLMLoopMoE(nn.Module):
 
         new_prelude_kv: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = []
         new_engram_state = None
-        engram_signals = None
+        engram_signals: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         use_mgah = bool(
             self.config.use_early_exit
             and getattr(self.config, "use_memory_guided_halting", True)
@@ -1823,11 +2183,13 @@ class MyLLMLoopMoE(nn.Module):
                 cos=cos,
                 sin=sin,
                 attn_mask=attn_mask,
-                kv_cache=prelude_past[idx],
+                kv_cache=None if is_static else prelude_past[idx],
                 past_len=past_len,
-                use_cache=use_cache,
+                use_cache=eff_use_cache,
+                static_kv=static_ws.prelude_kv[idx] if is_static else None,
             )
-            new_prelude_kv.append(p_kv)
+            if not is_static:
+                new_prelude_kv.append(p_kv)
             if idx == 0 and self.engram is not None:
                 prev_toks, conv_st = engram_state if engram_state is not None else (None, None)
                 if use_mgah:
@@ -1861,11 +2223,12 @@ class MyLLMLoopMoE(nn.Module):
             cos=cos,
             sin=sin,
             attn_mask=attn_mask,
-            kv_cache=core_past,
+            kv_cache=None if is_static else core_past,
             past_len=past_len,
             early_exit_threshold=threshold,
-            use_cache=use_cache,
+            use_cache=eff_use_cache,
             mem_features=mem_features,
+            static_core_kv=static_ws.core_kv if is_static else None,
         )
 
         new_coda_kv: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = []
@@ -1876,13 +2239,28 @@ class MyLLMLoopMoE(nn.Module):
                 cos=cos,
                 sin=sin,
                 attn_mask=attn_mask,
-                kv_cache=coda_past[idx],
+                kv_cache=None if is_static else coda_past[idx],
                 past_len=past_len,
-                use_cache=use_cache,
+                use_cache=eff_use_cache,
+                static_kv=static_ws.coda_kv[idx] if is_static else None,
             )
-            new_coda_kv.append(c_kv)
+            if not is_static:
+                new_coda_kv.append(c_kv)
 
         logits = self.lm_head(self.final_norm(c_h))
+        if is_static:
+            assert static_ws is not None
+            new_cache = (
+                static_ws.build_cache_dict(kv_len=kv_len, engram_state=new_engram_state)
+                if build_cache_dict
+                else None
+            )
+            return {
+                "logits": logits,
+                "kv_cache": new_cache,
+                "engram_state": new_engram_state,
+                "exit_steps": exit_steps,
+            }
 
         new_cache = (
             {
@@ -1895,130 +2273,38 @@ class MyLLMLoopMoE(nn.Module):
             if use_cache
             else None
         )
-
         return {
             "logits": logits,
             "kv_cache": new_cache,
             "exit_steps": exit_steps,
         }
 
-    def _forward_inference_static_eager(
-        self,
-        input_ids: torch.Tensor,
-        ws: _InferenceKVWorkspace,
-        past_len: int,
-        engram_state: Optional[Tuple[torch.Tensor, torch.Tensor]],
-        threshold: float,
-        attention_mask: Optional[torch.Tensor] = None,
-        doc_ids: Optional[torch.Tensor] = None,
-        build_cache_dict: bool = True,
-    ) -> Dict[str, Any]:
-        """Run one prefill or decode step directly against a pre-allocated `_InferenceKVWorkspace`."""
-        _, seq_len = input_ids.shape
-        device = input_ids.device
-        kv_len = past_len + seq_len
+    @staticmethod
+    def _apply_top_p_mask(sorted_logits: torch.Tensor, top_p: float) -> torch.Tensor:
+        if not (0.0 < top_p < 1.0):
+            return sorted_logits
+        probs = F.softmax(sorted_logits, dim=-1)
+        cum_probs = torch.cumsum(probs, dim=-1)
+        remove_mask = cum_probs > top_p
+        remove_mask[..., 1:] = remove_mask[..., :-1].clone()
+        remove_mask[..., 0] = False
+        return sorted_logits.masked_fill(remove_mask, float("-inf"))
 
-        h = self.tok_embeddings(input_ids)
-        if torch.is_autocast_enabled(h.device.type):
-            h = h.to(torch.get_autocast_dtype(h.device.type))
-        cos_all, sin_all = self.rotary_emb(h, seq_len=kv_len)
-        cos = cos_all[:, :, past_len:kv_len, :]
-        sin = sin_all[:, :, past_len:kv_len, :]
-        if cos.dtype != h.dtype:
-            cos = cos.to(h.dtype)
-            sin = sin.to(h.dtype)
-
-        attn_mask = self.build_attention_mask(
-            q_len=seq_len,
-            kv_len=kv_len,
-            device=device,
-            doc_ids=doc_ids,
-            attention_mask=attention_mask,
-            past_len=past_len,
-        )
-
-        new_engram_state = None
-        engram_signals: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
-        use_mgah = bool(
-            self.config.use_early_exit
-            and getattr(self.config, "use_memory_guided_halting", True)
-            and self.engram is not None
-        )
-        for idx, block in enumerate(self.prelude):
-            h, _ = block(
-                h,
-                cos=cos,
-                sin=sin,
-                attn_mask=attn_mask,
-                past_len=past_len,
-                use_cache=True,
-                static_kv=ws.prelude_kv[idx],
+    @staticmethod
+    def _safe_multinomial(logits: torch.Tensor) -> torch.Tensor:
+        probs = F.softmax(logits, dim=-1)
+        bad = (~torch.isfinite(probs).all(dim=-1)) | (probs.sum(dim=-1) <= 0.0)
+        if logits.ndim == 1:
+            if bool(bad.item()):
+                return torch.argmax(logits, dim=-1).view(1)
+            return torch.multinomial(probs, num_samples=1)
+        if bad.any():
+            probs = torch.where(
+                bad.unsqueeze(-1),
+                F.one_hot(torch.argmax(logits, dim=-1), num_classes=logits.shape[-1]).float(),
+                probs,
             )
-            if idx == 0 and self.engram is not None:
-                prev_toks, conv_st = engram_state if engram_state is not None else (None, None)
-                if use_mgah:
-                    h, new_engram_state, engram_signals = self.engram(
-                        h,
-                        input_ids,
-                        doc_ids=doc_ids,
-                        prev_tokens=prev_toks,
-                        conv_state=conv_st,
-                        use_cache=True,
-                        return_signals=True,
-                    )
-                else:
-                    h, new_engram_state = self.engram(
-                        h,
-                        input_ids,
-                        doc_ids=doc_ids,
-                        prev_tokens=prev_toks,
-                        conv_state=conv_st,
-                        use_cache=True,
-                    )
-
-        mem_features = (
-            self._compute_mem_features(engram_signals)
-            if (use_mgah and engram_signals is not None)
-            else None
-        )
-
-        exit_state, _, exit_steps = self.core.forward_inference(
-            h,
-            cos=cos,
-            sin=sin,
-            attn_mask=attn_mask,
-            kv_cache=None,
-            past_len=past_len,
-            early_exit_threshold=threshold,
-            use_cache=True,
-            mem_features=mem_features,
-            static_core_kv=ws.core_kv,
-        )
-
-        c_h = exit_state
-        for idx, block in enumerate(self.coda):
-            c_h, _ = block(
-                c_h,
-                cos=cos,
-                sin=sin,
-                attn_mask=attn_mask,
-                past_len=past_len,
-                use_cache=True,
-                static_kv=ws.coda_kv[idx],
-            )
-
-        logits = self.lm_head(self.final_norm(c_h))
-        new_cache = (
-            ws.build_cache_dict(kv_len=kv_len, engram_state=new_engram_state)
-            if build_cache_dict
-            else None
-        )
-        return {
-            "logits": logits,
-            "kv_cache": new_cache,
-            "engram_state": new_engram_state,
-            "exit_steps": exit_steps,
-        }
+        return torch.multinomial(probs, num_samples=1)
 
     @staticmethod
     def _sample_next_token_batch(
@@ -2066,57 +2352,17 @@ class MyLLMLoopMoE(nn.Module):
         k = int(top_k)
         if 0 < k < vocab_limit:
             cand_logits, cand_idx = torch.topk(next_logits, k, dim=-1)
-            if 0.0 < top_p < 1.0:
-                cand_probs = F.softmax(cand_logits, dim=-1)
-                cum_probs = torch.cumsum(cand_probs, dim=-1)
-                remove_mask = cum_probs > top_p
-                remove_mask[:, 1:] = remove_mask[:, :-1].clone()
-                remove_mask[:, 0] = False
-                cand_logits = cand_logits.masked_fill(remove_mask, float("-inf"))
-            probs = F.softmax(cand_logits, dim=-1)
-            bad = (~torch.isfinite(probs).all(dim=-1)) | (probs.sum(dim=-1) <= 0.0)
-            if bad.any():
-                safe_probs = torch.where(
-                    bad.unsqueeze(-1),
-                    F.one_hot(torch.argmax(cand_logits, dim=-1), num_classes=cand_logits.shape[-1]).float(),
-                    probs,
-                )
-                picked = torch.multinomial(safe_probs, num_samples=1)
-            else:
-                picked = torch.multinomial(probs, num_samples=1)
+            cand_logits = MyLLMLoopMoE._apply_top_p_mask(cand_logits, top_p)
+            picked = MyLLMLoopMoE._safe_multinomial(cand_logits)
             return cand_idx.gather(-1, picked).squeeze(-1)
 
         if 0.0 < top_p < 1.0:
             sorted_logits, sorted_idx = torch.sort(next_logits, dim=-1, descending=True)
-            sorted_probs = F.softmax(sorted_logits, dim=-1)
-            cum_probs = torch.cumsum(sorted_probs, dim=-1)
-            remove_mask = cum_probs > top_p
-            remove_mask[:, 1:] = remove_mask[:, :-1].clone()
-            remove_mask[:, 0] = False
-            sorted_logits = sorted_logits.masked_fill(remove_mask, float("-inf"))
-            probs = F.softmax(sorted_logits, dim=-1)
-            bad = (~torch.isfinite(probs).all(dim=-1)) | (probs.sum(dim=-1) <= 0.0)
-            if bad.any():
-                safe_probs = torch.where(
-                    bad.unsqueeze(-1),
-                    F.one_hot(torch.argmax(sorted_logits, dim=-1), num_classes=vocab_limit).float(),
-                    probs,
-                )
-                picked = torch.multinomial(safe_probs, num_samples=1)
-            else:
-                picked = torch.multinomial(probs, num_samples=1)
+            sorted_logits = MyLLMLoopMoE._apply_top_p_mask(sorted_logits, top_p)
+            picked = MyLLMLoopMoE._safe_multinomial(sorted_logits)
             return sorted_idx.gather(-1, picked).squeeze(-1)
 
-        probs = F.softmax(next_logits, dim=-1)
-        bad = (~torch.isfinite(probs).all(dim=-1)) | (probs.sum(dim=-1) <= 0.0)
-        if bad.any():
-            safe_probs = torch.where(
-                bad.unsqueeze(-1),
-                F.one_hot(torch.argmax(next_logits, dim=-1), num_classes=vocab_limit).float(),
-                probs,
-            )
-            return torch.multinomial(safe_probs, num_samples=1).squeeze(-1)
-        return torch.multinomial(probs, num_samples=1).squeeze(-1)
+        return MyLLMLoopMoE._safe_multinomial(next_logits).squeeze(-1)
 
     @staticmethod
     def _sample_next_token(
@@ -2234,39 +2480,24 @@ class MyLLMLoopMoE(nn.Module):
             topk_vals, topk_idx = torch.topk(next_logits, k)
             kth_val = topk_vals[-1]
             if torch.isfinite(topk_vals[0]) and torch.isfinite(kth_val):
-                if 0.0 < top_p < 1.0:
-                    topk_probs = F.softmax(topk_vals, dim=-1)
-                    cum_probs = torch.cumsum(topk_probs, dim=-1)
-                    remove_mask = cum_probs > top_p
-                    remove_mask[..., 1:] = remove_mask[..., :-1].clone()
-                    remove_mask[..., 0] = False
-                    topk_vals = topk_vals.masked_fill(remove_mask, float("-inf"))
-                probs = F.softmax(topk_vals, dim=-1)
-                if (not torch.isfinite(probs).all()) or float(probs.sum().item()) <= 0.0:
-                    return int(topk_idx[torch.argmax(topk_vals, dim=-1)].item())
-                picked = torch.multinomial(probs, num_samples=1)
+                topk_vals = MyLLMLoopMoE._apply_top_p_mask(topk_vals, top_p)
+                picked = MyLLMLoopMoE._safe_multinomial(topk_vals)
                 return int(topk_idx[picked].item())
             if torch.isfinite(kth_val):
                 next_logits = next_logits.masked_fill(next_logits < kth_val, float("-inf"))
 
         if 0.0 < top_p < 1.0:
             sorted_logits, sorted_indices = torch.sort(next_logits, descending=True)
-            sorted_probs = F.softmax(sorted_logits, dim=-1)
-            cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
-            sorted_indices_to_remove = cumulative_probs > top_p
-            sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
-            sorted_indices_to_remove[..., 0] = False
-            indices_to_remove = sorted_indices[sorted_indices_to_remove]
-            next_logits[indices_to_remove] = float("-inf")
+            next_logits.scatter_(
+                0,
+                sorted_indices,
+                MyLLMLoopMoE._apply_top_p_mask(sorted_logits, top_p),
+            )
 
-        probs = F.softmax(next_logits, dim=-1)
-        if (not torch.isfinite(probs).all()) or float(probs.sum().item()) <= 0.0:
-            return int(torch.argmax(next_logits, dim=-1).item())
-        next_tok = torch.multinomial(probs, num_samples=1)
-        return int(next_tok.item())
+        return int(MyLLMLoopMoE._safe_multinomial(next_logits).item())
 
     @torch.no_grad()
-    def generate_stream(
+    def _generate_stream_impl(
         self,
         input_ids: torch.Tensor,
         max_new_tokens: int = 128,
@@ -2280,8 +2511,8 @@ class MyLLMLoopMoE(nn.Module):
         frequency_penalty: float = 0.0,
         repetition_window: int = 0,
         context_penalty_tokens: Optional[Sequence[int]] = None,
+        meta_out: Optional[Dict[str, Any]] = None,
     ) -> Iterator[Tuple[int, int]]:
-        """Yield `(token_id, exit_step)` incrementally one token at a time (batch_size=1)."""
         if input_ids.ndim == 1:
             input_ids = input_ids.unsqueeze(0)
         if input_ids.shape[0] != 1:
@@ -2313,8 +2544,11 @@ class MyLLMLoopMoE(nn.Module):
                 use_cache=True,
             )
             kv_cache = out["kv_cache"]
+            prefill_exit_steps = out["exit_steps"]
+            if meta_out is not None:
+                meta_out["prefill_exit_steps"] = prefill_exit_steps
             last_logits = out["logits"][:, -1, :]
-            last_exit_step = int(out["exit_steps"][0, -1].item())
+            last_exit_step = int(prefill_exit_steps[0, -1].item())
             generated_tokens: List[int] = []
 
             for step_idx in range(max_new_tokens):
@@ -2361,6 +2595,38 @@ class MyLLMLoopMoE(nn.Module):
                 self.train()
 
     @torch.no_grad()
+    def generate_stream(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int = 128,
+        temperature: float = 0.7,
+        top_p: float = 0.9,
+        repetition_penalty: float = 1.1,
+        early_exit_threshold: Optional[float] = None,
+        eos_token_ids: Optional[Sequence[int]] = None,
+        top_k: int = 0,
+        no_repeat_ngram_size: int = 0,
+        frequency_penalty: float = 0.0,
+        repetition_window: int = 0,
+        context_penalty_tokens: Optional[Sequence[int]] = None,
+    ) -> Iterator[Tuple[int, int]]:
+        """Yield `(token_id, exit_step)` incrementally one token at a time (batch_size=1)."""
+        yield from self._generate_stream_impl(
+            input_ids,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            repetition_penalty=repetition_penalty,
+            early_exit_threshold=early_exit_threshold,
+            eos_token_ids=eos_token_ids,
+            top_k=top_k,
+            no_repeat_ngram_size=no_repeat_ngram_size,
+            frequency_penalty=frequency_penalty,
+            repetition_window=repetition_window,
+            context_penalty_tokens=context_penalty_tokens,
+        )
+
+    @torch.no_grad()
     def generate(
         self,
         input_ids: torch.Tensor,
@@ -2382,105 +2648,50 @@ class MyLLMLoopMoE(nn.Module):
         if input_ids.shape[0] != 1:
             raise ValueError("generate() currently supports batch_size=1.")
 
-        was_training = self.training
-        self.eval()
-        try:
-            stop_ids = (
-                set(eos_token_ids)
-                if eos_token_ids is not None
-                else {self.config.eos_token_id, self.config.im_end_token_id}
-            )
-            protected_ids = stop_ids | {
-                self.config.pad_token_id,
-                self.config.bos_token_id,
-                self.config.eos_token_id,
-                self.config.im_start_token_id,
-                self.config.im_end_token_id,
-                self.config.unk_token_id,
-                self.config.think_start_token_id,
-                self.config.think_end_token_id,
-            }
+        meta: Dict[str, Any] = {}
+        history_ids = input_ids[0].tolist()
+        generated_tokens: List[int] = []
+        token_exit_steps: List[int] = []
+        for next_id, exit_step in self._generate_stream_impl(
+            input_ids,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            repetition_penalty=repetition_penalty,
+            early_exit_threshold=early_exit_threshold,
+            eos_token_ids=eos_token_ids,
+            top_k=top_k,
+            no_repeat_ngram_size=no_repeat_ngram_size,
+            frequency_penalty=frequency_penalty,
+            repetition_window=repetition_window,
+            context_penalty_tokens=context_penalty_tokens,
+            meta_out=meta,
+        ):
+            generated_tokens.append(next_id)
+            history_ids.append(next_id)
+            token_exit_steps.append(exit_step)
 
-            out = self.forward_inference(
-                input_ids,
-                kv_cache=None,
-                early_exit_threshold=early_exit_threshold,
-                use_cache=True,
-            )
-            kv_cache = out["kv_cache"]
-            prefill_exit_steps = out["exit_steps"]
-            last_logits = out["logits"][:, -1, :]
-            last_exit_step = int(prefill_exit_steps[0, -1].item())
+        n_gen = len(token_exit_steps)
+        avg_exit = float(sum(token_exit_steps) / n_gen) if n_gen > 0 else 0.0
+        eff_loops = self.core.effective_n_loops
+        exit_dist = [
+            float(sum(1 for s in token_exit_steps if s == k) / n_gen) if n_gen > 0 else 0.0
+            for k in range(1, eff_loops + 1)
+        ]
+        text = ""
+        if tokenizer is not None:
+            text = tokenizer.decode(generated_tokens, skip_special_tokens=True)
 
-            history_ids = input_ids[0].tolist()
-            generated_tokens: List[int] = []
-            token_exit_steps: List[int] = []
-
-            for step_idx in range(max_new_tokens):
-                next_id = self._sample_next_token(
-                    last_logits,
-                    generated_history=generated_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    repetition_penalty=repetition_penalty,
-                    top_k=top_k,
-                    no_repeat_ngram_size=no_repeat_ngram_size,
-                    frequency_penalty=frequency_penalty,
-                    repetition_window=repetition_window,
-                    context_penalty_tokens=context_penalty_tokens,
-                    protected_token_ids=protected_ids,
-                    think_end_token_id=int(getattr(self.config, "think_end_token_id", 7)),
-                )
-                if next_id in stop_ids:
-                    break
-
-                generated_tokens.append(next_id)
-                history_ids.append(next_id)
-                token_exit_steps.append(last_exit_step)
-
-                if step_idx + 1 >= max_new_tokens:
-                    break
-
-                step_input = torch.empty((1, 1), device=input_ids.device, dtype=torch.long)
-                step_input.fill_(next_id)
-                step_out = self.forward_inference(
-                    step_input,
-                    kv_cache=kv_cache,
-                    early_exit_threshold=early_exit_threshold,
-                    use_cache=True,
-                )
-                kv_cache = step_out["kv_cache"]
-                last_logits = step_out["logits"][:, -1, :]
-                last_exit_step = (
-                    step_out._exit_step_int
-                    if getattr(step_out, "_exit_step_int", None) is not None
-                    else int(step_out["exit_steps"][0, 0].item())
-                )
-
-            n_gen = len(token_exit_steps)
-            avg_exit = float(sum(token_exit_steps) / n_gen) if n_gen > 0 else 0.0
-            eff_loops = self.core.effective_n_loops
-            exit_dist = [
-                float(sum(1 for s in token_exit_steps if s == k) / n_gen) if n_gen > 0 else 0.0
-                for k in range(1, eff_loops + 1)
-            ]
-            text = ""
-            if tokenizer is not None:
-                text = tokenizer.decode(generated_tokens, skip_special_tokens=True)
-
-            full_seq = torch.tensor([history_ids], device=input_ids.device, dtype=torch.long)
-            return {
-                "text": text,
-                "tokens": generated_tokens,
-                "sequences": full_seq,
-                "token_exit_steps": token_exit_steps,
-                "avg_exit_steps": avg_exit,
-                "exit_distribution": exit_dist,
-                "prefill_exit_steps": prefill_exit_steps,
-            }
-        finally:
-            if was_training:
-                self.train()
+        full_seq = torch.tensor([history_ids], device=input_ids.device, dtype=torch.long)
+        return {
+            "text": text,
+            "tokens": generated_tokens,
+            "sequences": full_seq,
+            "token_exit_steps": token_exit_steps,
+            "avg_exit_steps": avg_exit,
+            "exit_distribution": exit_dist,
+            "prefill_exit_steps": meta["prefill_exit_steps"],
+        }
 
     @torch.no_grad()
     def generate_group(

@@ -15,32 +15,6 @@ from myllm.model import (
 )
 
 
-def _small_config(**overrides) -> ModelConfig:
-    defaults = dict(
-        vocab_size=256,
-        d_model=64,
-        max_seq_len=64,
-        n_q_heads=4,
-        n_kv_heads=2,
-        head_dim=16,
-        n_prelude=2,
-        n_coda=2,
-        n_core_layers=2,
-        n_loops=4,
-        d_ff_dense=128,
-        n_shared_experts=1,
-        n_routed_experts=8,
-        top_k=2,
-        d_ff_expert=64,
-        engram_buckets=128,
-        engram_dim=16,
-        engram_conv_kernel=4,
-        grad_checkpoint=False,
-    )
-    defaults.update(overrides)
-    return ModelConfig(**defaults)
-
-
 def test_exact_param_count_and_config_contract():
     cfg = ModelConfig()
     with torch.device("meta"):
@@ -62,9 +36,9 @@ def test_exact_param_count_and_config_contract():
     assert d["n_prelude"] + d["n_core_layers"] * d["n_loops"] + d["n_coda"] == 28
 
 
-def test_miniengram_causality_and_cross_doc_conv_isolation():
+def test_miniengram_causality_and_cross_doc_conv_isolation(tiny_model_config):
     torch.manual_seed(0)
-    cfg = _small_config()
+    cfg = tiny_model_config
     engram = MiniEngram(cfg).eval()
 
     bsz, seq_len = 2, 16
@@ -97,9 +71,9 @@ def test_miniengram_causality_and_cross_doc_conv_isolation():
     torch.testing.assert_close(out_doc_ref[:, 5:, :], out_doc_pert[:, 5:, :], atol=0.0, rtol=0.0)
 
 
-def test_miniengram_incremental_cache_equivalence():
+def test_miniengram_incremental_cache_equivalence(tiny_model_config):
     torch.manual_seed(1)
-    cfg = _small_config()
+    cfg = tiny_model_config
     engram = MiniEngram(cfg).eval()
 
     bsz, seq_len = 2, 12
@@ -124,9 +98,9 @@ def test_miniengram_incremental_cache_equivalence():
     torch.testing.assert_close(full_out, cat_out, atol=1e-6, rtol=1e-5)
 
 
-def test_gqa_past_len_multiturn_causal_mask():
+def test_gqa_past_len_multiturn_causal_mask(tiny_model_config):
     torch.manual_seed(2)
-    cfg = _small_config()
+    cfg = tiny_model_config
     attn = GQAAttention(cfg).eval()
     rope = RotaryEmbedding(cfg.head_dim, cfg.max_seq_len, cfg.rope_theta)
 
@@ -157,9 +131,9 @@ def test_gqa_past_len_multiturn_causal_mask():
     torch.testing.assert_close(full_out, cat_out, atol=1e-5, rtol=1e-5)
 
 
-def test_moe_bias_update_and_unbiased_weights():
+def test_moe_bias_update_and_unbiased_weights(tiny_model_config):
     torch.manual_seed(3)
-    cfg = _small_config()
+    cfg = tiny_model_config
     moe = FineGrainedMoE(cfg, n_routers=cfg.n_loops).train()
 
     assert moe.load_bias.dtype == torch.float32
@@ -217,9 +191,9 @@ def test_exit_gate_sum_to_one():
     torch.testing.assert_close(probs.sum(dim=0), torch.ones(3, 10), atol=1e-6, rtol=1e-6)
 
 
-def test_reuse_loop0_prefill_vs_decode_early_exit_equivalence():
+def test_reuse_loop0_prefill_vs_decode_early_exit_equivalence(make_tiny_model_config):
     torch.manual_seed(5)
-    cfg = _small_config(early_exit_threshold=0.55)
+    cfg = make_tiny_model_config(early_exit_threshold=0.55)
     model = MyLLMLoopMoE(cfg).eval()
     # Set exit_proj weight larger so different tokens hit threshold at different loops
     with torch.no_grad():
@@ -274,9 +248,9 @@ def test_reuse_loop0_prefill_vs_decode_early_exit_equivalence():
     torch.testing.assert_close(prefill_out["logits"], split_logits, atol=1e-4, rtol=1e-4)
 
 
-def test_cross_doc_attention_and_label_isolation():
+def test_cross_doc_attention_and_label_isolation(tiny_model_config):
     torch.manual_seed(6)
-    cfg = _small_config()
+    cfg = tiny_model_config
     model = MyLLMLoopMoE(cfg).eval()
 
     bsz, seq_len = 2, 12
@@ -300,9 +274,9 @@ def test_cross_doc_attention_and_label_isolation():
     )
 
 
-def test_compute_sequence_and_token_logprobs_full_param():
+def test_compute_sequence_and_token_logprobs_full_param(tiny_model_config):
     torch.manual_seed(7)
-    cfg = _small_config()
+    cfg = tiny_model_config
     model = MyLLMLoopMoE(cfg)
 
     input_ids = torch.randint(1, cfg.vocab_size, (2, 10))
@@ -336,9 +310,9 @@ def test_compute_sequence_and_token_logprobs_full_param():
     assert torch.equal(ref_counts, torch.tensor([6, 6]))
 
 
-def test_generate_output_structure():
+def test_generate_output_structure(tiny_model_config):
     torch.manual_seed(8)
-    cfg = _small_config()
+    cfg = tiny_model_config
     model = MyLLMLoopMoE(cfg).eval()
     prompt = torch.randint(10, cfg.vocab_size, (1, 6))
     gen = model.generate(prompt, max_new_tokens=8, temperature=0.8, top_p=0.9, early_exit_threshold=0.7)
@@ -400,10 +374,10 @@ def test_cuda_bf16_forward_backward_vram_under_10gb():
     assert torch.isfinite(model.tok_embeddings.weight.grad).all()
 
 
-def test_reuse_loop0_n_core_layers_6_train_vs_inference_exact_equivalence():
+def test_reuse_loop0_n_core_layers_6_train_vs_inference_exact_equivalence(make_tiny_model_config):
     """Guard against 2-layer leftover bug: all 6 core layers must match between train & inference."""
     torch.manual_seed(101)
-    cfg = _small_config(n_core_layers=6, n_loops=4, loop_kv_mode="reuse_loop0")
+    cfg = make_tiny_model_config(n_core_layers=6, n_loops=4, loop_kv_mode="reuse_loop0")
     model = MyLLMLoopMoE(cfg).eval()
 
     bsz, seq_len = 2, 12
@@ -422,7 +396,7 @@ def test_reuse_loop0_n_core_layers_6_train_vs_inference_exact_equivalence():
     torch.testing.assert_close(logits_train_last, logits_inf, atol=1e-5, rtol=1e-4)
 
     # Verify grad_checkpoint=True training path matches eager path for all 6 core layers
-    cfg_gc = _small_config(n_core_layers=6, n_loops=4, loop_kv_mode="reuse_loop0", grad_checkpoint=True)
+    cfg_gc = make_tiny_model_config(n_core_layers=6, n_loops=4, loop_kv_mode="reuse_loop0", grad_checkpoint=True)
     model_gc = MyLLMLoopMoE(cfg_gc)
     model_gc.load_state_dict(model.state_dict())
     model_gc.train()
@@ -439,10 +413,10 @@ def test_reuse_loop0_n_core_layers_6_train_vs_inference_exact_equivalence():
     assert torch.isfinite(model_gc.core.layers[5].attn.k_proj.weight.grad).all()
 
 
-def test_active_token_sparse_early_exit_prefill_and_batched_decode_exactness():
+def test_active_token_sparse_early_exit_prefill_and_batched_decode_exactness(make_tiny_model_config):
     """Verify active-token sparse compression on Loops 1..3 matches dense execution bit-for-bit."""
     torch.manual_seed(202)
-    cfg = _small_config(n_core_layers=6, n_loops=4, loop_kv_mode="reuse_loop0", use_early_exit=True)
+    cfg = make_tiny_model_config(n_core_layers=6, n_loops=4, loop_kv_mode="reuse_loop0", use_early_exit=True)
     model = MyLLMLoopMoE(cfg).eval()
 
     # Give exit_gate diverse logits across tokens so some exit at Loop 1 and others run deeper
@@ -493,10 +467,10 @@ def test_active_token_sparse_early_exit_prefill_and_batched_decode_exactness():
             torch.testing.assert_close(dec_sparse["logits"][bi : bi + 1], dec_1["logits"], atol=1e-5, rtol=1e-4)
 
 
-def test_phase_a_warms_shallow_exits_and_exit_gate_and_logits_alignment():
+def test_phase_a_warms_shallow_exits_and_exit_gate_and_logits_alignment(make_tiny_model_config):
     """Phase A should supply gradient to exit_gate and shallow exits, and return_logits matches per-loop Coda."""
     torch.manual_seed(303)
-    cfg = _small_config(n_core_layers=4, n_loops=4, phase_a_aux_exit_weight=0.15)
+    cfg = make_tiny_model_config(n_core_layers=4, n_loops=4, phase_a_aux_exit_weight=0.15)
     model = MyLLMLoopMoE(cfg).train()
 
     inp = torch.randint(10, cfg.vocab_size, (2, 16))
@@ -511,7 +485,7 @@ def test_phase_a_warms_shallow_exits_and_exit_gate_and_logits_alignment():
     assert model.core.exit_gate.exit_proj.weight.grad.abs().sum().item() > 0.0
 
 
-def test_memory_guided_adaptive_halting_stopgrad_and_equivalence():
+def test_memory_guided_adaptive_halting_stopgrad_and_equivalence(make_tiny_model_config):
     """
     Verify MGAH (Memory-Guided Adaptive Halting):
     1. Stop-gradient isolation: KL / memory-bypass gradients never leak into MiniEngram.
@@ -520,7 +494,7 @@ def test_memory_guided_adaptive_halting_stopgrad_and_equivalence():
     4. grad_checkpoint=True parity.
     """
     torch.manual_seed(404)
-    cfg = _small_config(
+    cfg = make_tiny_model_config(
         n_core_layers=6,
         n_loops=4,
         loop_kv_mode="reuse_loop0",
@@ -647,7 +621,7 @@ def test_memory_guided_adaptive_halting_stopgrad_and_equivalence():
             torch.testing.assert_close(dec_sparse["logits"][bi : bi + 1], dec_1["logits"], atol=1e-5, rtol=1e-4)
 
     # 4. grad_checkpoint=True parity with MGAH active
-    cfg_gc = _small_config(
+    cfg_gc = make_tiny_model_config(
         n_core_layers=6,
         n_loops=4,
         loop_kv_mode="reuse_loop0",
@@ -677,10 +651,10 @@ def test_memory_guided_adaptive_halting_stopgrad_and_equivalence():
         torch.testing.assert_close(ce_full, ce_chunked, atol=1e-5, rtol=1e-5)
 
 
-def test_use_early_exit_false_ablation_bypasses_ponder_and_kl():
+def test_use_early_exit_false_ablation_bypasses_ponder_and_kl(make_tiny_model_config):
     """Verify A4 ablation (`use_early_exit=False`): final loop only, zero KL, zero exit_gate grad."""
     torch.manual_seed(606)
-    cfg = _small_config(
+    cfg = make_tiny_model_config(
         n_core_layers=4,
         n_loops=4,
         use_early_exit=False,
@@ -725,10 +699,10 @@ def test_rotary_embedding_preserves_fp32_after_bf16_cast():
     torch.testing.assert_close(sin_bf, sin_ref, atol=1e-6, rtol=1e-6)
 
 
-def test_miniengram_doc_boundary_zero_vector_no_pad_collision():
+def test_miniengram_doc_boundary_zero_vector_no_pad_collision(tiny_model_config):
     """Doc/sequence boundaries must zero out e_2g/e_3g rather than hashing pad_token_id=0."""
     torch.manual_seed(707)
-    cfg = _small_config()
+    cfg = tiny_model_config
     engram = MiniEngram(cfg).eval()
     with torch.no_grad():
         engram.table_2g.weight.fill_(1.0)

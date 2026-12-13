@@ -8,44 +8,15 @@ from fastapi.testclient import TestClient
 import torch
 
 from myllm.config import AppConfig
-from myllm.data.tokenizer import train_bilingual_tokenizer
 from myllm.model import MyLLMLoopMoE
 from myllm.serve.app import create_app
-from myllm.serve.openai_api import _StreamStructuredSplitter
+from myllm.serve.openai_api import _StreamStructuredSplitter, parse_structured_output
 from myllm.train import CheckpointManager
 
 
-def _tiny_cfg(tmp: Path, vocab_size: int) -> AppConfig:
-    cfg = AppConfig()
-    cfg.model.model_name = "LoopMind-1.3B-HFTest"
-    cfg.model.vocab_size = vocab_size
-    cfg.model.d_model = 64
-    cfg.model.n_q_heads = 4
-    cfg.model.n_kv_heads = 2
-    cfg.model.head_dim = 16
-    cfg.model.max_seq_len = 128
-    cfg.model.n_prelude = 2
-    cfg.model.n_core_layers = 2
-    cfg.model.n_coda = 1
-    cfg.model.n_loops = 3
-    cfg.model.d_ff_dense = 128
-    cfg.model.n_routed_experts = 4
-    cfg.model.top_k = 2
-    cfg.model.d_ff_expert = 64
-    cfg.model.d_ff_shared_expert = 64
-    cfg.model.engram_buckets = 128
-    cfg.model.engram_dim = 32
-    cfg.model.use_qk_norm = True
-    cfg.model.use_gated_attn = True
-    cfg.model.tie_word_embeddings = True
-    cfg.model.grad_checkpoint = False
-    cfg.model.use_chunked_ce = False
-    cfg.train.checkpoints_dir = str(tmp / "ckpts")
-    cfg.data.tokenizer_dir = str(tmp / "tok")
-    return cfg
-
-
-def test_hf_export_automodel_logit_and_generate_parity(tmp_path: Path) -> None:
+def test_hf_export_automodel_logit_and_generate_parity(
+    tmp_path: Path, make_tiny_app_config, make_synthetic_tokenizer
+) -> None:
     import sys
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -53,13 +24,35 @@ def test_hf_export_automodel_logit_and_generate_parity(tmp_path: Path) -> None:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     torch.manual_seed(42)
-    tok = train_bilingual_tokenizer(
-        ["Hello LoopMind! 你好，灵环模型测试。", "1 + 1 = 2."],
-        save_dir=tmp_path / "tok",
+    tok = make_synthetic_tokenizer(
+        tmp_path / "tok",
         vocab_size=256,
-        min_frequency=1,
+        corpus=["Hello LoopMind! 你好，灵环模型测试。", "1 + 1 = 2."],
     )
-    cfg = _tiny_cfg(tmp_path, tok.vocab_size)
+    cfg = make_tiny_app_config(
+        tmp_path,
+        model_overrides=dict(
+            model_name="LoopMind-1.3B-HFTest",
+            vocab_size=tok.vocab_size,
+            d_model=64,
+            max_seq_len=128,
+            n_prelude=2,
+            n_core_layers=2,
+            n_coda=1,
+            n_loops=3,
+            n_routed_experts=4,
+            d_ff_expert=64,
+            d_ff_shared_expert=64,
+            engram_buckets=128,
+            engram_dim=32,
+            use_qk_norm=True,
+            use_gated_attn=True,
+            tie_word_embeddings=True,
+            use_chunked_ce=False,
+        ),
+        data_overrides=dict(tokenizer_dir=str(tmp_path / "tok"), vocab_size=tok.vocab_size, max_seq_len=128),
+        train_overrides=dict(checkpoints_dir=str(tmp_path / "ckpts")),
+    )
     native = MyLLMLoopMoE(cfg.model)
     # Set non-zero MoE load biases and MGAH EMA buffers to verify they export & reload cleanly
     with torch.no_grad():
@@ -288,3 +281,76 @@ def test_openai_streaming_reasoning_and_tool_calls() -> None:
     assert tc_deltas[0]["index"] == 0
     assert tc_deltas[0]["function"]["name"] == "get_current_time"
     assert finish_reasons[-1] == "tool_calls"
+
+
+def test_tool_call_fenced_json_and_string_args_parity() -> None:
+    """Regression: markdown-fenced JSON & string-encoded arguments parse identically in sync and streaming paths."""
+    raw = (
+        '<think>\nCheck weather.\n</think>\n'
+        '<tool_call>\n```json\n'
+        '{"name": "get_weather", "arguments": "{\\"city\\": \\"Beijing\\", \\"days\\": 2}"}\n'
+        '```\n</tool_call>\nDone.'
+    )
+    vis, reasoning, sync_calls = parse_structured_output(raw)
+    assert vis == "Done."
+    assert reasoning == "Check weather."
+    assert len(sync_calls) == 1
+
+    splitter = _StreamStructuredSplitter(start_in_think=False, parse_tools=True)
+    events: List[Any] = []
+    for i in range(0, len(raw), 5):
+        events.extend(splitter.feed(raw[i : i + 5]))
+    events.extend(splitter.flush())
+
+    stream_calls = [v for k, v in events if k == "tool_call"]
+    assert "".join(v for k, v in events if k == "content") == vis == "Done."
+    assert "".join(v for k, v in events if k == "reasoning_content").strip() == reasoning == "Check weather."
+    assert len(stream_calls) == 1
+    assert sync_calls[0]["function"]["name"] == stream_calls[0]["function"]["name"] == "get_weather"
+    assert json.loads(sync_calls[0]["function"]["arguments"]) == json.loads(stream_calls[0]["function"]["arguments"]) == {
+        "city": "Beijing",
+        "days": 2,
+    }
+
+
+def test_stream_splitter_chunk_size_invariance_and_malformed_tool_call_parity() -> None:
+    """Regression: chunk-boundary \\n stripping (_drop_leading_nl) and malformed <tool_call> sync/stream parity."""
+    def _run_chunks(chunks: List[str]):
+        sp = _StreamStructuredSplitter(start_in_think=False, parse_tools=True)
+        evs: List[Any] = []
+        for ch in chunks:
+            evs.extend(sp.feed(ch))
+        evs.extend(sp.flush())
+        return (
+            "".join(v for k, v in evs if k == "content"),
+            "".join(v for k, v in evs if k == "reasoning_content"),
+            [v for k, v in evs if k == "tool_call"],
+        )
+
+    raw = '<think>\nReason.\n</think>\n<tool_call>\n{"name":"calc","arguments":{"x":1}}\n</tool_call>\nAnswer.'
+    vis_sync, r_sync, tc_sync = parse_structured_output(raw)
+    assert vis_sync == "Answer."
+    assert r_sync == "Reason."
+    assert len(tc_sync) == 1
+
+    # Boundary-aligned chunks right before '\n' after <think>, </think>, and </tool_call>, plus varied chunk sizes
+    chunk_schedules: List[List[str]] = [
+        ["<think>", "\nReason.", "\n</think>", "\n", '<tool_call>\n{"name":"calc","arguments":{"x":1}}\n</tool_call>', "\nAnswer."],
+        *([raw[i : i + step] for i in range(0, len(raw), step)] for step in (1, 3, 5, 7, len(raw))),
+    ]
+    for sched in chunk_schedules:
+        c, r, tcs = _run_chunks(sched)
+        assert c == vis_sync == "Answer."
+        assert r.strip() == r_sync
+        assert len(tcs) == 1 and tcs[0]["function"]["name"] == "calc"
+        assert json.loads(tcs[0]["function"]["arguments"]) == {"x": 1}
+
+    # Malformed <tool_call> fallback must match parse_structured_output byte-for-byte across all chunk sizes
+    bad_raw = "<tool_call>\n{bad json}\n</tool_call>\nFallback text."
+    bad_vis, bad_r, bad_tcs = parse_structured_output(bad_raw)
+    assert bad_vis == bad_raw and bad_r is None and bad_tcs == []
+    for step in (1, 4, len(bad_raw)):
+        c, r, tcs = _run_chunks([bad_raw[i : i + step] for i in range(0, len(bad_raw), step)])
+        assert c == bad_vis == bad_raw
+        assert r == ""
+        assert tcs == []

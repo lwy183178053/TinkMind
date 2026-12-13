@@ -175,6 +175,7 @@ class PretrainTrainer:
             epoch=self.epoch,
             cursor=self.dataset_cursor,
             shuffle=True,
+            pin_memory=(self.device.type == "cuda"),
         )
 
     def get_phase_params(self, step: int) -> Tuple[str, List[float], float]:
@@ -354,21 +355,21 @@ class PretrainTrainer:
 
                 phase, p_prior, ee_beta = self.get_phase_params(self.global_step)
 
-                sum_loss = 0.0
-                sum_ce = 0.0
-                sum_aux = 0.0
-                sum_z = 0.0
-                sum_kl = 0.0
-                sum_exp_loops = 0.0
-                sum_mgah_conf = 0.0
-                sum_mgah_corr = 0.0
+                sum_loss_t = torch.zeros((), device=self.device, dtype=torch.float32)
+                sum_ce_t = torch.zeros((), device=self.device, dtype=torch.float32)
+                sum_aux_t = torch.zeros((), device=self.device, dtype=torch.float32)
+                sum_z_t = torch.zeros((), device=self.device, dtype=torch.float32)
+                sum_kl_t = torch.zeros((), device=self.device, dtype=torch.float32)
+                sum_exp_loops_t = torch.zeros((), device=self.device, dtype=torch.float32)
+                sum_mgah_conf_t = torch.zeros((), device=self.device, dtype=torch.float32)
+                sum_mgah_corr_t = torch.zeros((), device=self.device, dtype=torch.float32)
                 mgah_count = 0
-                per_loop_ce_acc = None
-                exit_probs_acc = None
-                moe_loads_acc = None
-                router_ent_acc = None
-                hidden_delta_acc = None
-                gate_means_acc = None
+                per_loop_ce_acc: Optional[torch.Tensor] = None
+                exit_probs_acc: Optional[torch.Tensor] = None
+                moe_loads_acc: Optional[torch.Tensor] = None
+                router_ent_acc: Optional[torch.Tensor] = None
+                hidden_delta_acc: Optional[torch.Tensor] = None
+                gate_means_acc: Optional[torch.Tensor] = None
                 step_tokens = 0
 
                 for micro_i in range(accum_steps):
@@ -376,11 +377,11 @@ class PretrainTrainer:
                     self.epoch = new_epoch
                     self.dataset_cursor = new_cursor
 
+                    step_tokens += int(batch["attention_mask"].sum().item())
                     input_ids = batch["input_ids"].to(self.device, non_blocking=True)
                     labels = batch["labels"].to(self.device, non_blocking=True)
                     doc_ids = batch["doc_ids"].to(self.device, non_blocking=True)
                     attention_mask = batch["attention_mask"].to(self.device, non_blocking=True)
-                    step_tokens += int(attention_mask.sum().item())
 
                     with torch.amp.autocast(
                         device_type=self.device.type, dtype=self.dtype, enabled=self.use_amp
@@ -404,30 +405,33 @@ class PretrainTrainer:
                     assert out.loss is not None
                     (out.loss / float(accum_steps)).backward()
 
-                    sum_loss += float(out.loss.item())
-                    sum_ce += float(out.ce_loss.item()) if out.ce_loss is not None else 0.0
-                    sum_aux += float(out.aux_loss.item())
-                    sum_z += float(out.z_loss.item())
-                    sum_kl += float(out.kl_loss.item())
-                    sum_exp_loops += float(out.expected_loops.item())
-                    if out.mgah_mem_conf is not None and out.mgah_exit_corr is not None:
-                        sum_mgah_conf += float(out.mgah_mem_conf.item())
-                        sum_mgah_corr += float(out.mgah_exit_corr.item())
-                        mgah_count += 1
+                    # Accumulate all micro-batch telemetry on-device (eliminates 14+ GPU->CPU syncs per micro-batch)
+                    with torch.no_grad():
+                        sum_loss_t.add_(out.loss.detach().float())
+                        if out.ce_loss is not None:
+                            sum_ce_t.add_(out.ce_loss.detach().float())
+                        sum_aux_t.add_(out.aux_loss.detach().float())
+                        sum_z_t.add_(out.z_loss.detach().float())
+                        sum_kl_t.add_(out.kl_loss.detach().float())
+                        sum_exp_loops_t.add_(out.expected_loops.detach().float())
+                        if out.mgah_mem_conf is not None and out.mgah_exit_corr is not None:
+                            sum_mgah_conf_t.add_(out.mgah_mem_conf.detach().float())
+                            sum_mgah_corr_t.add_(out.mgah_exit_corr.detach().float())
+                            mgah_count += 1
 
-                    if out.per_loop_ce is not None:
-                        t = out.per_loop_ce.detach().cpu().float()
-                        per_loop_ce_acc = t if per_loop_ce_acc is None else (per_loop_ce_acc + t)
-                    ep = out.exit_probs.detach().cpu().float()
-                    exit_probs_acc = ep if exit_probs_acc is None else (exit_probs_acc + ep)
-                    ml = out.moe_loads.detach().cpu().float()
-                    moe_loads_acc = ml if moe_loads_acc is None else (moe_loads_acc + ml)
-                    re = out.router_entropy.detach().cpu().float()
-                    router_ent_acc = re if router_ent_acc is None else (router_ent_acc + re)
-                    hd = out.hidden_delta.detach().cpu().float()
-                    hidden_delta_acc = hd if hidden_delta_acc is None else (hidden_delta_acc + hd)
-                    gm = out.gate_means.detach().cpu().float()
-                    gate_means_acc = gm if gate_means_acc is None else (gate_means_acc + gm)
+                        if out.per_loop_ce is not None:
+                            t = out.per_loop_ce.detach().float()
+                            per_loop_ce_acc = t.clone() if per_loop_ce_acc is None else per_loop_ce_acc.add_(t)
+                        ep = out.exit_probs.detach().float()
+                        exit_probs_acc = ep.clone() if exit_probs_acc is None else exit_probs_acc.add_(ep)
+                        ml = out.moe_loads.detach().float()
+                        moe_loads_acc = ml.clone() if moe_loads_acc is None else moe_loads_acc.add_(ml)
+                        re = out.router_entropy.detach().float()
+                        router_ent_acc = re.clone() if router_ent_acc is None else router_ent_acc.add_(re)
+                        hd = out.hidden_delta.detach().float()
+                        hidden_delta_acc = hd.clone() if hidden_delta_acc is None else hidden_delta_acc.add_(hd)
+                        gm = out.gate_means.detach().float()
+                        gate_means_acc = gm.clone() if gate_means_acc is None else gate_means_acc.add_(gm)
 
                 torch.nn.utils.clip_grad_norm_(self._raw_model.parameters(), float(self.tcfg.pretrain_grad_clip))
                 self.optimizer.step()
@@ -438,12 +442,27 @@ class PretrainTrainer:
                 self.global_step += 1
                 self.scheduler.step(self.global_step)
 
+                # Single step-end D2H metrics readback
+                inv_acc = 1.0 / float(accum_steps)
+                scalar_vec = torch.stack(
+                    (
+                        sum_loss_t,
+                        sum_ce_t,
+                        sum_aux_t,
+                        sum_z_t,
+                        sum_kl_t,
+                        sum_exp_loops_t,
+                        sum_mgah_conf_t,
+                        sum_mgah_corr_t,
+                    )
+                ).cpu().tolist()
+                sum_loss, sum_ce, sum_aux, sum_z, sum_kl, sum_exp_loops, sum_mgah_conf, sum_mgah_corr = scalar_vec
+
                 elapsed = max(1e-6, time.perf_counter() - step_t0)
                 tokens_per_sec = float(step_tokens) / elapsed
                 muon_lr, adamw_lr = self._current_lrs()
                 vram_alloc, vram_peak = get_vram_gb(self.device)
 
-                inv_acc = 1.0 / float(accum_steps)
                 metrics: Dict[str, Any] = {
                     "stage": 1,
                     "step": self.global_step,
@@ -456,13 +475,13 @@ class PretrainTrainer:
                     "aux_loss": sum_aux * inv_acc,
                     "z_loss": sum_z * inv_acc,
                     "kl_loss": sum_kl * inv_acc,
-                    "per_loop_ce": (per_loop_ce_acc * inv_acc).tolist() if per_loop_ce_acc is not None else [],
-                    "exit_probs": (exit_probs_acc * inv_acc).tolist() if exit_probs_acc is not None else [],
+                    "per_loop_ce": (per_loop_ce_acc.cpu() * inv_acc).tolist() if per_loop_ce_acc is not None else [],
+                    "exit_probs": (exit_probs_acc.cpu() * inv_acc).tolist() if exit_probs_acc is not None else [],
                     "expected_loops": sum_exp_loops * inv_acc,
-                    "moe_loads": (moe_loads_acc * inv_acc).tolist() if moe_loads_acc is not None else [],
-                    "router_entropy": (router_ent_acc * inv_acc).tolist() if router_ent_acc is not None else [],
-                    "hidden_delta": (hidden_delta_acc * inv_acc).tolist() if hidden_delta_acc is not None else [],
-                    "gate_means": (gate_means_acc * inv_acc).tolist() if gate_means_acc is not None else [],
+                    "moe_loads": (moe_loads_acc.cpu() * inv_acc).tolist() if moe_loads_acc is not None else [],
+                    "router_entropy": (router_ent_acc.cpu() * inv_acc).tolist() if router_ent_acc is not None else [],
+                    "hidden_delta": (hidden_delta_acc.cpu() * inv_acc).tolist() if hidden_delta_acc is not None else [],
+                    "gate_means": (gate_means_acc.cpu() * inv_acc).tolist() if gate_means_acc is not None else [],
                     "muon_lr": muon_lr,
                     "adamw_lr": adamw_lr,
                     "lr": muon_lr if muon_lr > 0 else adamw_lr,

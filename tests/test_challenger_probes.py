@@ -35,7 +35,19 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def test_real_artifacts_stage0_and_checkpoints_integrity() -> None:
+def _write_jsonl_head(src: Path, dst: Path, max_lines: int = 50) -> int:
+    count = 0
+    with src.open("r", encoding="utf-8") as fin, dst.open("w", encoding="utf-8") as fout:
+        for line in fin:
+            if line.strip():
+                fout.write(line if line.endswith("\n") else line + "\n")
+                count += 1
+                if count >= max_lines:
+                    break
+    return count
+
+
+def test_real_artifacts_stage0_and_checkpoints_integrity(tmp_path: Path) -> None:
     tok_path = ROOT / "data" / "tokenizer" / "tokenizer.json"
     post_dir = ROOT / "data" / "posttrain"
     ckpt_root = ROOT / load_config(ROOT / "configs" / "default.yaml").train.checkpoints_dir
@@ -51,17 +63,21 @@ def test_real_artifacts_stage0_and_checkpoints_integrity() -> None:
     assert tok.im_end_token_id == 4
 
     for split in ("train", "val"):
-        sft = SFTDataset(post_dir / f"sft_{split}.jsonl", max_seq_len=16384, pad_token_id=0)
+        sft_slice = tmp_path / f"sft_{split}_head50.jsonl"
+        assert _write_jsonl_head(post_dir / f"sft_{split}.jsonl", sft_slice, max_lines=50) >= 1
+        sft = SFTDataset(sft_slice, max_seq_len=16384, pad_token_id=0)
         assert len(sft) > 0
-        for i in range(min(len(sft), 50)):
+        for i in range(len(sft)):
             lbl = sft[i]["labels"]
             assert (lbl != -100).any()
             first_valid = int(torch.nonzero(lbl != -100, as_tuple=False)[0].item())
             assert first_valid > 0 and (lbl[:first_valid] == -100).all()
 
-        dpo = DPODataset(post_dir / f"dpo_{split}.jsonl", max_seq_len=4096)
+        dpo_slice = tmp_path / f"dpo_{split}_head50.jsonl"
+        assert _write_jsonl_head(post_dir / f"dpo_{split}.jsonl", dpo_slice, max_lines=50) >= 1
+        dpo = DPODataset(dpo_slice, max_seq_len=4096)
         assert len(dpo) > 0
-        for i in range(min(len(dpo), 50)):
+        for i in range(len(dpo)):
             rec = dpo[i]
             assert (rec["chosen_labels"] != -100).any()
             assert (rec["rejected_labels"] != -100).any()
@@ -123,7 +139,7 @@ def test_muon_newton_schulz_and_exit_gate_numerical_boundaries() -> None:
             assert (probs.sum(dim=0) - 1.0).abs().max().item() < 1e-6
 
 
-def test_cross_doc_isolation_packed_block() -> None:
+def test_cross_doc_isolation_packed_block(make_tiny_model_config) -> None:
     proc_dir = ROOT / "data" / "processed"
     s1_weights = ROOT / "checkpoints" / "stage1" / "final" / "model.safetensors"
     if (proc_dir / "pretrain_train_meta.json").exists() and s1_weights.is_file():
@@ -152,22 +168,7 @@ def test_cross_doc_isolation_packed_block() -> None:
         load_base_safetensors(model, s1_weights, target_device="cpu", target_dtype=torch.float32)
         model = model.eval()
     else:
-        tiny_cfg = ModelConfig(
-            vocab_size=256,
-            d_model=64,
-            max_seq_len=64,
-            n_q_heads=4,
-            n_kv_heads=2,
-            head_dim=16,
-            n_prelude=2,
-            n_coda=1,
-            n_core_layers=2,
-            n_loops=4,
-            d_ff_dense=128,
-            d_ff_expert=64,
-            engram_buckets=128,
-            engram_dim=32,
-        )
+        tiny_cfg = make_tiny_model_config(n_coda=1, engram_dim=32)
         model = MyLLMLoopMoE(tiny_cfg).eval()
         input_ids = torch.randint(10, 200, (1, 32))
         doc_ids = torch.cat([torch.zeros((1, 16), dtype=torch.long), torch.ones((1, 16), dtype=torch.long)], dim=1)

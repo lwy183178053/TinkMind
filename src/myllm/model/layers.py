@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import math
 from typing import TYPE_CHECKING, Optional, Tuple
 
@@ -242,3 +243,17 @@ class DenseBlock(nn.Module):
         x = x + attn_out
         x = x + self.ffn(self.ffn_norm(x))
         return x, new_kv
+
+
+def isolated_probe_ctx() -> contextlib.AbstractContextManager:
+    """Isolate one-time autograd hardware probes from outer `torch.utils.checkpoint` hooks & modes."""
+    stack = contextlib.ExitStack()
+    try:
+        from torch.utils._python_dispatch import _disable_current_modes
+
+        stack.enter_context(_disable_current_modes())
+    except Exception:
+        pass
+    stack.enter_context(torch.autograd.graph.saved_tensors_hooks(lambda x: x, lambda x: x))
+    stack.enter_context(torch.enable_grad())
+    return stack

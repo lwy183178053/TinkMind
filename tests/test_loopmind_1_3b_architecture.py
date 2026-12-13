@@ -16,54 +16,6 @@ from myllm.train.optim import MuonAdamW, is_engram_table_parameter, is_muon_para
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
-def _tiny_config(**overrides) -> ModelConfig:
-    base = dict(
-        model_name="LoopMind-1.3B-Tiny",
-        vocab_size=256,
-        d_model=64,
-        max_seq_len=32,
-        n_q_heads=4,
-        n_kv_heads=2,
-        head_dim=16,
-        use_qk_norm=True,
-        use_gated_attn=True,
-        rope_theta=100000.0,
-        yarn_factor=1.0,
-        n_prelude=1,
-        n_core_layers=2,
-        n_coda=1,
-        n_loops=3,
-        active_loops=None,
-        d_ff_dense=128,
-        n_shared_experts=1,
-        d_ff_shared_expert=96,
-        n_routed_experts=6,
-        top_k=2,
-        d_ff_expert=48,
-        engram_buckets=128,
-        engram_dim=32,
-        engram_conv_kernel=4,
-        tie_word_embeddings=True,
-        use_engram=True,
-        use_moe=True,
-        use_early_exit=True,
-        use_memory_guided_halting=True,
-        mgah_fast_prior=[0.70, 0.22, 0.08],
-        mgah_deep_prior=[0.15, 0.30, 0.55],
-        loop_independent_norm=True,
-        loop_independent_router=True,
-        loop_gated_update=True,
-        residual_mode="attnres",
-        init_mode="mup_depth_scaled",
-        grad_checkpoint=False,
-        coda_grad_checkpoint=False,
-        use_chunked_ce=False,
-        ce_chunk_size=16,
-    )
-    base.update(overrides)
-    return ModelConfig(**base)
-
-
 def test_loopmind_1_3b_default_config_and_optional_gated_attn_off() -> None:
     cfg = ModelConfig()
     assert cfg.model_name == "LoopMind-1.3B"
@@ -160,9 +112,9 @@ def test_loopmind_1_3b_meta_param_counts_and_optim_partition() -> None:
     assert total_params == 1_302_395_957, f"Unexpected LoopMind-1.3B total params: {total_params:,}"
 
 
-def test_gated_attn_and_shared_expert_dim() -> None:
+def test_gated_attn_and_shared_expert_dim(make_tiny_model_config) -> None:
     torch.manual_seed(7)
-    cfg = _tiny_config()
+    cfg = make_tiny_model_config(preset="v1_3")
     model = MyLLMLoopMoE(cfg)
     moe0 = model.core.layers[0].moe
     assert moe0.shared_expert.gate_proj.out_features == 96
@@ -184,9 +136,10 @@ def test_gated_attn_and_shared_expert_dim() -> None:
     assert len(gen["tokens"]) <= 4
 
 
-def test_mup_depth_scaled_init() -> None:
+def test_mup_depth_scaled_init(make_tiny_model_config) -> None:
     torch.manual_seed(11)
-    cfg = _tiny_config(
+    cfg = make_tiny_model_config(
+        preset="v1_3",
         d_model=128,
         n_q_heads=4,
         n_kv_heads=2,
@@ -222,9 +175,9 @@ def test_mup_depth_scaled_init() -> None:
     assert torch.allclose(model.engram.conv.weight, torch.zeros_like(model.engram.conv.weight))
 
 
-def test_active_loops_1_to_3_seamless_resume() -> None:
+def test_active_loops_1_to_3_seamless_resume(make_tiny_model_config) -> None:
     torch.manual_seed(13)
-    cfg_1a = _tiny_config(active_loops=1)
+    cfg_1a = make_tiny_model_config(preset="v1_3", active_loops=1)
     model_1a = MyLLMLoopMoE(cfg_1a)
     opt_1a = MuonAdamW(model_1a, muon_lr=3e-3, adamw_lr=6e-4, engram_lr_mult=4.0)
 
@@ -245,7 +198,7 @@ def test_active_loops_1_to_3_seamless_resume() -> None:
     assert int(inf_1a["exit_steps"].max().item()) == 1
 
     # Stage 1B unlocks all 3 loops with 100% identical state_dict & optimizer structure
-    cfg_1b = _tiny_config(active_loops=None)
+    cfg_1b = make_tiny_model_config(preset="v1_3", active_loops=None)
     model_1b = MyLLMLoopMoE(cfg_1b)
     assert set(model_1a.state_dict().keys()) == set(model_1b.state_dict().keys())
     model_1b.load_state_dict(model_1a.state_dict(), strict=True)
@@ -294,9 +247,10 @@ def test_yarn_rope_128k_and_bf16_preservation() -> None:
 
 
 @pytest.mark.parametrize("coda_ckpt", [False, True])
-def test_chunked_ce_exact_value_and_grad_parity(coda_ckpt: bool) -> None:
+def test_chunked_ce_exact_value_and_grad_parity(coda_ckpt: bool, make_tiny_model_config) -> None:
     torch.manual_seed(29)
-    cfg_ref = _tiny_config(
+    cfg_ref = make_tiny_model_config(
+        preset="v1_3",
         use_chunked_ce=False,
         ce_chunk_size=1024,
         coda_grad_checkpoint=coda_ckpt,
@@ -333,9 +287,10 @@ def test_chunked_ce_exact_value_and_grad_parity(coda_ckpt: bool) -> None:
     )
 
 
-def test_64k_flash_causal_only_and_yarn_2x_128k() -> None:
+def test_64k_flash_causal_only_and_yarn_2x_128k(make_tiny_model_config) -> None:
     torch.manual_seed(31)
-    cfg = _tiny_config(
+    cfg = make_tiny_model_config(
+        preset="v1_3",
         use_flash_causal_only=True,
         use_chunked_ce=True,
         ce_chunk_size=8,
@@ -467,8 +422,10 @@ def test_colab_hub_train_ctl_stable_end_key_stability(tmp_path: Path, monkeypatc
         assert upload_events[folder_idx + 1] == ("file", "checkpoints_1.3b_stage1b/stage1/latest.json")
 
 
-def test_generate_restores_training_mode_on_exception(monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = _tiny_config()
+def test_generate_restores_training_mode_on_exception(
+    monkeypatch: pytest.MonkeyPatch, make_tiny_model_config
+) -> None:
+    cfg = make_tiny_model_config(preset="v1_3")
     model = MyLLMLoopMoE(cfg)
     prompt = torch.randint(8, cfg.vocab_size, (1, 4))
 
@@ -490,7 +447,9 @@ def test_generate_restores_training_mode_on_exception(monkeypatch: pytest.Monkey
     assert model.training is False
 
 
-def test_sft_dpo_flash_causal_only_guard_and_stage1c_yarn_config(tmp_path: Path) -> None:
+def test_sft_dpo_flash_causal_only_guard_and_stage1c_yarn_config(
+    tmp_path: Path, make_tiny_model_config
+) -> None:
     from safetensors.torch import save_model
     from torch.utils.data import Dataset
 
@@ -512,7 +471,7 @@ def test_sft_dpo_flash_causal_only_guard_and_stage1c_yarn_config(tmp_path: Path)
 
     # 2) Direct guard helper checks
     for guard_fn in (sft_guard, dpo_guard):
-        mcfg = _tiny_config(use_flash_causal_only=True)
+        mcfg = make_tiny_model_config(preset="v1_3", use_flash_causal_only=True)
         m = MyLLMLoopMoE(copy.deepcopy(mcfg))
         with pytest.warns(UserWarning, match="use_flash_causal_only"):
             guard_fn(mcfg, m)
@@ -520,7 +479,7 @@ def test_sft_dpo_flash_causal_only_guard_and_stage1c_yarn_config(tmp_path: Path)
         assert m.config.use_flash_causal_only is False
 
     # 3) Full-parameter SFTTrainer & DPOTrainer init on CPU with use_flash_causal_only=True inherited
-    tiny_mcfg = _tiny_config(use_flash_causal_only=True)
+    tiny_mcfg = make_tiny_model_config(preset="v1_3", use_flash_causal_only=True)
     base_dir = tmp_path / "stage1_base"
     base_dir.mkdir(parents=True)
     base_model = MyLLMLoopMoE(tiny_mcfg)
@@ -731,7 +690,7 @@ def test_moe_batched_bmm_parity_and_imbalance_fallback() -> None:
     assert y_coll.shape == x_bmm.shape and torch.isfinite(y_coll).all()
 
 
-def test_stage1b_stable_end_exact_step_alignment(tmp_path: Path) -> None:
+def test_stage1b_stable_end_exact_step_alignment(tmp_path: Path, make_tiny_model_config) -> None:
     """Regression guard: Stage 1B target step must match exact `int(round(total * decay_start_ratio))` (68,647)
     with zero wasted decay steps at 4K, and Stage 1C resumes from `stable_end` at full plateau LR."""
     import json
@@ -796,7 +755,7 @@ def test_stage1b_stable_end_exact_step_alignment(tmp_path: Path) -> None:
 
     ds = _TinyPretrainDS()
     app_1b = AppConfig(
-        model=_tiny_config(max_seq_len=16, use_engram=False),
+        model=make_tiny_model_config(preset="v1_3", max_seq_len=16, use_engram=False),
         data=DataConfig(tokenizer_dir=str(tmp_path / "no_tok"), processed_dir=str(tmp_path / "no_proc"), vocab_size=256, max_seq_len=16),
         train=TrainConfig(
             seed=7,
@@ -853,9 +812,10 @@ def test_stage1b_stable_end_exact_step_alignment(tmp_path: Path) -> None:
     assert trainer_1c.scheduler.lr_multiplier(11) == pytest.approx(app_1c.train.pretrain_min_lr_ratio)
 
 
-def test_per_block_grad_checkpoint_parity_and_moe_load_frac_invariance() -> None:
+def test_per_block_grad_checkpoint_parity_and_moe_load_frac_invariance(make_tiny_model_config) -> None:
     torch.manual_seed(77)
-    cfg_no_ckpt = _tiny_config(
+    cfg_no_ckpt = make_tiny_model_config(
+        preset="v1_3",
         n_prelude=2,
         n_core_layers=3,
         n_coda=2,
@@ -939,10 +899,11 @@ def test_per_block_grad_checkpoint_parity_and_moe_load_frac_invariance() -> None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for per-block grad_checkpoint VRAM benchmark")
-def test_cuda_bf16_per_block_grad_checkpoint_reduces_peak_vram() -> None:
+def test_cuda_bf16_per_block_grad_checkpoint_reduces_peak_vram(make_tiny_model_config) -> None:
     def _measure_peak(grad_ckpt: bool) -> int:
         torch.manual_seed(91)
-        cfg = _tiny_config(
+        cfg = make_tiny_model_config(
+            preset="v1_3",
             d_model=256,
             max_seq_len=2048,
             n_q_heads=8,
@@ -1005,3 +966,348 @@ def test_cuda_bf16_per_block_grad_checkpoint_reduces_peak_vram() -> None:
         )
     finally:
         torch.cuda.empty_cache()
+
+
+@pytest.mark.parametrize("phase", ["A", "B"])
+@pytest.mark.parametrize("coda_ckpt", [False, True])
+def test_fused_chunked_ce_phase_a_and_b_exact_grad_parity(
+    phase: str, coda_ckpt: bool, make_tiny_model_config
+) -> None:
+    """Verify _FusedChunkedLinearCE matches naive CE on ALL parameters (including exit_gate & exit_mem_proj)."""
+    torch.manual_seed(137)
+    cfg_ref = make_tiny_model_config(
+        preset="v1_3",
+        use_chunked_ce=False,
+        ce_chunk_size=1024,
+        coda_grad_checkpoint=coda_ckpt,
+        active_loops=None,
+    )
+    cfg_fused = copy.deepcopy(cfg_ref)
+    cfg_fused.use_chunked_ce = True
+    cfg_fused.ce_chunk_size = 7  # 2 * 16 = 32 tokens -> 5 uneven chunks (7,7,7,7,4)
+
+    m_ref = MyLLMLoopMoE(cfg_ref)
+    m_fused = MyLLMLoopMoE(cfg_fused)
+    m_fused.load_state_dict(m_ref.state_dict(), strict=True)
+
+    x = torch.randint(8, cfg_ref.vocab_size, (2, 16))
+    labels = x.clone()
+    labels[0, 0] = -100
+    labels[0, 9] = -100
+    labels[1, 15] = -100
+
+    out_ref = m_ref(x, labels=labels, phase=phase, early_exit_beta=0.05, aux_exit_idx=1)
+    out_fused = m_fused(x, labels=labels, phase=phase, early_exit_beta=0.05, aux_exit_idx=1)
+
+    assert out_ref.loss is not None and out_fused.loss is not None
+    assert torch.allclose(out_ref.loss, out_fused.loss, atol=1e-5, rtol=1e-5)
+    assert out_ref.ce_loss is not None and out_fused.ce_loss is not None
+    assert torch.allclose(out_ref.ce_loss, out_fused.ce_loss, atol=1e-5, rtol=1e-5)
+    assert out_ref.per_loop_ce is not None and out_fused.per_loop_ce is not None
+    assert torch.allclose(out_ref.per_loop_ce, out_fused.per_loop_ce, atol=1e-5, rtol=1e-5)
+    if out_ref.ponder_ce is not None:
+        assert out_fused.ponder_ce is not None
+        assert torch.allclose(out_ref.ponder_ce, out_fused.ponder_ce, atol=1e-5, rtol=1e-5)
+
+    # Simulate grad_accum scaling (1/16) to verify scalar backward scaling
+    (out_ref.loss / 16.0).backward()
+    (out_fused.loss / 16.0).backward()
+
+    for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_fused.named_parameters()):
+        assert n1 == n2
+        if p1.grad is None:
+            assert p2.grad is None, f"Unexpected grad on {n2}"
+        else:
+            assert p2.grad is not None, f"Missing grad on {n2}"
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-4, rtol=1e-4), (
+                f"Grad mismatch on {n1}: max_diff={(p1.grad - p2.grad).abs().max().item():.3e}"
+            )
+
+    # Eval mode parity (both Phase A and Phase B)
+    m_ref.eval()
+    m_fused.eval()
+    with torch.no_grad():
+        ev_ref = m_ref(x, labels=labels, phase=phase, early_exit_beta=0.05)
+        ev_fused = m_fused(x, labels=labels, phase=phase, early_exit_beta=0.05)
+    assert torch.allclose(ev_ref.ce_loss, ev_fused.ce_loss, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(ev_ref.per_loop_ce, ev_fused.per_loop_ce, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(ev_ref.ponder_ce, ev_fused.ponder_ce, atol=1e-5, rtol=1e-5)
+
+
+def test_fused_chunked_ce_edge_cases_and_zero_sync_mgah_corr(make_tiny_model_config) -> None:
+    """Cover all-masked labels, single valid token (mgah_exit_corr==0), frozen lm_head, and compute_token_logprobs."""
+    torch.manual_seed(149)
+    cfg = make_tiny_model_config(preset="v1_3", use_chunked_ce=True, ce_chunk_size=5, coda_grad_checkpoint=True, active_loops=None)
+    model = MyLLMLoopMoE(cfg)
+
+    # 1) All-masked (-100) labels: finite zero loss, finite zero grads, mgah_exit_corr == 0
+    x = torch.randint(8, cfg.vocab_size, (2, 8))
+    labels_all_masked = torch.full_like(x, -100)
+    out0 = model(x, labels=labels_all_masked, phase="B", early_exit_beta=0.02)
+    assert out0.loss is not None and torch.isfinite(out0.loss)
+    assert float(out0.ce_loss.item()) == pytest.approx(0.0, abs=1e-6)
+    assert out0.mgah_exit_corr is not None and float(out0.mgah_exit_corr.item()) == pytest.approx(0.0, abs=1e-6)
+    out0.loss.backward()
+    for p in model.parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all()
+
+    # 2) Single valid token: mgah_exit_corr must be 0.0 (needs >=2 valid tokens)
+    model.zero_grad(set_to_none=True)
+    labels_one = torch.full_like(x, -100)
+    labels_one[0, 3] = int(x[0, 3].item())
+    out1 = model(x, labels=labels_one, phase="B", early_exit_beta=0.02)
+    assert out1.mgah_exit_corr is not None and float(out1.mgah_exit_corr.item()) == pytest.approx(0.0, abs=1e-6)
+    out1.loss.backward()
+    assert model.tok_embeddings.weight.grad is not None and torch.isfinite(model.tok_embeddings.weight.grad).all()
+
+    # 3) compute_token_logprobs single-checkpoint parity (coda_grad_checkpoint=True vs False)
+    cfg_no = copy.deepcopy(cfg)
+    cfg_no.coda_grad_checkpoint = False
+    m_no = MyLLMLoopMoE(cfg_no)
+    m_no.load_state_dict(model.state_dict(), strict=True)
+    model.zero_grad(set_to_none=True)
+    labels_mix = x.clone()
+    labels_mix[:, :2] = -100
+    lp_ck, vm_ck, _ = model.compute_token_logprobs(x, labels_mix)
+    lp_no, vm_no, _ = m_no.compute_token_logprobs(x, labels_mix)
+    assert torch.equal(vm_ck, vm_no)
+    assert torch.allclose(lp_ck, lp_no, atol=1e-5, rtol=1e-5)
+    weights = torch.randn_like(lp_ck)
+    (lp_ck * weights * vm_ck.float()).sum().backward()
+    (lp_no * weights * vm_no.float()).sum().backward()
+    assert torch.allclose(model.coda[0].attn.q_proj.weight.grad, m_no.coda[0].attn.q_proj.weight.grad, atol=1e-4, rtol=1e-4)
+
+    # 4) Frozen lm_head / embeddings: coda still receives finite grads while lm_head.weight.grad stays None
+    model.zero_grad(set_to_none=True)
+    model.lm_head.weight.requires_grad_(False)
+    model.tok_embeddings.weight.requires_grad_(False)
+    try:
+        out_fr = model(x, labels=labels_mix, phase="B", early_exit_beta=0.02)
+        assert out_fr.loss is not None and torch.isfinite(out_fr.loss)
+        out_fr.loss.backward()
+        assert model.lm_head.weight.grad is None
+        assert model.coda[0].attn.q_proj.weight.grad is not None
+        assert torch.isfinite(model.coda[0].attn.q_proj.weight.grad).all()
+    finally:
+        model.lm_head.weight.requires_grad_(True)
+        model.tok_embeddings.weight.requires_grad_(True)
+
+
+def test_fused_chunked_ce_autocast_fp32_weights_and_fp16_gradscaler_parity(make_tiny_model_config) -> None:
+    """Verify _FusedChunkedLinearCE respects autocast(bf16) on FP32 weights (SFT) and never NaNs on FP16+GradScaler."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for autocast BF16 / FP16 GradScaler verification")
+
+    import torch.nn.functional as F
+    from myllm.model.architecture import _FusedChunkedLinearCE
+
+    device = torch.device("cuda")
+    torch.manual_seed(2026)
+
+    # 1) FP32 weights under autocast(bfloat16) must execute LM-head GEMM in bfloat16 (not FP32!)
+    cfg = make_tiny_model_config(
+        preset="v1_3",
+        vocab_size=300,
+        d_model=128,
+        d_ff_dense=256,
+        d_ff_expert=64,
+        n_q_heads=4,
+        n_kv_heads=2,
+        head_dim=32,
+        n_loops=2,
+        use_chunked_ce=True,
+        ce_chunk_size=16,
+        use_engram=False,
+        active_loops=None,
+    )
+    model = MyLLMLoopMoE(cfg).to(device)
+    x_ids = torch.randint(0, 300, (2, 16), device=device)
+    y_ids = x_ids.clone()
+    lm_gemm_dtypes = []
+    orig_linear = F.linear
+
+    def _spy_linear(inp: torch.Tensor, weight: torch.Tensor, bias=None) -> torch.Tensor:
+        if weight.shape[0] == 300:
+            lm_gemm_dtypes.append((inp.dtype, weight.dtype))
+        return orig_linear(inp, weight, bias)
+
+    F.linear = _spy_linear
+    try:
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out = model(x_ids, labels=y_ids, phase="B", early_exit_beta=0.05)
+            assert out.loss is not None
+            out.loss.backward()
+    finally:
+        F.linear = orig_linear
+    assert len(lm_gemm_dtypes) == 4
+    assert all(pair == (torch.bfloat16, torch.bfloat16) for pair in lm_gemm_dtypes), lm_gemm_dtypes
+    assert model.lm_head.weight.grad is not None and model.lm_head.weight.grad.dtype == torch.float32
+    assert torch.isfinite(model.lm_head.weight.grad).all()
+
+    # 2) FP16 + default GradScaler(init_scale=65536.0) at n_tok=16384 must stay finite & accurate
+    n_tok, dim, vocab = 16384, 64, 512
+    scale = 65536.0
+    x_base = torch.randn(n_tok, dim, device=device, dtype=torch.float16) * 0.5
+    w_base = torch.randn(vocab, dim, device=device, dtype=torch.float16) * 0.05
+    y_lbl = torch.randint(0, vocab, (n_tok,), device=device)
+    y_lbl[::10] = -100
+    tw = torch.full((n_tok,), 1.0 / n_tok, device=device, dtype=torch.float32)
+
+    x_ref = x_base.detach().clone().float().requires_grad_(True)
+    w_ref = w_base.detach().clone().float().requires_grad_(True)
+    ce_ref = F.cross_entropy(F.linear(x_ref, w_ref), y_lbl, reduction="none", ignore_index=-100)
+    ((ce_ref * tw).sum() * scale).backward()
+
+    x_fp16 = x_base.detach().clone().requires_grad_(True)
+    w_fp16 = w_base.detach().clone().requires_grad_(True)
+    loss_fp16, _ = _FusedChunkedLinearCE.apply(x_fp16, w_fp16, y_lbl, tw, 4096, None)
+    (loss_fp16 * scale).backward()
+
+    assert x_fp16.grad is not None and torch.isfinite(x_fp16.grad).all()
+    assert w_fp16.grad is not None and torch.isfinite(w_fp16.grad).all()
+    dx_rel = (x_fp16.grad.float() - x_ref.grad).abs().max().item() / x_ref.grad.abs().max().item()
+    dw_rel = (w_fp16.grad.float() - w_ref.grad).abs().max().item() / w_ref.grad.abs().max().item()
+    assert dx_rel < 5e-3, f"FP16+GradScaler dx rel err too large: {dx_rel:.4e}"
+    assert dw_rel < 5e-3, f"FP16+GradScaler dw rel err too large: {dw_rel:.4e}"
+
+
+def test_cuda_cold_probe_inside_grad_checkpoint_and_cross_loop_moe_pack_parity(make_tiny_model_config) -> None:
+    """Verify cold-cache MoE/SDPA probes inside grad_checkpoint never raise CheckpointError and cross-loop weight sharing matches exactly."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for checkpoint probe isolation & MoE CUDA dispatch test")
+
+    from myllm.model.attention import _NATIVE_GQA_SDPA_CACHE
+    from myllm.model.moe import _GROUPED_MM_SUPPORT_CACHE
+
+    device = torch.device("cuda")
+    _GROUPED_MM_SUPPORT_CACHE.clear()
+    _NATIVE_GQA_SDPA_CACHE.clear()
+
+    torch.manual_seed(303)
+    cfg_ckpt = make_tiny_model_config(
+        preset="v1_3",
+        vocab_size=256,
+        d_model=128,
+        max_seq_len=64,
+        n_q_heads=4,
+        n_kv_heads=2,
+        head_dim=32,
+        n_prelude=1,
+        n_core_layers=2,
+        n_coda=1,
+        n_loops=3,
+        d_ff_dense=256,
+        d_ff_expert=64,
+        n_routed_experts=8,
+        top_k=2,
+        grad_checkpoint=True,
+        coda_grad_checkpoint=True,
+        use_chunked_ce=True,
+        ce_chunk_size=128,
+        use_engram=False,
+        active_loops=None,
+    )
+    cfg_shared = copy.deepcopy(cfg_ckpt)
+    cfg_shared.grad_checkpoint = False
+    cfg_shared.coda_grad_checkpoint = False
+
+    m_ckpt = MyLLMLoopMoE(cfg_ckpt).to(device=device, dtype=torch.bfloat16)
+    m_shared = MyLLMLoopMoE(cfg_shared).to(device=device, dtype=torch.bfloat16)
+    m_shared.load_state_dict(m_ckpt.state_dict(), strict=True)
+
+    # 4 * 64 * top_k(2) = 512 >= 256 -> triggers CUDA batched/grouped MoE dispatch inside checkpoint()!
+    inp = torch.randint(0, 256, (4, 64), device=device)
+    lbl = inp.clone()
+    out_ckpt = m_ckpt(inp, labels=lbl, phase="B", early_exit_beta=0.05)
+    out_ckpt.loss.backward()
+
+    out_shared = m_shared(inp, labels=lbl, phase="B", early_exit_beta=0.05)
+    out_shared.loss.backward()
+
+    assert torch.allclose(out_ckpt.loss, out_shared.loss, atol=1e-3, rtol=1e-3)
+    for (n1, p1), (n2, p2) in zip(m_ckpt.named_parameters(), m_shared.named_parameters()):
+        assert n1 == n2
+        if p1.grad is not None:
+            assert p2.grad is not None
+            assert torch.allclose(p1.grad, p2.grad, atol=2e-2, rtol=2e-2), (
+                f"Grad mismatch on {n1}: max_diff={(p1.grad - p2.grad).abs().max().item():.3e}"
+            )
+    # Cross-loop packed weight cache must ALWAYS be cleared after forward_all_loops
+    for blk in m_shared.core.layers:
+        assert blk.moe._loop_packed_weights is None
+        assert blk.moe._share_packed_weights is False
+
+
+def test_loopmind_1_3b_zero_retrain_state_dict_and_checkpoint_schema_parity() -> None:
+    """Zero-retrain contract: exact 756 state_dict keys, 755 deduplicated safetensors keys, 1,302,395,957 params, and 8 load_bias keys."""
+    from safetensors import safe_open
+
+    with torch.device("meta"):
+        model = MyLLMLoopMoE(ModelConfig())
+
+    sd = model.state_dict()
+    assert len(sd) == 756
+    assert model.lm_head.weight is model.tok_embeddings.weight
+
+    dedup_params = sum(p.numel() for p in set(model.parameters()))
+    assert dedup_params == 1_302_395_957
+
+    dedup_sd_keys = set(sd.keys()) - {"tok_embeddings.weight"}
+    assert len(dedup_sd_keys) == 755
+
+    load_bias_keys = sorted(
+        f"{name}.load_bias"
+        for name, mod in model.named_modules()
+        if isinstance(mod, FineGrainedMoE)
+    )
+    assert load_bias_keys == [f"core.layers.{i}.moe.load_bias" for i in range(8)]
+
+    real_ckpt = PROJECT_ROOT / "checkpoints" / "stage1" / "step_019800"
+    if (real_ckpt / "model.safetensors").is_file():
+        with safe_open(str(real_ckpt / "model.safetensors"), framework="pt") as sf:
+            sf_keys = set(sf.keys())
+        assert len(sf_keys) == 755
+        assert sf_keys == dedup_sd_keys
+        mb = torch.load(str(real_ckpt / "moe_biases.pt"), map_location="cpu", weights_only=True)
+        assert sorted(mb.keys()) == load_bias_keys
+
+
+def test_guard_flash_causal_only_backcompat_imports_and_model_manager_lazy_torch(
+    make_tiny_model_config,
+) -> None:
+    """Verify `_guard_flash_causal_only` backwards-compatible imports (1-arg & 2-arg) and lazy torch import in `model_manager`."""
+    import subprocess
+    import sys
+
+    from myllm.train.common import guard_flash_causal_only
+    from myllm.train.dpo import _guard_flash_causal_only as dpo_guard
+    from myllm.train.grpo import _guard_flash_causal_only as grpo_guard
+    from myllm.train.sft import _guard_flash_causal_only as sft_guard
+
+    for fn in (guard_flash_causal_only, sft_guard, dpo_guard, grpo_guard):
+        cfg1 = make_tiny_model_config(preset="v1_3", use_flash_causal_only=True)
+        with pytest.warns(UserWarning, match="use_flash_causal_only"):
+            fn(cfg1)
+        assert cfg1.use_flash_causal_only is False
+
+        cfg2 = make_tiny_model_config(preset="v1_3", use_flash_causal_only=True)
+        mdl2 = MyLLMLoopMoE(copy.deepcopy(cfg2))
+        with pytest.warns(UserWarning, match="use_flash_causal_only"):
+            fn(cfg2, mdl2)
+        assert cfg2.use_flash_causal_only is False
+        assert mdl2.config.use_flash_causal_only is False
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import myllm.serve.model_manager as mm; "
+            "assert callable(mm._ensure_fp32_moe_biases); "
+            "assert 'torch' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout

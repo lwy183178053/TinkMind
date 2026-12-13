@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any, Dict, List
 from unittest.mock import patch
@@ -8,40 +7,32 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from myllm.config import AppConfig, DataConfig, ModelConfig, ServeConfig, TrainConfig
-from myllm.data.tokenizer import train_bilingual_tokenizer
 from myllm.model.architecture import MyLLMLoopMoE
 from myllm.serve.model_manager import ModelManager
-from safetensors.torch import save_model
 
 
-def _tiny_model(vocab_size: int = 32) -> MyLLMLoopMoE:
-    cfg = ModelConfig(
+def _tiny_model(make_tiny_model_config, vocab_size: int = 32) -> MyLLMLoopMoE:
+    cfg = make_tiny_model_config(
         vocab_size=vocab_size,
         d_model=32,
-        max_seq_len=64,
         n_q_heads=2,
         n_kv_heads=1,
-        head_dim=16,
         n_prelude=1,
         n_coda=1,
         n_core_layers=1,
         n_loops=2,
         d_ff_dense=64,
-        n_shared_experts=1,
         n_routed_experts=4,
-        top_k=2,
         d_ff_expert=32,
         engram_buckets=64,
         engram_dim=8,
         engram_conv_kernel=2,
-        grad_checkpoint=False,
     )
     return MyLLMLoopMoE(cfg).eval()
 
 
-def test_no_repeat_ngram_breaks_greedy_loop_in_generate_and_stream() -> None:
-    model = _tiny_model(vocab_size=32)
+def test_no_repeat_ngram_breaks_greedy_loop_in_generate_and_stream(make_tiny_model_config) -> None:
+    model = _tiny_model(make_tiny_model_config, vocab_size=32)
 
     # Deterministic logits that always try to emit A=10 -> B=11 -> C=12 -> A=10 -> B=11 -> C=12 ...
     # with fallback token D=13 as the next highest score.
@@ -98,8 +89,8 @@ def test_no_repeat_ngram_breaks_greedy_loop_in_generate_and_stream() -> None:
         assert streamed == out_blocked["tokens"]
 
 
-def test_prompt_ngrams_and_tokens_are_never_banned_or_penalized() -> None:
-    model = _tiny_model(vocab_size=32)
+def test_prompt_ngrams_and_tokens_are_never_banned_or_penalized(make_tiny_model_config) -> None:
+    model = _tiny_model(make_tiny_model_config, vocab_size=32)
 
     def fake_forward_inference(input_ids: torch.Tensor, **kwargs: Any) -> Dict[str, Any]:
         logits = torch.full((1, int(input_ids.shape[1]), 32), -10.0)
@@ -176,44 +167,46 @@ def test_top_k_frequency_penalty_repetition_window_and_all_banned_guard() -> Non
     assert tok_fallback in (0, 1)
 
 
-def test_model_manager_raw_vs_chat_default_ngram_and_explicit_override(tmp_path: Path) -> None:
-    cfg = AppConfig(
-        model=ModelConfig(
+def test_model_manager_raw_vs_chat_default_ngram_and_explicit_override(
+    tmp_path: Path,
+    make_tiny_app_config,
+    make_synthetic_tokenizer,
+    create_synthetic_stage_checkpoint,
+) -> None:
+    cfg = make_tiny_app_config(
+        tmp_path,
+        model_overrides=dict(
             vocab_size=512,
             d_model=32,
-            max_seq_len=64,
             n_q_heads=2,
             n_kv_heads=1,
-            head_dim=16,
             n_prelude=1,
             n_coda=1,
             n_core_layers=1,
             n_loops=2,
             d_ff_dense=64,
-            n_shared_experts=1,
             n_routed_experts=4,
-            top_k=2,
             d_ff_expert=32,
             engram_buckets=64,
             engram_dim=8,
             engram_conv_kernel=2,
-            grad_checkpoint=False,
         ),
-        data=DataConfig(tokenizer_dir=str(tmp_path / "tok"), vocab_size=512, max_seq_len=64),
-        train=TrainConfig(checkpoints_dir=str(tmp_path / "ckpts")),
-        serve=ServeConfig(default_device="cpu", default_max_new_tokens=6),
+        data_overrides=dict(tokenizer_dir=str(tmp_path / "tok"), vocab_size=512, max_seq_len=64),
+        train_overrides=dict(checkpoints_dir=str(tmp_path / "ckpts")),
+        serve_overrides=dict(default_device="cpu", default_max_new_tokens=6),
     )
 
-    corpus = ["Hello world! LoopMind base continuation test. 你好世界。"] * 20
-    train_bilingual_tokenizer(corpus, vocab_size=512, min_frequency=1, save_dir=Path(cfg.data.tokenizer_dir))
+    make_synthetic_tokenizer(
+        Path(cfg.data.tokenizer_dir),
+        vocab_size=512,
+        corpus=["Hello world! LoopMind base continuation test. 你好世界。"] * 20,
+    )
 
-    ckpt_dir = Path(cfg.train.checkpoints_dir) / "stage1" / "step_000001"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    m = MyLLMLoopMoE(cfg.model)
-    save_model(m, str(ckpt_dir / "model.safetensors"))
-    (ckpt_dir / "trainer_state.json").write_text(
-        json.dumps({"stage": "stage1", "global_step": 1, "config": cfg.to_dict()}),
-        encoding="utf-8",
+    ckpt_dir, _ = create_synthetic_stage_checkpoint(
+        Path(cfg.train.checkpoints_dir) / "stage1" / "step_000001",
+        cfg,
+        stage="stage1",
+        global_step=1,
     )
 
     mm = ModelManager(cfg)

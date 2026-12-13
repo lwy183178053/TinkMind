@@ -1,13 +1,81 @@
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from ..config import ModelConfig
-from .layers import SwiGLU
+from .layers import SwiGLU, isolated_probe_ctx
+
+
+_GROUPED_MM_SUPPORT_CACHE: Dict[Tuple[int, torch.dtype], bool] = {}
+_isolated_probe_ctx = isolated_probe_ctx
+
+
+def _is_grouped_mm_supported(device: torch.device, dtype: torch.dtype) -> bool:
+    """One-time self-verifying probe for native CUDA BF16 `F.grouped_mm` (jagged + empty groups + autograd)."""
+    if device.type != "cuda" or dtype != torch.bfloat16:
+        return False
+    grouped_mm_fn = getattr(F, "grouped_mm", None) or getattr(torch, "_grouped_mm", None)
+    if grouped_mm_fn is None:
+        return False
+    dev_idx = int(device.index) if device.index is not None else int(torch.cuda.current_device())
+    key = (dev_idx, dtype)
+    cached = _GROUPED_MM_SUPPORT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    ok = False
+    try:
+        with _isolated_probe_ctx():
+            counts_list = [0, 3, 0, 13, 15, 0]
+            counts = torch.tensor(counts_list, device=device, dtype=torch.int32)
+            offs = counts.cumsum(0, dtype=torch.int32)
+            m_tot = sum(counts_list)
+            # Deterministic tensors (never mutates CUDA RNG inside checkpointed regions)
+            a = (
+                torch.linspace(-0.5, 0.5, m_tot * 64, device=device, dtype=dtype)
+                .view(m_tot, 64)
+                .detach()
+                .requires_grad_(True)
+            )
+            b = (
+                torch.linspace(-0.3, 0.3, len(counts_list) * 128 * 64, device=device, dtype=dtype)
+                .view(len(counts_list), 128, 64)
+                .detach()
+                .requires_grad_(True)
+            )
+            y = grouped_mm_fn(a, b.transpose(1, 2), offs=offs)
+            ref_parts = []
+            start = 0
+            for e_i, c_i in enumerate(counts_list):
+                if c_i > 0:
+                    ref_parts.append(F.linear(a[start : start + c_i].detach(), b[e_i].detach()))
+                    start += c_i
+            ref = torch.cat(ref_parts, dim=0)
+            # Use contiguous upstream gradient (matches real MoE backward; avoids broadcast [0, 0] stride)
+            g_up = torch.linspace(-0.2, 0.2, y.numel(), device=device, dtype=dtype).view_as(y)
+            (y * g_up).sum().backward()
+            ok = (
+                y.shape == (m_tot, 128)
+                and bool(torch.isfinite(y).all().item())
+                and bool(torch.allclose(y.detach(), ref, atol=5e-2, rtol=5e-2))
+                and a.grad is not None
+                and b.grad is not None
+                and bool(torch.isfinite(a.grad).all().item())
+                and bool(torch.isfinite(b.grad).all().item())
+            )
+    except Exception:
+        ok = False
+    _GROUPED_MM_SUPPORT_CACHE[key] = ok
+    return ok
+
+
+def _moe_swiglu_from_gu(gu: torch.Tensor) -> torch.Tensor:
+    """Pure functional SwiGLU over fused `[gate, up]` output for Triton/Inductor kernel fusion."""
+    g, u = gu.chunk(2, dim=-1)
+    return F.silu(g) * u
 
 
 class FineGrainedMoE(nn.Module):
@@ -62,6 +130,9 @@ class FineGrainedMoE(nn.Module):
             persistent=False,
         )
         self._inference_packed: bool = False
+        self._share_packed_weights: bool = False
+        self._loop_packed_weights: Optional[Tuple[torch.dtype, torch.Tensor, torch.Tensor]] = None
+        self._compiled_swiglu_fn: Optional[Any] = None
 
     @torch.no_grad()
     def prepare_for_inference(self) -> None:
@@ -108,6 +179,28 @@ class FineGrainedMoE(nn.Module):
 
     def _can_use_batched_experts(self) -> bool:
         return self.n_routed_experts >= 4
+
+    def _pack_routed_weights(self, compute_dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Pack routed expert weights into `(w_gu, w_down)` via a single fused cat + stack (zero extra copy)."""
+        cached = self._loop_packed_weights
+        if cached is not None and cached[0] == compute_dtype:
+            return cached[1], cached[2]
+        if (not self.training) and getattr(self, "_inference_packed", False) and hasattr(self, "_w_gate"):
+            w_gu = torch.cat([self._w_gate, self._w_up], dim=1)
+            w_down = self._w_down
+        else:
+            w_gu = torch.cat(
+                [w for e in self.routed_experts for w in (e.gate_proj.weight, e.up_proj.weight)],
+                dim=0,
+            ).view(self.n_routed_experts, 2 * self.d_ff_expert, self.d_model)
+            w_down = torch.stack([e.down_proj.weight for e in self.routed_experts], dim=0)
+        if w_gu.dtype != compute_dtype:
+            w_gu = w_gu.to(compute_dtype)
+        if w_down.dtype != compute_dtype:
+            w_down = w_down.to(compute_dtype)
+        if self._share_packed_weights:
+            self._loop_packed_weights = (compute_dtype, w_gu, w_down)
+        return w_gu, w_down
 
     @torch.compiler.disable
     def _dispatch_routed_loop(
@@ -161,7 +254,7 @@ class FineGrainedMoE(nn.Module):
 
         compute_dtype = (
             torch.get_autocast_dtype("cuda")
-            if (x_flat.is_cuda and torch.is_autocast_enabled())
+            if (x_flat.is_cuda and torch.is_autocast_enabled("cuda"))
             else sorted_x.dtype
         )
 
@@ -176,27 +269,86 @@ class FineGrainedMoE(nn.Module):
         )
         padded[sorted_exp_idx, pos] = sorted_x.to(compute_dtype)
 
-        if (not self.training) and getattr(self, "_inference_packed", False) and hasattr(self, "_w_gate"):
-            w_gate = self._w_gate
-            w_up = self._w_up
-            w_down = self._w_down
-        else:
-            w_gate = torch.stack([e.gate_proj.weight for e in self.routed_experts], dim=0)
-            w_up = torch.stack([e.up_proj.weight for e in self.routed_experts], dim=0)
-            w_down = torch.stack([e.down_proj.weight for e in self.routed_experts], dim=0)
-
-        w_gu = torch.cat([w_gate, w_up], dim=1).to(compute_dtype)
-        w_down_c = w_down.to(compute_dtype)
+        w_gu, w_down_c = self._pack_routed_weights(compute_dtype)
 
         gu = torch.bmm(padded, w_gu.transpose(1, 2))
-        g, u = gu.chunk(2, dim=-1)
-        act = F.silu(g) * u
+        if self._compiled_swiglu_fn is not None and x_flat.is_cuda:
+            act = self._compiled_swiglu_fn(gu)
+        else:
+            g, u = gu.chunk(2, dim=-1)
+            act = F.silu(g) * u
         y_pad = torch.bmm(act, w_down_c.transpose(1, 2))
 
         y_sorted = (y_pad[sorted_exp_idx, pos] * sorted_weights.to(y_pad.dtype)).to(x_flat.dtype)
         routed_out = torch.zeros_like(x_flat)
         routed_out.index_add_(0, sorted_tok_idx, y_sorted)
         return routed_out
+
+    @torch.compiler.disable
+    def _dispatch_routed_grouped_mm(
+        self,
+        sorted_x: torch.Tensor,
+        sorted_tok_idx: torch.Tensor,
+        sorted_weights: torch.Tensor,
+        counts_all: torch.Tensor,
+        x_flat: torch.Tensor,
+        compute_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """
+        Zero-padding, zero-sync native grouped-GEMM MoE dispatch via `F.grouped_mm`:
+        eliminates BMM zero-padding FLOPs/VRAM, eliminates `max_c.item()` GPU->CPU syncs,
+        and never falls back to sequential Python loops under expert load imbalance.
+        """
+        if sorted_x.shape[0] == 0:
+            return torch.zeros_like(x_flat)
+
+        grouped_mm_fn = getattr(F, "grouped_mm", None) or getattr(torch, "_grouped_mm")
+        offs = counts_all.cumsum(0, dtype=torch.int32)
+        sorted_x_c = sorted_x.to(compute_dtype).contiguous()
+
+        w_gu, w_down_c = self._pack_routed_weights(compute_dtype)
+
+        gu = grouped_mm_fn(sorted_x_c, w_gu.transpose(1, 2), offs=offs)
+        if self._compiled_swiglu_fn is not None and x_flat.is_cuda:
+            act = self._compiled_swiglu_fn(gu).contiguous()
+        else:
+            g, u = gu.chunk(2, dim=-1)
+            act = (F.silu(g) * u).contiguous()
+        y_raw = grouped_mm_fn(act, w_down_c.transpose(1, 2), offs=offs)
+
+        y_sorted = (y_raw * sorted_weights.to(y_raw.dtype)).to(x_flat.dtype)
+        routed_out = torch.zeros_like(x_flat)
+        routed_out.index_add_(0, sorted_tok_idx, y_sorted)
+        return routed_out
+
+    @torch.compiler.disable
+    def _dispatch_routed_cuda(
+        self,
+        sorted_x: torch.Tensor,
+        flat_exp_idx: torch.Tensor,
+        order: torch.Tensor,
+        sorted_tok_idx: torch.Tensor,
+        sorted_weights: torch.Tensor,
+        counts_all: torch.Tensor,
+        x_flat: torch.Tensor,
+    ) -> torch.Tensor:
+        compute_dtype = (
+            torch.get_autocast_dtype("cuda")
+            if torch.is_autocast_enabled("cuda")
+            else sorted_x.dtype
+        )
+        if (
+            self.d_model % 16 == 0
+            and self.d_ff_expert % 16 == 0
+            and _is_grouped_mm_supported(x_flat.device, compute_dtype)
+        ):
+            return self._dispatch_routed_grouped_mm(
+                sorted_x, sorted_tok_idx, sorted_weights, counts_all, x_flat, compute_dtype
+            )
+        sorted_exp_idx = flat_exp_idx[order]
+        return self._dispatch_routed_bmm(
+            sorted_x, sorted_exp_idx, sorted_tok_idx, sorted_weights, counts_all, x_flat
+        )
 
     def _dispatch_routed_sparse(
         self,
@@ -205,7 +357,7 @@ class FineGrainedMoE(nn.Module):
         weights: torch.Tensor,
         counts_all: torch.Tensor,
     ) -> torch.Tensor:
-        """Sparse Top-K expert dispatch (fused batched BMM on CUDA when balanced, else sparse loop)."""
+        """Sparse Top-K expert dispatch (native grouped GEMM / batched BMM on CUDA, else sparse loop)."""
         flat_exp_idx = topk_idx.reshape(-1)
         flat_weights = weights.reshape(-1).to(x_flat.dtype)
 
@@ -215,9 +367,8 @@ class FineGrainedMoE(nn.Module):
         sorted_x = x_flat[sorted_tok_idx]
 
         if x_flat.is_cuda and sorted_x.shape[0] >= 256 and self._can_use_batched_experts():
-            sorted_exp_idx = flat_exp_idx[order]
-            return self._dispatch_routed_bmm(
-                sorted_x, sorted_exp_idx, sorted_tok_idx, sorted_weights, counts_all, x_flat
+            return self._dispatch_routed_cuda(
+                sorted_x, flat_exp_idx, order, sorted_tok_idx, sorted_weights, counts_all, x_flat
             )
 
         return self._dispatch_routed_loop(

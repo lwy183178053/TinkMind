@@ -387,6 +387,7 @@ class CursorDataLoader:
         epoch: int = 0,
         cursor: int = 0,
         shuffle: bool = True,
+        pin_memory: bool = False,
     ) -> None:
         self.dataset = dataset
         self.batch_size = int(batch_size)
@@ -395,6 +396,7 @@ class CursorDataLoader:
         self.epoch = int(epoch)
         self.cursor = int(cursor)
         self.shuffle = bool(shuffle)
+        self.pin_memory = bool(pin_memory)
         self._iter: Optional[Iterator[Dict[str, Any]]] = None
         self._build_epoch_loader()
 
@@ -422,6 +424,7 @@ class CursorDataLoader:
             num_workers=0,
             collate_fn=self.collate_fn,
             drop_last=False,
+            pin_memory=self.pin_memory,
         )
         self._iter = iter(loader)
 

@@ -10,78 +10,15 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from safetensors.torch import save_file, save_model
+from safetensors.torch import save_file
 
-from myllm.config import AppConfig, DataConfig, ModelConfig, ServeConfig, TrainConfig
-from myllm.data.tokenizer import BilingualTokenizer, train_bilingual_tokenizer
+from myllm.config import AppConfig
 from myllm.model.architecture import MyLLMLoopMoE
 from myllm.model.layers import RotaryEmbedding
 from myllm.serve.model_manager import ModelManager, _ensure_fp32_moe_biases
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 STAGE4_FINAL_DIR = PROJECT_ROOT / "checkpoints" / "stage4" / "final"
-
-
-def _make_model_cfg(
-    *,
-    use_gated_attn: bool = False,
-    n_loops: int = 4,
-    active_loops: Optional[int] = None,
-    engram_conv_kernel: int = 4,
-    use_engram: bool = True,
-    use_moe: bool = True,
-    loop_kv_mode: str = "reuse_loop0",
-    n_prelude: int = 2,
-    n_coda: int = 2,
-    n_core_layers: int = 2,
-    n_shared_experts: int = 1,
-    d_ff_shared_expert: Optional[int] = None,
-    residual_mode: str = "attnres",
-    vocab_size: int = 256,
-    max_seq_len: int = 64,
-    yarn_factor: float = 1.0,
-) -> ModelConfig:
-    return ModelConfig(
-        model_name="LoopMind-Test",
-        vocab_size=vocab_size,
-        d_model=64,
-        max_seq_len=max_seq_len,
-        n_q_heads=4,
-        n_kv_heads=2,
-        head_dim=16,
-        use_qk_norm=True,
-        use_gated_attn=use_gated_attn,
-        rope_theta=50000.0,
-        yarn_factor=yarn_factor,
-        yarn_original_max_position_embeddings=32,
-        n_prelude=n_prelude,
-        n_coda=n_coda,
-        n_core_layers=n_core_layers,
-        n_loops=n_loops,
-        active_loops=active_loops,
-        early_exit_threshold=0.6,
-        loop_kv_mode=loop_kv_mode,
-        d_ff_dense=96,
-        n_shared_experts=n_shared_experts,
-        d_ff_shared_expert=d_ff_shared_expert,
-        n_routed_experts=6,
-        top_k=2,
-        d_ff_expert=48,
-        engram_buckets=128,
-        engram_dim=16,
-        engram_conv_kernel=engram_conv_kernel,
-        use_engram=use_engram,
-        use_moe=use_moe,
-        use_early_exit=True,
-        use_memory_guided_halting=use_engram,
-        mgah_fast_prior=[0.65, 0.23, 0.08, 0.04][:n_loops],
-        mgah_deep_prior=[0.15, 0.20, 0.30, 0.35][:n_loops],
-        loop_independent_norm=True,
-        loop_independent_router=True,
-        loop_gated_update=True,
-        residual_mode=residual_mode,
-        grad_checkpoint=False,
-    )
 
 
 def _clone_reference_model(cfg: ModelConfig, seed: int = 123) -> MyLLMLoopMoE:
@@ -191,8 +128,9 @@ def _run_prefill_and_decode(
 def test_prepare_for_inference_numerical_parity_all_geometries(
     case_name: str,
     cfg_kwargs: Dict[str, Any],
+    make_tiny_model_config,
 ) -> None:
-    cfg = _make_model_cfg(**cfg_kwargs)
+    cfg = make_tiny_model_config(preset="infer", **cfg_kwargs)
     ref_model = _clone_reference_model(cfg, seed=100 + len(case_name))
     opt_model = copy.deepcopy(ref_model).eval()
     opt_model.prepare_for_inference(enable_cuda_graph=False)
@@ -225,9 +163,9 @@ def test_prepare_for_inference_numerical_parity_all_geometries(
     torch.testing.assert_close(opt_nc_l[0], ref_nc_l[0], atol=1e-5, rtol=1e-4)
 
 
-def test_interleaved_and_branched_kv_cache_parity() -> None:
+def test_interleaved_and_branched_kv_cache_parity(make_tiny_model_config) -> None:
     """Interleaved and branched kv_cache histories must stay isolated under static KV workspace."""
-    cfg = _make_model_cfg(use_gated_attn=True, n_loops=4, active_loops=3, engram_conv_kernel=4)
+    cfg = make_tiny_model_config(preset="infer", use_gated_attn=True, n_loops=4, active_loops=3, engram_conv_kernel=4)
     ref_model = _clone_reference_model(cfg, seed=202)
     opt_model = copy.deepcopy(ref_model).eval()
     opt_model.prepare_for_inference(enable_cuda_graph=False)
@@ -279,8 +217,8 @@ def test_interleaved_and_branched_kv_cache_parity() -> None:
         torch.testing.assert_close(o_step["logits"], r_step["logits"], atol=1e-5, rtol=1e-4)
 
 
-def test_finegrained_moe_zero_duplication_and_metadata_preservation() -> None:
-    cfg = _make_model_cfg(use_moe=True, n_core_layers=2, n_loops=4)
+def test_finegrained_moe_zero_duplication_and_metadata_preservation(make_tiny_model_config) -> None:
+    cfg = make_tiny_model_config(preset="infer", use_moe=True, n_core_layers=2, n_loops=4)
     model = MyLLMLoopMoE(cfg).eval()
 
     params_before = sum(p.numel() for p in model.parameters())
@@ -325,14 +263,14 @@ def test_finegrained_moe_zero_duplication_and_metadata_preservation() -> None:
         torch.testing.assert_close(out_after, out_before, atol=1e-5, rtol=1e-4)
 
     # Also verify prepare_for_inference() safely guards use_moe=False models
-    dense_cfg = _make_model_cfg(use_moe=False, n_core_layers=1, n_loops=2)
+    dense_cfg = make_tiny_model_config(preset="infer", use_moe=False, n_core_layers=1, n_loops=2)
     dense_model = MyLLMLoopMoE(dense_cfg).eval()
     dense_model.prepare_for_inference(enable_cuda_graph=False)
     assert dense_model._inference_prepared is True
 
 
-def test_meta_to_empty_reset_cache_and_non_persistent_buffers() -> None:
-    cfg = _make_model_cfg(yarn_factor=2.0, max_seq_len=64, use_engram=True, use_moe=True)
+def test_meta_to_empty_reset_cache_and_non_persistent_buffers(make_tiny_model_config) -> None:
+    cfg = make_tiny_model_config(preset="infer", yarn_factor=2.0, max_seq_len=64, use_engram=True, use_moe=True)
     ref_rope = RotaryEmbedding(
         dim=cfg.head_dim,
         max_position_embeddings=cfg.max_seq_len,
@@ -376,101 +314,78 @@ def test_meta_to_empty_reset_cache_and_non_persistent_buffers() -> None:
 
 def _build_synthetic_full_ckpt_fixture(
     tmp_path: Path,
+    make_tiny_app_config,
+    make_synthetic_tokenizer,
+    create_synthetic_stage_checkpoint,
     *,
     tie_word_embeddings: bool = True,
     dedup_tied_key: Optional[str] = None,
     save_dtype: torch.dtype = torch.float32,
 ) -> Dict[str, Any]:
-    cfg = AppConfig(
-        model=ModelConfig(
+    cfg = make_tiny_app_config(
+        tmp_path,
+        model_overrides=dict(
             model_name="LoopMind-FastLoadTest",
             vocab_size=512,
-            d_model=64,
-            max_seq_len=64,
-            n_q_heads=4,
-            n_kv_heads=2,
-            head_dim=16,
             n_prelude=1,
             n_coda=1,
             n_core_layers=1,
             n_loops=3,
-            d_ff_dense=128,
-            n_shared_experts=1,
-            d_ff_shared_expert=64,
             n_routed_experts=4,
-            top_k=2,
-            d_ff_expert=64,
+            d_ff_shared_expert=64,
             engram_buckets=128,
-            engram_dim=16,
-            engram_conv_kernel=4,
             tie_word_embeddings=tie_word_embeddings,
-            grad_checkpoint=False,
         ),
-        data=DataConfig(
-            tokenizer_dir=str(tmp_path / "tokenizer"),
-            vocab_size=512,
-            max_seq_len=64,
-        ),
-        train=TrainConfig(
-            checkpoints_dir=str(tmp_path / "checkpoints"),
-            logs_dir=str(tmp_path / "logs"),
-        ),
-        serve=ServeConfig(default_device="cpu", default_max_new_tokens=8),
+        serve_overrides=dict(default_device="cpu", default_max_new_tokens=8),
     )
-    corpus = [
-        "Hello world! LoopMind fast loading parity test. 你好世界！",
-        "Testing full-parameter safetensors loading and tied embeddings deduplication.",
-    ] * 15
-    train_bilingual_tokenizer(corpus, vocab_size=512, min_frequency=1, save_dir=Path(cfg.data.tokenizer_dir))
-
-    torch.manual_seed(301)
-    base_model = MyLLMLoopMoE(cfg.model).to(dtype=save_dtype)
-    _ensure_fp32_moe_biases(base_model)
-    with torch.no_grad():
-        base_model.core.layers[0].moe.load_bias.fill_(0.25)
-        base_model.mgah_score_mean.fill_(0.31)
-        base_model.mgah_score_var.fill_(0.09)
-        base_model.mgah_ema_initialized.fill_(1.0)
-
-    s1_dir = Path(cfg.train.checkpoints_dir) / "stage1" / "final"
-    s1_dir.mkdir(parents=True, exist_ok=True)
-    if dedup_tied_key is not None:
-        sd = {k: v.detach().cpu().contiguous() for k, v in base_model.state_dict().items()}
-        sd.pop(dedup_tied_key, None)
-        save_file(sd, str(s1_dir / "model.safetensors"))
-    else:
-        save_model(base_model, str(s1_dir / "model.safetensors"))
-
-    torch.save(
-        {"core.layers.0.moe.load_bias": base_model.core.layers[0].moe.load_bias.clone()},
-        str(s1_dir / "moe_biases.pt"),
+    make_synthetic_tokenizer(
+        Path(cfg.data.tokenizer_dir),
+        vocab_size=512,
+        corpus=[
+            "Hello world! LoopMind fast loading parity test. 你好世界！",
+            "Testing full-parameter safetensors loading and tied embeddings deduplication.",
+        ] * 15,
     )
-    (s1_dir / "trainer_state.json").write_text(
-        json.dumps({"stage": "stage1", "global_step": 10, "config": cfg.to_dict()}),
-        encoding="utf-8",
+    s1_dir, base_model = create_synthetic_stage_checkpoint(
+        Path(cfg.train.checkpoints_dir) / "stage1" / "final",
+        cfg,
+        stage="stage1",
+        global_step=10,
+        dtype=save_dtype,
+        seed=301,
+        moe_load_bias_fill=0.25,
+        mgah_stats=(0.31, 0.09, 1.0),
+        dedup_tied_key=dedup_tied_key,
     )
-
-    s2_dir = Path(cfg.train.checkpoints_dir) / "stage2" / "final"
-    s2_dir.mkdir(parents=True, exist_ok=True)
     sft_model = copy.deepcopy(base_model)
-    with torch.no_grad():
-        sft_model.core.layers[0].moe.load_bias.fill_(0.625)
-    save_model(sft_model, str(s2_dir / "model.safetensors"))
-    torch.save(
-        {"core.layers.0.moe.load_bias": sft_model.core.layers[0].moe.load_bias.clone()},
-        str(s2_dir / "moe_biases.pt"),
+    s2_dir, _ = create_synthetic_stage_checkpoint(
+        Path(cfg.train.checkpoints_dir) / "stage2" / "final",
+        cfg,
+        stage="stage2",
+        global_step=20,
+        dtype=save_dtype,
+        moe_load_bias_fill=0.625,
+        model=sft_model,
     )
-    (s2_dir / "trainer_state.json").write_text(
-        json.dumps({"stage": "stage2", "global_step": 20, "config": cfg.to_dict()}),
-        encoding="utf-8",
-    )
-
     return {"cfg": cfg, "s1_dir": s1_dir, "s2_dir": s2_dir}
 
 
 @pytest.mark.parametrize("dedup_key", ["tok_embeddings.weight", "lm_head.weight"])
-def test_tie_word_embeddings_dedup_safetensors_strict_load(tmp_path: Path, dedup_key: str) -> None:
-    fx = _build_synthetic_full_ckpt_fixture(tmp_path, tie_word_embeddings=True, dedup_tied_key=dedup_key)
+def test_tie_word_embeddings_dedup_safetensors_strict_load(
+    tmp_path: Path,
+    dedup_key: str,
+    make_tiny_app_config,
+    make_synthetic_tokenizer,
+    create_synthetic_stage_checkpoint,
+) -> None:
+    fx = _build_synthetic_full_ckpt_fixture(
+        tmp_path,
+        make_tiny_app_config,
+        make_synthetic_tokenizer,
+        create_synthetic_stage_checkpoint,
+        tie_word_embeddings=True,
+        dedup_tied_key=dedup_key,
+    )
     mm = ModelManager(fx["cfg"])
     info = mm.load_model(fx["s1_dir"], device="cpu")
     try:
@@ -483,8 +398,18 @@ def test_tie_word_embeddings_dedup_safetensors_strict_load(tmp_path: Path, dedup
         mm.unload_model()
 
 
-def test_full_parameter_checkpoint_load_and_fp32_buffer_preservation(tmp_path: Path) -> None:
-    fx = _build_synthetic_full_ckpt_fixture(tmp_path / "std")
+def test_full_parameter_checkpoint_load_and_fp32_buffer_preservation(
+    tmp_path: Path,
+    make_tiny_app_config,
+    make_synthetic_tokenizer,
+    create_synthetic_stage_checkpoint,
+) -> None:
+    fx = _build_synthetic_full_ckpt_fixture(
+        tmp_path / "std",
+        make_tiny_app_config,
+        make_synthetic_tokenizer,
+        create_synthetic_stage_checkpoint,
+    )
     mm = ModelManager(fx["cfg"])
     info = mm.load_model(fx["s2_dir"], device="cpu")
     try:
@@ -502,7 +427,11 @@ def test_full_parameter_checkpoint_load_and_fp32_buffer_preservation(tmp_path: P
         mm.unload_model()
 
 
-def test_stream_generate_vs_generate_utf8_and_stop_sequence_parity(tmp_path: Path) -> None:
+def test_stream_generate_vs_generate_utf8_and_stop_sequence_parity(
+    tmp_path: Path,
+    make_tiny_app_config,
+    make_synthetic_tokenizer,
+) -> None:
     # Build a ByteLevel BPE tokenizer where multi-byte emojis / CJK characters split into >=2 byte tokens
     corpus = [
         "Hello world! 你好世界！🚀🎉✨🔥 <STOP_NOW> end.",
@@ -510,11 +439,10 @@ def test_stream_generate_vs_generate_utf8_and_stop_sequence_parity(tmp_path: Pat
     ]
     tok_dir = tmp_path / "utf8_tok"
     # Small vocab_size forces multi-byte UTF-8 emojis/CJK to split across single-byte BPE tokens
-    tok = train_bilingual_tokenizer(
-        corpus,
+    tok = make_synthetic_tokenizer(
+        tok_dir,
         vocab_size=300,
-        min_frequency=1,
-        save_dir=tok_dir,
+        corpus=corpus,
         include_reserved_specials=False,
     )
 
@@ -526,10 +454,21 @@ def test_stream_generate_vs_generate_utf8_and_stop_sequence_parity(tmp_path: Pat
     )
     assert has_split_utf8, "Expected multi-byte UTF-8 characters to split across ByteLevel BPE tokens"
 
-    cfg = AppConfig(
-        model=_make_model_cfg(vocab_size=tok.vocab_size, n_loops=2, n_core_layers=1),
-        data=DataConfig(tokenizer_dir=str(tok_dir), vocab_size=tok.vocab_size, max_seq_len=128),
-        serve=ServeConfig(default_device="cpu", default_max_new_tokens=128),
+    cfg = make_tiny_app_config(
+        tmp_path,
+        model_overrides=dict(
+            model_name="LoopMind-Test",
+            vocab_size=tok.vocab_size,
+            n_loops=2,
+            n_core_layers=1,
+            n_prelude=2,
+            n_coda=2,
+            d_ff_dense=96,
+            n_routed_experts=6,
+            d_ff_expert=48,
+        ),
+        data_overrides=dict(tokenizer_dir=str(tok_dir), vocab_size=tok.vocab_size, max_seq_len=128),
+        serve_overrides=dict(default_device="cpu", default_max_new_tokens=128),
     )
     mm = ModelManager(cfg)
     mm.tokenizer = tok
@@ -646,9 +585,10 @@ def test_sample_next_token_top_k_and_edge_fallbacks() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for CUDA Graph decode tests")
-def test_cuda_graph_dynamic_thresholds_bucket_growth_and_eager_fallback() -> None:
+def test_cuda_graph_dynamic_thresholds_bucket_growth_and_eager_fallback(make_tiny_model_config) -> None:
     device = torch.device("cuda")
-    cfg = _make_model_cfg(
+    cfg = make_tiny_model_config(
+        preset="infer",
         use_gated_attn=True,
         n_loops=4,
         active_loops=3,
@@ -796,9 +736,20 @@ def test_stage4_final_load_chat_stream_and_unload_vram() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for BF16 FP32-buffer precision check")
-def test_cuda_bf16_full_load_preserves_exact_fp32_buffers(tmp_path: Path) -> None:
+def test_cuda_bf16_full_load_preserves_exact_fp32_buffers(
+    tmp_path: Path,
+    make_tiny_app_config,
+    make_synthetic_tokenizer,
+    create_synthetic_stage_checkpoint,
+) -> None:
     """Loading a BF16 full-parameter checkpoint on CUDA must preserve exact FP32 load_bias and mgah_* buffers."""
-    fx = _build_synthetic_full_ckpt_fixture(tmp_path / "bf16_fp32", save_dtype=torch.bfloat16)
+    fx = _build_synthetic_full_ckpt_fixture(
+        tmp_path / "bf16_fp32",
+        make_tiny_app_config,
+        make_synthetic_tokenizer,
+        create_synthetic_stage_checkpoint,
+        save_dtype=torch.bfloat16,
+    )
 
     from safetensors.torch import load_file as st_load_file
 
@@ -838,10 +789,10 @@ def test_cuda_bf16_full_load_preserves_exact_fp32_buffers(tmp_path: Path) -> Non
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for CUDA Graph VRAM leak regression check")
-def test_cuda_graph_repeated_capture_and_clear_no_vram_leak() -> None:
+def test_cuda_graph_repeated_capture_and_clear_no_vram_leak(make_tiny_model_config) -> None:
     """Repeated CUDA Graph bucket capture + clear cycles must not leak cuBLAS stream workspace VRAM."""
     device = torch.device("cuda")
-    cfg = _make_model_cfg(use_gated_attn=True, n_loops=4, engram_conv_kernel=4, max_seq_len=256)
+    cfg = make_tiny_model_config(preset="infer", use_gated_attn=True, n_loops=4, engram_conv_kernel=4, max_seq_len=256)
 
     def _run_one_cycle() -> float:
         m = _clone_reference_model(cfg, seed=808).to(device=device, dtype=torch.bfloat16)
@@ -872,10 +823,16 @@ def test_cuda_graph_repeated_capture_and_clear_no_vram_leak() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for interleaved CUDA Graph & cancel test")
-def test_cuda_graph_interleaved_caches_and_stream_cancel_lock_release(tmp_path: Path) -> None:
+def test_cuda_graph_interleaved_caches_and_stream_cancel_lock_release(
+    tmp_path: Path,
+    make_tiny_model_config,
+    make_tiny_app_config,
+    make_synthetic_tokenizer,
+    create_synthetic_stage_checkpoint,
+) -> None:
     """Interleaved/branched CUDA Graph sessions stay exact, and stream_generate cancel_event releases _lock cleanly."""
     device = torch.device("cuda")
-    cfg = _make_model_cfg(use_gated_attn=True, n_loops=4, active_loops=3, max_seq_len=512)
+    cfg = make_tiny_model_config(preset="infer", use_gated_attn=True, n_loops=4, active_loops=3, max_seq_len=512)
     ref_model = _clone_reference_model(cfg, seed=901).to(device=device, dtype=torch.bfloat16)
     _ensure_fp32_moe_biases(ref_model)
     opt_model = copy.deepcopy(ref_model).eval()
@@ -911,7 +868,12 @@ def test_cuda_graph_interleaved_caches_and_stream_cancel_lock_release(tmp_path: 
         torch.cuda.empty_cache()
 
     # Verify stream_generate cancel_event releases ModelManager._lock and preserves deterministic state
-    fx = _build_synthetic_full_ckpt_fixture(tmp_path / "cancel_fx")
+    fx = _build_synthetic_full_ckpt_fixture(
+        tmp_path / "cancel_fx",
+        make_tiny_app_config,
+        make_synthetic_tokenizer,
+        create_synthetic_stage_checkpoint,
+    )
     mm = ModelManager(fx["cfg"])
     mm.load_model(fx["s1_dir"], device="cuda")
     try:
