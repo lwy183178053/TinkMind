@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" width="1200" height="480" role="img" aria-labelledby="pipe-title pipe-desc">
-  <title id="pipe-title">LoopMind-1.3B 4-Stage Pure Full-Parameter Training Pipeline (Zero LoRA/PEFT)</title>
+  <title id="pipe-title">TinkMind-1.3B 4-Stage Pure Full-Parameter Training Pipeline (Zero LoRA/PEFT)</title>
   <desc id="pipe-desc">Four-stage full-parameter pipeline: Stage 1A (0->10B, 4K, active_loops=1, 38,150 steps), Stage 1B (10->18B, 4K, 3-loop+MGAH, stable_end@68,647), Stage 1C (18->22B, 64K WSD ->83,920), Stage 2 Full SFT (16K, 160,471 train, 93.98% real CoT), Stage 3 Full GRPO/RLVR (32,652 train, Math+Python+Tools), Stage 4 Full DPO/SimPO (4K, 47,576 train) to WebUI/OpenAI API/HF Export.</desc>
   <defs>
     <linearGradient id="bg-card" x1="0%" y1="0%" x2="100%" y2="100%">

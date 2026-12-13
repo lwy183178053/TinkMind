@@ -1,4 +1,4 @@
-"""Dedicated local-to-HuggingFace Xet dataset uploader & verifier for LoopMind-1.3B (49,152 vocab).
+"""Dedicated local-to-HuggingFace Xet dataset uploader & verifier for TinkMind-1.3B (49,152 vocab).
 
 Designed around sustained home HF Xet bandwidth (~3.0 MB/s = ~10.8 GB/hr) and compact
 `runs_u32` buckets (~4.08 GB per 2B-token bucket = ~22 min upload).
@@ -36,8 +36,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-DEFAULT_DATASET_REPO = "applewen/loopmind-datasets"
-NO_README_REPO_ID = "applewen/loopmind-datasets"
+DEFAULT_DATASET_REPO = "applewen/tinkmind-datasets"
+NO_README_REPO_ID = "applewen/tinkmind-datasets"
 ESTIMATED_UPLOAD_MB_PER_SEC = 3.0  # ~10.8 GB/hr sustained home Xet bandwidth
 
 
@@ -360,7 +360,7 @@ def verify_remote_manifest(manifest_path: Path, repo_id: str, token: Optional[st
         if item_path is not None and item_size is not None:
             remote_sizes[item_path] = int(item_size)
 
-    if repo_id.lower().endswith("loopmind-datasets") or repo_id == NO_README_REPO_ID:
+    if repo_id.lower().endswith("tinkmind-datasets") or repo_id == NO_README_REPO_ID:
         offending_remote = sorted(p for p in remote_sizes if _is_readme_path(p))
         if offending_remote:
             raise RuntimeError(
@@ -547,7 +547,7 @@ def run_push_pipeline(
             repo_type="dataset",
             folder_path=str(root / "tokenizer"),
             path_in_repo="tokenizer",
-            commit_message="Upload LoopMind-1.3B 49,152 tokenizer",
+            commit_message="Upload TinkMind-1.3B 49,152 tokenizer",
         )
 
     stage_root = root / "_upload_stage"
@@ -581,7 +581,7 @@ def run_push_pipeline(
                 repo_type="dataset",
                 folder_path=str(upload_src),
                 path_in_repo=f"buckets/{bdir.name}",
-                commit_message=f"Upload LoopMind-1.3B pretrain {bdir.name} ({binfo['doc_ids_format']})",
+                commit_message=f"Upload TinkMind-1.3B pretrain {bdir.name} ({binfo['doc_ids_format']})",
             )
     finally:
         if stage_root.exists():
@@ -619,7 +619,7 @@ def run_push_pipeline(
     )
 
     # Hard post-upload verification: zero readme* files allowed
-    if target_repo.lower().endswith("loopmind-datasets") or target_repo == NO_README_REPO_ID:
+    if target_repo.lower().endswith("tinkmind-datasets") or target_repo == NO_README_REPO_ID:
         verify_no_remote_readme(api, target_repo)
 
     elapsed = time.perf_counter() - t0
@@ -638,7 +638,7 @@ def run_push_pipeline(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Push & verify LoopMind-1.3B datasets on HuggingFace Xet")
+    parser = argparse.ArgumentParser(description="Push & verify TinkMind-1.3B datasets on HuggingFace Xet")
     parser.add_argument("--data-root", type=str, default="data", help="Local dataset root directory")
     parser.add_argument(
         "--repo-id",

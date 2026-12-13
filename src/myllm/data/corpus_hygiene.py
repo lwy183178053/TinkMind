@@ -1,4 +1,4 @@
-"""LoopMind Corpus Hygiene, Language Purity, Refusal/Self-Cognition Filter & Bloom Deduplicator.
+"""TinkMind Corpus Hygiene, Language Purity, Refusal/Self-Cognition Filter & Bloom Deduplicator.
 
 Shared by local ingestion (`scripts/ingest_corpus.py`), posttrain migration/cleaning,
 22B lossless bucket decoding, and the 100B multi-channel ModelScope corpus factory.
@@ -300,7 +300,7 @@ _RE_GENERIC_SELF_COGNITION = re.compile(
 def has_other_llm_identity(
     text: str,
     *,
-    allow_loopmind_anchor: bool = False,
+    allow_tinkmind_anchor: bool = False,
 ) -> Tuple[bool, str]:
     """Return (True, matched_snippet) if text contains other-LLM identity or unrelated AI self-cognition."""
     if not text:
@@ -310,7 +310,7 @@ def has_other_llm_identity(
     m = _RE_OTHER_LLM_IDENTITY.search(text)
     if m:
         return True, m.group(0)[:80]
-    if not allow_loopmind_anchor:
+    if not allow_tinkmind_anchor:
         m2 = _RE_GENERIC_SELF_COGNITION.search(text)
         if m2:
             return True, m2.group(0)[:80]
@@ -355,7 +355,7 @@ def is_clean_pretrain_document(
     if bad_ref:
         return False, "refusal_slop"
 
-    bad_id, _ = has_other_llm_identity(sample, allow_loopmind_anchor=False)
+    bad_id, _ = has_other_llm_identity(sample, allow_tinkmind_anchor=False)
     if bad_id:
         return False, "other_llm_identity"
 
@@ -420,7 +420,7 @@ def is_clean_posttrain_record(
         bad_ref, _ = has_refusal_slop(asst_txt)
         if bad_ref:
             return False, "refusal_slop"
-        bad_id, _ = has_other_llm_identity(asst_txt, allow_loopmind_anchor=is_lm_anchor)
+        bad_id, _ = has_other_llm_identity(asst_txt, allow_tinkmind_anchor=is_lm_anchor)
         if bad_id:
             return False, "other_llm_identity"
         if has_legacy_v2_reference(full_txt):
@@ -445,10 +445,10 @@ def is_clean_posttrain_record(
         bad_ref, _ = has_refusal_slop(chosen)
         if bad_ref:
             return False, "refusal_slop_chosen"
-        bad_id_c, _ = has_other_llm_identity(chosen, allow_loopmind_anchor=is_lm_anchor)
+        bad_id_c, _ = has_other_llm_identity(chosen, allow_tinkmind_anchor=is_lm_anchor)
         if bad_id_c:
             return False, "other_llm_identity_chosen"
-        bad_id_r, _ = has_other_llm_identity(rejected, allow_loopmind_anchor=True)
+        bad_id_r, _ = has_other_llm_identity(rejected, allow_tinkmind_anchor=True)
         if bad_id_r:
             return False, "other_llm_identity_rejected"
         if has_legacy_v2_reference(full_txt):
@@ -468,7 +468,7 @@ def is_clean_posttrain_record(
         bad_ref, _ = has_refusal_slop(full_txt)
         if bad_ref:
             return False, "refusal_slop"
-        bad_id, _ = has_other_llm_identity(full_txt, allow_loopmind_anchor=False)
+        bad_id, _ = has_other_llm_identity(full_txt, allow_tinkmind_anchor=False)
         if bad_id:
             return False, "other_llm_identity"
         return True, "ok"

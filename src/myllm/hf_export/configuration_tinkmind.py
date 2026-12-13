@@ -1,4 +1,4 @@
-"""HuggingFace PretrainedConfig for LoopMind (灵环) Loop-Recurrent MoE + Mini-Engram."""
+"""HuggingFace PretrainedConfig for TinkMind Loop-Recurrent MoE + Mini-Engram."""
 
 from __future__ import annotations
 
@@ -7,14 +7,14 @@ from typing import List, Optional
 from transformers.configuration_utils import PretrainedConfig
 
 
-class LoopMindConfig(PretrainedConfig):
+class TinkMindConfig(PretrainedConfig):
     """
-    Configuration class for LoopMind (`AutoConfig.from_pretrained(..., trust_remote_code=True)`).
+    Configuration class for TinkMind (`AutoConfig.from_pretrained(..., trust_remote_code=True)`).
 
     100% self-contained with zero dependency on the training repository.
     """
 
-    model_type = "loopmind"
+    model_type = "tinkmind"
     keys_to_ignore_at_inference = ["past_key_values"]
 
     def __init__(

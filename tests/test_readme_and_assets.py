@@ -10,12 +10,20 @@ import pytest
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 EXPECTED_SVGS: Tuple[str, ...] = (
-    "assets/loopmind_banner.svg",
-    "assets/loopmind_architecture.svg",
-    "assets/loopmind_detailed_blocks.svg",
-    "assets/loopmind_mgah_thinking.svg",
-    "assets/loopmind_pipeline.svg",
-    "assets/loopmind_vram_params.svg",
+    "assets/tinkmind_banner.svg",
+    "assets/tinkmind_architecture.svg",
+    "assets/tinkmind_detailed_blocks.svg",
+    "assets/tinkmind_mgah_thinking.svg",
+    "assets/tinkmind_pipeline.svg",
+    "assets/tinkmind_vram_params.svg",
+)
+
+BRAND_LOGO_SVGS: Tuple[str, ...] = (
+    "assets/tinkmind_logo_light.svg",
+    "assets/tinkmind_logo_dark.svg",
+    "assets/tinkmind_icon.svg",
+    "assets/tinkmind_favicon.svg",
+    "web/tinkmind_favicon.svg",
 )
 
 ALLOWED_XML_NAMESPACE_URIS = {
@@ -63,13 +71,18 @@ def _is_external_or_anchor(target: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("rel_svg", EXPECTED_SVGS)
+@pytest.mark.parametrize("rel_svg", EXPECTED_SVGS + BRAND_LOGO_SVGS)
 def test_svg_asset_integrity_and_sanitizer_safety(rel_svg: str) -> None:
     svg_path = _REPO_ROOT / rel_svg
     assert svg_path.is_file(), f"Missing expected SVG asset: {rel_svg}"
 
     raw_text = svg_path.read_text(encoding="utf-8")
     assert raw_text.strip(), f"SVG asset is empty: {rel_svg}"
+
+    # Zero stale brand tokens
+    assert not re.search(r"loopmind|灵环", raw_text, re.IGNORECASE), (
+        f"Found stale brand reference in {rel_svg}"
+    )
 
     # Zero placeholder tokens
     placeholder_hits = _PLACEHOLDER_RE.findall(raw_text)
@@ -130,6 +143,22 @@ def test_svg_asset_integrity_and_sanitizer_safety(rel_svg: str) -> None:
             assert css_ref in ALLOWED_XML_NAMESPACE_URIS, (
                 f"{rel_svg}: forbidden external CSS url({css_ref!r})"
             )
+
+
+def test_brand_logo_and_favicon_parity() -> None:
+    assets_fav = (_REPO_ROOT / "assets" / "tinkmind_favicon.svg").read_text(encoding="utf-8")
+    web_fav = (_REPO_ROOT / "web" / "tinkmind_favicon.svg").read_text(encoding="utf-8")
+    assert assets_fav == web_fav, "assets/tinkmind_favicon.svg and web/tinkmind_favicon.svg must match"
+
+    assets_ico = (_REPO_ROOT / "assets" / "tinkmind_favicon.ico").read_bytes()
+    web_ico = (_REPO_ROOT / "web" / "tinkmind_favicon.ico").read_bytes()
+    assert len(assets_ico) > 0 and assets_ico == web_ico, (
+        "assets/tinkmind_favicon.ico and web/tinkmind_favicon.ico must exist and match"
+    )
+
+    for logo_rel in ("assets/tinkmind_logo_light.svg", "assets/tinkmind_logo_dark.svg"):
+        logo_text = (_REPO_ROOT / logo_rel).read_text(encoding="utf-8")
+        assert "TinkMind" in logo_text, f"{logo_rel} must include TinkMind wordmark"
 
 
 # ---------------------------------------------------------------------------
@@ -197,7 +226,7 @@ def test_zero_stale_paper_directory_references() -> None:
     checked_files: List[Path] = [
         _REPO_ROOT / "README.md",
         _REPO_ROOT / "pyproject.toml",
-        _REPO_ROOT / "启动LoopMind.bat",
+        _REPO_ROOT / "启动TinkMind.bat",
     ]
     checked_files.extend(sorted((_REPO_ROOT / "doc").glob("*.md")))
     checked_files.extend(sorted((_REPO_ROOT / "scripts").glob("*.md")))
@@ -279,29 +308,29 @@ def test_readme_authenticity_zero_secrets_and_unmodified_visualizer() -> None:
 
     # 3) Untracked local visualizer files remain intact if present locally, never referenced in README.md,
     #    and never cause fresh git clones to fail the test suite.
-    visualizer_path = _REPO_ROOT / "web" / "loopmind_visualizer.html"
+    visualizer_path = _REPO_ROOT / "web" / "tinkmind_visualizer.html"
     if visualizer_path.exists():
         assert visualizer_path.is_file() and visualizer_path.stat().st_size > 0, (
-            "Untracked web/loopmind_visualizer.html must remain intact when present"
+            "Untracked web/tinkmind_visualizer.html must remain intact when present"
         )
-    assert "loopmind_visualizer.html" not in readme_text, (
-        "README.md should not reference untracked web/loopmind_visualizer.html"
+    assert "tinkmind_visualizer.html" not in readme_text, (
+        "README.md should not reference untracked web/tinkmind_visualizer.html"
     )
-    assert "loopmind_circuit_3d.html" not in readme_text, (
-        "README.md should not reference untracked web/loopmind_circuit_3d.html"
+    assert "tinkmind_circuit_3d.html" not in readme_text, (
+        "README.md should not reference untracked web/tinkmind_circuit_3d.html"
     )
 
     # 4) Public SVG diagrams contain zero stale internal cloud-ops notes or inaccurate micro-architecture claims
-    pipe_text = (_REPO_ROOT / "assets" / "loopmind_pipeline.svg").read_text(encoding="utf-8")
+    pipe_text = (_REPO_ROOT / "assets" / "tinkmind_pipeline.svg").read_text(encoding="utf-8")
     for forbidden_svg_str in ("RTX PRO 6000", "Running on", "0 罐头"):
         assert forbidden_svg_str not in pipe_text, (
-            f"Stale internal cloud-ops or informal text {forbidden_svg_str!r} found in loopmind_pipeline.svg"
+            f"Stale internal cloud-ops or informal text {forbidden_svg_str!r} found in tinkmind_pipeline.svg"
         )
 
-    micro_text = (_REPO_ROOT / "assets" / "loopmind_detailed_blocks.svg").read_text(encoding="utf-8")
+    micro_text = (_REPO_ROOT / "assets" / "tinkmind_detailed_blocks.svg").read_text(encoding="utf-8")
     assert "depth_queries" in micro_text and "F.grouped_mm" in micro_text
     assert "全轮次共用" not in micro_text, (
-        "loopmind_detailed_blocks.svg must not falsely claim AttnRes query_vec is shared across all loops"
+        "tinkmind_detailed_blocks.svg must not falsely claim AttnRes query_vec is shared across all loops"
     )
 
 
@@ -320,8 +349,8 @@ def _parse_translate(transform: str | None) -> Tuple[float, float]:
 
 
 def test_svg_layout_regression_guards() -> None:
-    # 1) loopmind_mgah_thinking.svg: Phase B text stacked inside left card (x <= 100) and telemetry card fits viewBox height
-    mgah_root = ET.fromstring((_REPO_ROOT / "assets" / "loopmind_mgah_thinking.svg").read_text(encoding="utf-8"))
+    # 1) tinkmind_mgah_thinking.svg: Phase B text stacked inside left card (x <= 100) and telemetry card fits viewBox height
+    mgah_root = ET.fromstring((_REPO_ROOT / "assets" / "tinkmind_mgah_thinking.svg").read_text(encoding="utf-8"))
     mgah_vb_h = float(re.split(r"[\s,]+", mgah_root.attrib["viewBox"].strip())[3])
 
     phase_b_texts = [
@@ -347,8 +376,8 @@ def test_svg_layout_regression_guards() -> None:
     card_bottom = ty + float(enclosing_rects[0].attrib.get("y", 0)) + float(enclosing_rects[0].attrib["height"])
     assert card_bottom <= mgah_vb_h, f"Telemetry card bottom {card_bottom} exceeds viewBox height {mgah_vb_h}"
 
-    # 2) loopmind_vram_params.svg: ~5.6 GB annotation avoids over-long '12 GB 内余量' and stays clear of 12 GB Cap line
-    vram_root = ET.fromstring((_REPO_ROOT / "assets" / "loopmind_vram_params.svg").read_text(encoding="utf-8"))
+    # 2) tinkmind_vram_params.svg: ~5.6 GB annotation avoids over-long '12 GB 内余量' and stays clear of 12 GB Cap line
+    vram_root = ET.fromstring((_REPO_ROOT / "assets" / "tinkmind_vram_params.svg").read_text(encoding="utf-8"))
     cap_lines = [
         el
         for el in vram_root.iter()
@@ -369,8 +398,8 @@ def test_svg_layout_regression_guards() -> None:
     # Conservative max width (~170px for '~5.6 GB (余量 > 6.4 GB)' at 12px) must stay well left of cap_x
     assert annot_x + 170.0 < cap_x, f"~5.6 GB annotation at x={annot_x} too close to 12 GB Cap line x={cap_x}"
 
-    # 3) loopmind_pipeline.svg: STAGE 3 & STAGE 4 badge pill rects must have width >= 184
-    pipe_root = ET.fromstring((_REPO_ROOT / "assets" / "loopmind_pipeline.svg").read_text(encoding="utf-8"))
+    # 3) tinkmind_pipeline.svg: STAGE 3 & STAGE 4 badge pill rects must have width >= 184
+    pipe_root = ET.fromstring((_REPO_ROOT / "assets" / "tinkmind_pipeline.svg").read_text(encoding="utf-8"))
     for stage_label in ("STAGE 3 · FULL GRPO/RLVR", "STAGE 4 · FULL DPO/SimPO"):
         matching_groups = [
             g
@@ -388,15 +417,15 @@ def test_svg_layout_regression_guards() -> None:
         pill_w = float(pill_rects[0].attrib["width"])
         assert pill_w >= 184.0, f"{stage_label} pill width {pill_w} < 184"
 
-    # 4) loopmind_banner.svg: Pill 2 ('2:8:2 × 3 Loops (28L Eq.)') rect width >= 230
-    banner_root = ET.fromstring((_REPO_ROOT / "assets" / "loopmind_banner.svg").read_text(encoding="utf-8"))
+    # 4) tinkmind_banner.svg: Pill 2 ('2:8:2 × 3 Loops (28L Eq.)') rect width >= 230
+    banner_root = ET.fromstring((_REPO_ROOT / "assets" / "tinkmind_banner.svg").read_text(encoding="utf-8"))
     pill2_groups = [
         g
         for g in banner_root.iter()
         if g.tag.rsplit("}", 1)[-1].lower() == "g"
         and any("2:8:2" in (c.text or "") and "28L Eq." in (c.text or "") for c in g if c.tag.rsplit("}", 1)[-1].lower() == "text")
     ]
-    assert len(pill2_groups) == 1, "Expected Pill 2 group in loopmind_banner.svg"
+    assert len(pill2_groups) == 1, "Expected Pill 2 group in tinkmind_banner.svg"
     pill2_rects = [r for r in pill2_groups[0] if r.tag.rsplit("}", 1)[-1].lower() == "rect"]
     assert pill2_rects, "Missing rect in Pill 2 group"
     pill2_w = float(pill2_rects[0].attrib["width"])

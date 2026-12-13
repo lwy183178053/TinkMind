@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "myllm"
 version = "1.0.0"
-description = "LoopMind-1.3B (灵环): Custom Loop-Recurrent MoE Language Model with Dynamic Early Exit"
+description = "TinkMind-1.3B: Custom Loop-Recurrent MoE Language Model with Dynamic Early Exit"
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.5.0",
@@ -20,6 +20,7 @@ dependencies = [
     "fastapi>=0.115.0",
     "uvicorn>=0.30.0",
     "pydantic>=2.0.0",
+    "websockets>=14.0",
 ]
 
 [project.optional-dependencies]

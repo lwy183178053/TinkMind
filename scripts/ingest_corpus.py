@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-LoopMind Universal Corpus Ingestion, Posttrain Parquet Converter & Lossless 22B Bucket Decoder.
+TinkMind Universal Corpus Ingestion, Posttrain Parquet Converter & Lossless 22B Bucket Decoder.
 
-Manages the dual-hub LoopMind-1.3B (sole official V1) data layout:
-  1. **ModelScope (`AppleIsMyName/loopmind-datasets`) — Canonical Raw Zstd Parquet Corpus (NO `compiled/`)**:
+Manages the dual-hub TinkMind-1.3B (sole official V1) data layout:
+  1. **ModelScope (`AppleIsMyName/tinkmind-datasets`) — Canonical Raw Zstd Parquet Corpus (NO `compiled/`)**:
      - `pretrain/{zh_web,en_web,code,math_stem,wiki_books}/*.parquet`  (full untruncated docs with `char_len`)
      - `posttrain/{sft,dpo,rl}/train_*.parquet` & `val_*.parquet`      (cleaned ZH/EN, zero refusal/other-LLM slop)
      - `tokenizers/bpe_49k/`                                           (size-named tokenizers)
      - `manifest.json` + ModelScope-spec `README.md` (YAML `configs:` + bilingual documentation)
-  2. **HuggingFace (`applewen/loopmind-datasets`) — Compiled Training Binaries ONLY**:
+  2. **HuggingFace (`applewen/tinkmind-datasets`) — Compiled Training Binaries ONLY**:
      - `compiled/bpe_49k/{pretrain,posttrain}/`                        (accelerator uint16/runs_u32 & pretokenized cache)
      - `tokenizers/bpe_49k/`                                           (paired BPE vocab for compiled binaries)
      - `manifest.json` (clean V1 metadata, NO `README.md`, NO raw Parquet, NO `v2`)
@@ -52,8 +52,8 @@ from myllm.data.corpus_hygiene import (  # noqa: E402
     sanitize_source_tag,
 )
 
-DEFAULT_HF_DATASET_REPO = "applewen/loopmind-datasets"
-DEFAULT_MODELSCOPE_DATASET_REPO = "AppleIsMyName/loopmind-datasets"
+DEFAULT_HF_DATASET_REPO = "applewen/tinkmind-datasets"
+DEFAULT_MODELSCOPE_DATASET_REPO = "AppleIsMyName/tinkmind-datasets"
 PRETRAIN_DOMAINS = ("zh_web", "en_web", "code", "math_stem", "wiki_books")
 
 # ---------------- Arrow Schemas (HF Dataset Viewer Native) ----------------
@@ -340,7 +340,7 @@ def render_modelscope_dataset_readme(
         ]
     )
 
-    body = """# LoopMind Datasets
+    body = """# TinkMind Datasets
 
 面向大语言模型训练的中英双语开源数据集（Zstd Parquet 格式），包含 **预训练（Pretrain）**、**后训练（SFT / DPO / RL）** 与 **分词器（Tokenizers）**。
 
@@ -373,10 +373,10 @@ def render_modelscope_dataset_readme(
 from modelscope.msdatasets import MsDataset
 
 # 加载 SFT 训练集
-ds_sft = MsDataset.load("AppleIsMyName/loopmind-datasets", subset_name="sft", split="train")
+ds_sft = MsDataset.load("AppleIsMyName/tinkmind-datasets", subset_name="sft", split="train")
 
 # 流式加载预训练分片（可按 char_len 筛选长文本）
-ds_zh = MsDataset.load("AppleIsMyName/loopmind-datasets", subset_name="pretrain_zh_web", split="train", use_streaming=True)
+ds_zh = MsDataset.load("AppleIsMyName/tinkmind-datasets", subset_name="pretrain_zh_web", split="train", use_streaming=True)
 ```
 
 ## 许可协议
@@ -463,7 +463,7 @@ _UI_SOURCES = {
     "uigen_t1_tailwind",
     "ccore_web_designs",
     "frontend_html_tailwind_js",
-    "loopmind_juice_seed",
+    "tinkmind_juice_seed",
 }
 _HUMOR_SOURCES = {
     "cfunset_humor",
@@ -475,9 +475,9 @@ _HUMOR_SOURCES = {
     "coig_10why",
     "coig_douban_movie",
     "coig_douban_book",
-    "loopmind_shit_seed",
-    "loopmind_witty_seed",
-    "loopmind_ignobel_seed",
+    "tinkmind_shit_seed",
+    "tinkmind_witty_seed",
+    "tinkmind_ignobel_seed",
 }
 
 
@@ -879,7 +879,7 @@ def ingest_new_corpus(
     apply_hygiene: bool = True,
     dedup: Optional[CorpusBloomDedup] = None,
 ) -> Dict[str, Any]:
-    """Ingest arbitrary new JSONL/Parquet/TXT files into the canonical LoopMind Parquet layout."""
+    """Ingest arbitrary new JSONL/Parquet/TXT files into the canonical TinkMind Parquet layout."""
     clean_source = sanitize_source_tag(source)
     tag = shard_tag or hashlib.sha1(f"{clean_source}_{split}".encode("utf-8")).hexdigest()[:8]
     dropped: Counter[str] = Counter()
@@ -1020,7 +1020,7 @@ def ingest_new_corpus(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="LoopMind universal Parquet corpus manager & 22B bucket decoder.")
+    parser = argparse.ArgumentParser(description="TinkMind universal Parquet corpus manager & 22B bucket decoder.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_pt = sub.add_parser("build-posttrain", help="Convert data/posttrain/raw + grpo to Zstd Parquet.")

@@ -59,7 +59,7 @@ def main() -> None:
             else None
         )
     )
-    register_cli_signals(controller, label="LoopMind Pipeline")
+    register_cli_signals(controller, label="TinkMind Pipeline")
 
     results = {}
     if not args.skip_data:

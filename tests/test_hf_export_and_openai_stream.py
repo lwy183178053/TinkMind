@@ -27,12 +27,12 @@ def test_hf_export_automodel_logit_and_generate_parity(
     tok = make_synthetic_tokenizer(
         tmp_path / "tok",
         vocab_size=256,
-        corpus=["Hello LoopMind! 你好，灵环模型测试。", "1 + 1 = 2."],
+        corpus=["Hello TinkMind! 你好，TinkMind 模型测试。", "1 + 1 = 2."],
     )
     cfg = make_tiny_app_config(
         tmp_path,
         model_overrides=dict(
-            model_name="LoopMind-1.3B-HFTest",
+            model_name="TinkMind-1.3B-HFTest",
             vocab_size=tok.vocab_size,
             d_model=64,
             max_seq_len=128,
@@ -82,7 +82,7 @@ def test_hf_export_automodel_logit_and_generate_parity(
     )
 
     # 1) Verify standalone files have zero `myllm` imports
-    for fname in ("configuration_loopmind.py", "modeling_loopmind.py"):
+    for fname in ("configuration_tinkmind.py", "modeling_tinkmind.py"):
         src = (out_dir / fname).read_text(encoding="utf-8")
         assert "import myllm" not in src and "from myllm" not in src
 
@@ -194,14 +194,14 @@ def test_openai_streaming_reasoning_and_tool_calls() -> None:
         def get_status(self) -> Dict[str, Any]:
             return {
                 "loaded": True,
-                "model_name": "LoopMind-1.3B",
+                "model_name": "TinkMind-1.3B",
                 "checkpoint_path": "checkpoints_1.3b_64k/stage4/final",
                 "vram": {"cuda_available": False},
             }
 
         def get_active_preset_bundle(self) -> Dict[str, Any]:
             return {
-                "profile_key": "LoopMind-1.3B",
+                "profile_key": "TinkMind-1.3B",
                 "presets": {"medium": {"early_exit_threshold": 0.78}},
             }
 
@@ -250,7 +250,7 @@ def test_openai_streaming_reasoning_and_tool_calls() -> None:
     resp = client.post(
         "/v1/chat/completions",
         json={
-            "model": "LoopMind-1.3B",
+            "model": "TinkMind-1.3B",
             "messages": [{"role": "user", "content": "现在几点"}],
             "stream": True,
             "tools": [{"type": "function", "function": {"name": "get_current_time", "parameters": {"type": "object"}}}],

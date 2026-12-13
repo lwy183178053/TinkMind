@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TinkMind</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="alternate icon" href="/favicon.ico" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Left Collapsible Sidebar (256px) -->
+    <aside id="sidebar" class="sidebar" aria-label="对话历史">
+      <div class="sidebar-top">
+        <button class="brand-home-btn" id="brand-home" type="button" title="新建对话">
+          <img id="sidebar-logo-img" class="brand-logo-img" src="/assets/tinkmind_logo_dark.svg" alt="TinkMind" width="128" height="29" />
+        </button>
+        <div class="sidebar-top-actions">
+          <button id="btn-search-toggle" class="icon-btn" type="button" title="搜索" aria-label="搜索对话">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="9" cy="9" r="5.5" />
+              <path d="M13.5 13.5L17 17" />
+            </svg>
+          </button>
+          <button id="btn-sidebar-collapse" class="icon-btn" type="button" title="收起" aria-label="收起侧边栏">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2.5" y="3.5" width="15" height="13" rx="2.5" />
+              <path d="M7.5 3.5V16.5" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="sidebar-new-wrap">
+        <button id="btn-new-chat" class="btn-new-chat" type="button">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
+            <path d="M10 4.5V15.5M4.5 10H15.5" />
+          </svg>
+          <span>新建对话</span>
+        </button>
+      </div>
+
+      <div id="sidebar-search-wrap" class="sidebar-search-wrap hidden">
+        <input id="sidebar-search-input" class="sidebar-search-input" type="search" placeholder="搜索对话..." autocomplete="off" />
+      </div>
+
+      <nav id="history-list" class="history-list" aria-label="短期对话列表"></nav>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-footer-row">
+          <button id="btn-prefs-toggle" class="sidebar-foot-btn" type="button" aria-haspopup="true" aria-expanded="false">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <circle cx="10" cy="10" r="2.6" />
+              <path d="M10 2.8v1.6M10 15.6v1.6M3.8 6.4l1.4.8M14.8 12.8l1.4.8M3.8 13.6l1.4-.8M14.8 7.2l1.4-.8" />
+            </svg>
+            <span>外观</span>
+          </button>
+          <button id="btn-tools-modal" class="sidebar-foot-btn" type="button" aria-haspopup="dialog">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12.6 4.2a3.3 3.3 0 0 0-3.9 4.5L4.3 13.1a1.3 1.3 0 0 0 1.9 1.9l4.4-4.4a3.3 3.3 0 0 0 4.5-3.9l-2 2-1.5-.4-.4-1.5 1.4-2.6z" />
+            </svg>
+            <span>工具</span>
+          </button>
+        </div>
+
+        <!-- Minimal Preferences Popover -->
+        <div id="prefs-popover" class="optical-popover prefs-popover hidden" role="dialog" aria-label="外观设置">
+          <div class="popover-section">
+            <div class="popover-label">主题</div>
+            <div class="theme-segmented" role="group" aria-label="主题切换">
+              <button class="theme-seg-btn active" type="button" data-theme-choice="dark">Obsidian</button>
+              <button class="theme-seg-btn" type="button" data-theme-choice="light">Daylight</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main id="main" class="main-area is-empty">
+      <!-- Minimal Calm Top Bar (Top-Right Completely Empty) -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-sidebar-expand" class="icon-btn topbar-expand-btn" type="button" title="展开" aria-label="展开侧边栏">
+            <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2.5" y="3.5" width="15" height="13" rx="2.5" />
+              <path d="M7.5 3.5V16.5" />
+            </svg>
+          </button>
+          <div id="chat-title-bar" class="chat-title-bar"></div>
+        </div>
+        <div class="topbar-right" aria-hidden="true"></div>
+      </header>
+
+      <!-- Scrollable Chat Thread -->
+      <section id="chat-scroll" class="chat-scroll" aria-live="polite">
+        <div id="chat-messages" class="chat-messages"></div>
+      </section>
+
+      <!-- Centered Hero / Docked Composer Stage (Zero Footnote) -->
+      <section class="composer-stage">
+        <div id="welcome-hero" class="welcome-hero">
+          <div class="welcome-brand-wrap">
+            <img id="welcome-logo-img" class="welcome-logo-img" src="/assets/tinkmind_logo_dark.svg" alt="TinkMind" width="176" height="40" />
+          </div>
+          <h1 id="welcome-heading" class="welcome-heading">有什么我可以帮你的？</h1>
+        </div>
+
+        <div class="composer-outer">
+          <!-- Workflow Slash Popover (ONLY /compact, insert-only) -->
+          <div id="quick-popover" class="optical-popover quick-popover hidden" role="menu" aria-label="工作流指令">
+            <button class="quick-item" type="button" data-cmd="/compact">
+              <span class="quick-cmd">/compact</span>
+              <span class="quick-desc">压缩上下文</span>
+            </button>
+          </div>
+
+          <!-- Model & Effort Popover -->
+          <div id="effort-popover" class="optical-popover effort-popover hidden" role="dialog" aria-label="模型与推理深度">
+            <div class="effort-pop-head">
+              <span class="popover-label">模型</span>
+            </div>
+            <div id="model-list" class="model-select-list"></div>
+            <div class="popover-divider"></div>
+            <div class="effort-slider-head">
+              <span class="popover-label">推理深度</span>
+              <span id="effort-slider-val" class="effort-value-label">Medium</span>
+            </div>
+            <div class="luminous-slider-wrap">
+              <input id="effort-slider" class="luminous-slider" type="range" min="0" max="2" step="1" value="1" aria-label="推理深度档位" />
+            </div>
+            <div class="effort-ticks">
+              <button type="button" class="effort-tick" data-effort-idx="0">Low</button>
+              <button type="button" class="effort-tick active" data-effort-idx="1">Medium</button>
+              <button type="button" class="effort-tick" data-effort-idx="2">High</button>
+            </div>
+          </div>
+
+          <!-- Context Vial Popover (Dynamic Context Window) -->
+          <div id="vial-popover" class="optical-popover vial-popover hidden" role="dialog" aria-label="上下文光谱">
+            <div class="vial-layout">
+              <div class="vial-left">
+                <div class="vial-cap-row">
+                  <span id="vial-cap-label" class="mono-dim">128K</span>
+                  <span id="vial-pct-text" class="vial-pct">0%</span>
+                </div>
+                <div class="vial-tube-frame" aria-hidden="true">
+                  <div class="vial-ticks">
+                    <span id="vial-tick-3"></span>
+                    <span id="vial-tick-2"></span>
+                    <span id="vial-tick-1"></span>
+                  </div>
+                  <div class="vial-glass">
+                    <div id="vial-liquid" class="vial-liquid" style="height: 4%"></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="vial-right">
+                <div class="vial-status-head">
+                  <span id="vial-engine-name" class="vial-engine-name">TinkMind-1.3B</span>
+                </div>
+
+                <div class="vial-breakdown">
+                  <div class="vial-bk-title">
+                    <span>Token 分布</span>
+                    <span id="vial-total-tokens" class="mono-dim">0 / 128k</span>
+                  </div>
+                  <div class="vial-bk-row">
+                    <span><i class="dot dot-sys"></i>System</span>
+                    <span id="bk-system" class="mono-dim">0</span>
+                  </div>
+                  <div class="vial-bk-row">
+                    <span><i class="dot dot-conv"></i>Conversation</span>
+                    <span id="bk-conv" class="mono-dim">0</span>
+                  </div>
+                  <div class="vial-bk-row">
+                    <span><i class="dot dot-tools"></i>Tools</span>
+                    <span id="bk-tools" class="mono-dim">0</span>
+                  </div>
+                </div>
+
+                <button id="btn-compact-now" class="vial-compact-btn" type="button">压缩上下文 (/compact)</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Floating Optical Composer Card -->
+          <div id="composer-card" class="composer-card">
+            <textarea
+              id="chat-input"
+              class="composer-textarea"
+              rows="2"
+              placeholder="发消息，或输入 / 使用指令"
+              aria-label="输入消息"
+            ></textarea>
+
+            <div class="composer-toolbar">
+              <div class="composer-left-tools">
+                <button id="btn-effort-trigger" class="effort-trigger-pill" type="button" aria-haspopup="true" aria-expanded="false">
+                  <span class="spark-glyph" aria-hidden="true">✦</span>
+                  <span id="effort-trigger-label">TinkMind-1.3B · Medium</span>
+                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M4.5 6.5L8 10l3.5-3.5" />
+                  </svg>
+                </button>
+              </div>
+
+              <div class="composer-right-tools">
+                <span id="tps-readout" class="tps-readout hidden"></span>
+
+                <button id="btn-vial-trigger" class="context-ring-btn" type="button" aria-haspopup="true" aria-expanded="false" title="上下文光谱">
+                  <svg class="ring-svg" viewBox="0 0 20 20" width="15" height="15">
+                    <circle class="ring-track" cx="10" cy="10" r="7" fill="none" stroke-width="2.2" />
+                    <circle id="ring-progress" class="ring-fill" cx="10" cy="10" r="7" fill="none" stroke-width="2.2" stroke-dasharray="43.98" stroke-dashoffset="43.98" transform="rotate(-90 10 10)" />
+                  </svg>
+                  <span id="context-ring-pct" class="context-ring-pct">0%</span>
+                </button>
+
+                <button id="btn-send" class="btn-send" type="button" title="发送 (Enter)" aria-label="发送消息" disabled>
+                  <svg class="icon-send-arrow" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M10 15V5M5.5 9.5L10 5L14.5 9.5" />
+                  </svg>
+                  <svg class="icon-stop-square hidden" viewBox="0 0 20 20" width="13" height="13" fill="currentColor">
+                    <rect x="4.5" y="4.5" width="11" height="11" rx="2" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Live Sandboxed Preview Drawer (Header + Iframe Only) -->
+    <aside id="preview-drawer" class="preview-drawer hidden" aria-label="前端预览">
+      <div class="preview-header">
+        <div class="preview-title-wrap">
+          <span class="preview-badge">Sandbox Preview</span>
+          <span id="preview-lang-label" class="preview-lang-label">HTML</span>
+        </div>
+        <div class="preview-actions">
+          <button id="btn-preview-refresh" class="mini-ghost-btn" type="button" title="刷新">刷新</button>
+          <button id="btn-preview-close" class="icon-btn" type="button" title="关闭" aria-label="关闭预览">×</button>
+        </div>
+      </div>
+      <iframe
+        id="preview-iframe"
+        class="preview-iframe"
+        sandbox="allow-scripts"
+        referrerpolicy="no-referrer"
+        title="Sandboxed HTML/SVG/JS Preview"
+      ></iframe>
+    </aside>
+  </div>
+
+  <!-- Concise Built-in Tools Info Modal (Zero Runner / Zero Prose Clutter) -->
+  <div id="tools-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="tools-modal-title">
+    <div class="tools-modal-card">
+      <div class="tools-modal-head">
+        <span id="tools-modal-title" class="tools-modal-title">内置工具</span>
+        <button id="btn-close-tools-modal" class="icon-btn" type="button" aria-label="关闭">×</button>
+      </div>
+      <div id="tools-info-list" class="tools-info-list"></div>
+    </div>
+  </div>
+
+  <!-- Minimal Rename Conversation Modal -->
+  <div id="rename-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="rename-modal-title">
+    <div class="rename-modal-card">
+      <div class="tools-modal-head">
+        <span id="rename-modal-title" class="tools-modal-title">重命名对话</span>
+        <button id="btn-close-rename-modal" class="icon-btn" type="button" aria-label="关闭">×</button>
+      </div>
+      <input id="rename-modal-input" class="rename-modal-input" type="text" maxlength="48" placeholder="输入对话标题" autocomplete="off" />
+      <div class="rename-modal-actions">
+        <button id="btn-rename-cancel" class="rename-btn-cancel" type="button">取消</button>
+        <button id="btn-rename-save" class="rename-btn-save" type="button">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

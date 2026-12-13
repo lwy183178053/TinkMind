@@ -26,11 +26,11 @@ def test_exact_param_count_and_config_contract():
         if id(p) not in seen:
             seen.add(id(p))
             total_params += p.numel()
-    assert total_params == 1_302_395_957, f"Unexpected LoopMind-1.3B params: {total_params}"
+    assert total_params == 1_302_395_957, f"Unexpected TinkMind-1.3B params: {total_params}"
     assert model.lm_head.weight is model.tok_embeddings.weight
     d = model.config.to_dict()
     assert isinstance(d, dict)
-    assert d["model_name"] == "LoopMind-1.3B"
+    assert d["model_name"] == "TinkMind-1.3B"
     assert d["vocab_size"] == 49152
     assert d["d_model"] == 1536
     assert d["n_prelude"] + d["n_core_layers"] * d["n_loops"] + d["n_coda"] == 28
@@ -328,7 +328,7 @@ def test_cuda_bf16_forward_backward_vram_under_10gb():
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(device)
 
-    # Full LoopMind-1.3B (28 effective layers) with grad_checkpoint + coda_grad_checkpoint on 12GB consumer GPU
+    # Full TinkMind-1.3B (28 effective layers) with grad_checkpoint + coda_grad_checkpoint on 12GB consumer GPU
     cfg = ModelConfig(grad_checkpoint=True, coda_grad_checkpoint=True, use_chunked_ce=True, ce_chunk_size=1024)
     model = MyLLMLoopMoE(cfg).to(device=device, dtype=torch.bfloat16)
     model.train()

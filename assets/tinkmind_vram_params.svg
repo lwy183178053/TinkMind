@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" width="1200" height="440" role="img" aria-labelledby="vp-title vp-desc">
-  <title id="vp-title">LoopMind-1.3B Exact Parameter Breakdown and RTX 5070 12 GB Local VRAM Budget</title>
+  <title id="vp-title">TinkMind-1.3B Exact Parameter Breakdown and RTX 5070 12 GB Local VRAM Budget</title>
   <desc id="vp-desc">Left panel shows exact meta-device parameter breakdown totaling 1,302,395,957 (Core MoE 8L 642.3M / 49.3%, Mini-Engram 405.0M / 31.1%, Tied Embed 75.5M / 5.8%, Core Attn 8L 69.2M / 5.3%, Prelude 2L 55.1M / 4.2%, Coda 2L 55.1M / 4.2%, Ctrl/Norm/Exit 0.24M / &lt;0.1%). Right panel shows RTX 5070 12 GB VRAM bars (~2.6 GB BF16 weights, ~4.1 GB at 64K, ~5.6 GB at 128K YaRN 2x, 12 GB cap).</desc>
   <defs>
     <linearGradient id="bg-card" x1="0%" y1="0%" x2="100%" y2="100%">

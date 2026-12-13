@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-labelledby="tinkmind-icon-title">
+  <title id="tinkmind-icon-title">TinkMind</title>
+  <path d="M 36.8 6.0 L 16.4 6.0 A 10.3 10.3 0 0 0 16.4 26.6 L 21.2 26.6 L 25.4 21.4 L 16.4 21.4 A 5.1 5.1 0 0 1 16.4 11.2 L 32.6 11.2 Z" fill="#0F172A" />
+  <path d="M 37.0 30.8 L 42.2 30.8 L 42.2 47.8 A 10.2 10.2 0 0 1 21.8 47.8 L 21.8 36.8 C 21.8 29.4, 27.2 25.2, 34.4 21.9 C 36.7 20.8, 37.2 19.6, 37.2 16.3 A 10.3 10.3 0 1 1 47.5 26.6 L 39.0 26.6 C 32.4 26.6, 27.0 30.2, 27.0 36.8 L 27.0 47.8 A 5.0 5.0 0 0 0 37.0 47.8 Z M 47.5 11.2 A 5.1 5.1 0 1 0 47.5 21.4 A 5.1 5.1 0 1 0 47.5 11.2 Z" fill="#0F172A" fill-rule="evenodd" />
+</svg>

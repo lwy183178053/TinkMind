@@ -1,4 +1,4 @@
-"""Local & server-side tokenizer trainer & rolling bucket packer for LoopMind-1.3B (49,152 vocab).
+"""Local & server-side tokenizer trainer & rolling bucket packer for TinkMind-1.3B (49,152 vocab).
 
 Supports both:
   - Local CPU preparation -> HuggingFace Xet push (`scripts/push_dataset_hf.py`) -> Colab GPU training
@@ -754,7 +754,7 @@ def pack_rolling_bucket(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="LoopMind-1.3B local/server 49,152 tokenizer & rolling bucket packer")
+    parser = argparse.ArgumentParser(description="TinkMind-1.3B local/server 49,152 tokenizer & rolling bucket packer")
     parser.add_argument("--out-root", type=str, default="data", help="Output root directory")
     parser.add_argument("--vocab-size", type=int, default=49152, help="Target BPE vocabulary size")
     parser.add_argument("--train-tokenizer", action="store_true", help="Train 49,152 BPE tokenizer")

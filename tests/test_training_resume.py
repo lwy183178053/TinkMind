@@ -537,8 +537,8 @@ def test_stage1_reset_cursor_wsd_extension_and_64k_rope_resume(tmp_path: Path, m
     from myllm.config import load_config
 
     repo_root = Path(__file__).resolve().parents[1]
-    cfg_1b_yaml = load_config(repo_root / "configs/loopmind_1.3b_stage1b.yaml")
-    cfg_1c_yaml = load_config(repo_root / "configs/loopmind_1.3b_stage1c_64k.yaml")
+    cfg_1b_yaml = load_config(repo_root / "configs/tinkmind_1.3b_stage1b.yaml")
+    cfg_1c_yaml = load_config(repo_root / "configs/tinkmind_1.3b_stage1c_64k.yaml")
     assert cfg_1b_yaml.model.max_seq_len == 4096 and cfg_1b_yaml.model.rope_theta == 100000.0
     assert cfg_1b_yaml.train.pretrain_total_steps == 83920
     assert cfg_1c_yaml.model.max_seq_len == 65536 and cfg_1c_yaml.model.rope_theta == 2000000.0
@@ -704,11 +704,11 @@ def test_stage2_sft_dynamic_token_budget_packing_and_resume(tmp_path: Path, make
 
 
 def test_stage2_full_sft_and_stage4_full_dpo_end_to_end(tmp_path: Path, make_tiny_app_config):
-    """Verify pure full-parameter Stage 2 SFT -> Stage 4 DPO directly from `loopmind_1.3b_posttrain.yaml`."""
+    """Verify pure full-parameter Stage 2 SFT -> Stage 4 DPO directly from `tinkmind_1.3b_posttrain.yaml`."""
     from myllm.config import load_config
 
     repo_root = Path(__file__).resolve().parents[1]
-    post_cfg = load_config(repo_root / "configs/loopmind_1.3b_posttrain.yaml")
+    post_cfg = load_config(repo_root / "configs/tinkmind_1.3b_posttrain.yaml")
     assert not any("lora" in k.lower() for k in post_cfg.train.to_dict())
 
     pre_ds = _SyntheticPretrainDataset(n_samples=20, seq_len=16, seed=71)

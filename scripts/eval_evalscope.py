@@ -18,7 +18,7 @@ if str(_SRC_DIR) not in sys.path:
 
 from myllm.config import load_config
 
-# Curated benchmark presets for LoopMind-1.3B (Chinese-dominant bilingual)
+# Curated benchmark presets for TinkMind-1.3B (Chinese-dominant bilingual)
 EVAL_PRESETS: Dict[str, List[str]] = {
     "quick": ["ceval", "cmmlu", "arc", "gsm8k"],
     "zh": ["ceval", "cmmlu", "cluewsc"],
@@ -51,7 +51,7 @@ def _wait_for_server(base_url: str, timeout_sec: float = 90.0) -> None:
         except Exception as exc:
             last_err = str(exc)
         time.sleep(0.5)
-    raise RuntimeError(f"Timed out waiting for LoopMind server at {health_url} ({last_err})")
+    raise RuntimeError(f"Timed out waiting for TinkMind server at {health_url} ({last_err})")
 
 
 def build_evalscope_task_config(
@@ -70,7 +70,7 @@ def build_evalscope_task_config(
     seed: int = 42,
     dataset_hub: str = "modelscope",
 ) -> Any:
-    """Build a validated `evalscope.TaskConfig` targeting LoopMind's OpenAI-compatible API."""
+    """Build a validated `evalscope.TaskConfig` targeting TinkMind's OpenAI-compatible API."""
     from evalscope import TaskConfig
 
     dataset_args: Dict[str, Dict[str, Any]] = {}
@@ -91,7 +91,7 @@ def build_evalscope_task_config(
     return TaskConfig(
         model=model_name,
         api_url=api_url,
-        api_key="loopmind",
+        api_key="tinkmind",
         eval_type=eval_type,
         datasets=list(datasets),
         dataset_args=dataset_args,
@@ -108,13 +108,13 @@ def build_evalscope_task_config(
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="One-command EvalScope benchmark runner for LoopMind (灵环)"
+        description="One-command EvalScope benchmark runner for TinkMind"
     )
     parser.add_argument(
         "--config",
         type=str,
         default="configs/default.yaml",
-        help="Path to LoopMind YAML config",
+        help="Path to TinkMind YAML config",
     )
     parser.add_argument(
         "--checkpoint",
@@ -126,7 +126,7 @@ def _parse_args() -> argparse.Namespace:
         "--api-url",
         type=str,
         default=None,
-        help="Reuse an already-running LoopMind OpenAI API URL (e.g. http://127.0.0.1:8000/v1)",
+        help="Reuse an already-running TinkMind OpenAI API URL (e.g. http://127.0.0.1:8000/v1)",
     )
     parser.add_argument(
         "--device",
@@ -175,7 +175,7 @@ def _parse_args() -> argparse.Namespace:
         "--threshold",
         type=float,
         default=0.8,
-        help="LoopMind adaptive early-exit threshold in [0.30, 0.99]",
+        help="TinkMind adaptive early-exit threshold in [0.30, 0.99]",
     )
     parser.add_argument(
         "--eval-type",
@@ -212,7 +212,7 @@ def main() -> None:
     if not cfg_path.exists() and (_REPO_ROOT / args.config).exists():
         cfg_path = _REPO_ROOT / args.config
     cfg = load_config(cfg_path) if cfg_path.exists() else None
-    model_name = cfg.model.model_name if cfg is not None else "LoopMind-1.3B"
+    model_name = cfg.model.model_name if cfg is not None else "TinkMind-1.3B"
 
     datasets = list(args.datasets) if args.datasets else list(EVAL_PRESETS[args.preset])
     work_dir = Path(args.work_dir)
@@ -244,7 +244,7 @@ def main() -> None:
             ]
             if args.device:
                 cmd.extend(["--device", args.device])
-            print(f"[EvalScope] Launching temporary LoopMind server on port {port} ({ckpt_path}) ...", flush=True)
+            print(f"[EvalScope] Launching temporary TinkMind server on port {port} ({ckpt_path}) ...", flush=True)
             server_proc = subprocess.Popen(cmd, cwd=str(_REPO_ROOT))
             _wait_for_server(api_url, timeout_sec=120.0)
             print(f"[EvalScope] Server ready at {api_url}", flush=True)
@@ -288,7 +288,7 @@ def main() -> None:
         print(f"Detailed reports saved under: {work_dir.resolve()}")
     finally:
         if server_proc is not None:
-            print("[EvalScope] Shutting down temporary LoopMind server ...", flush=True)
+            print("[EvalScope] Shutting down temporary TinkMind server ...", flush=True)
             server_proc.terminate()
             try:
                 server_proc.wait(timeout=10)

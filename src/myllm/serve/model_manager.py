@@ -90,6 +90,11 @@ def load_inference_presets_file(presets_path: Optional[str | Path] = None) -> Di
     return {"default": {"presets": _BUILTIN_DEFAULT_PRESETS}, "models": {}}
 
 
+def _normalize_brand_model_name(name: str) -> str:
+    """Normalize legacy checkpoint model_name (`LoopMind-1.3B`) to `TinkMind-1.3B`."""
+    return "TinkMind-1.3B" if name == "LoopMind-1.3B" else name
+
+
 def match_model_inference_presets(
     model_cfg: Optional[ModelConfig],
     presets_doc: Optional[Dict[str, Any]] = None,
@@ -103,7 +108,7 @@ def match_model_inference_presets(
     ) or _BUILTIN_DEFAULT_PRESETS
 
     if model_cfg is not None and isinstance(doc.get("models"), dict):
-        m_name = str(getattr(model_cfg, "model_name", ""))
+        m_name = _normalize_brand_model_name(str(getattr(model_cfg, "model_name", "")))
         m_dim = int(getattr(model_cfg, "d_model", 0))
         m_seq = int(getattr(model_cfg, "max_seq_len", 0))
         for profile_key, entry in doc["models"].items():
@@ -112,7 +117,7 @@ def match_model_inference_presets(
             rule = entry.get("match") or {}
             if not isinstance(rule, dict):
                 continue
-            if "model_name" in rule and str(rule["model_name"]) != m_name:
+            if "model_name" in rule and _normalize_brand_model_name(str(rule["model_name"])) != m_name:
                 continue
             if "d_model" in rule and int(rule["d_model"]) != m_dim:
                 continue
@@ -175,7 +180,7 @@ def resolve_early_exit_threshold(
     """
     Resolve effective early-exit threshold and normalized effort label.
     Explicit `early_exit_threshold` always takes precedence (custom mode);
-    otherwise map `low` / `medium` / `high` to LoopMind's loop-exit presets.
+    otherwise map `low` / `medium` / `high` to TinkMind's loop-exit presets.
     """
     effort_norm = str(reasoning_effort).strip().lower() if reasoning_effort else None
     if early_exit_threshold is not None:
@@ -589,9 +594,10 @@ class ModelManager:
                             model_dim = int(mc_meta.get("d_model") or model_dim)
                             model_seq = int(mc_meta.get("max_seq_len") or model_seq)
                     if not model_name:
-                        model_name = str(self.config.model.model_name or "LoopMind-1.3B")
+                        model_name = str(self.config.model.model_name or "TinkMind-1.3B")
+                    model_name = _normalize_brand_model_name(model_name)
 
-                    if model_name == "LoopMind-1.3B" or model_dim == 1536:
+                    if model_name == "TinkMind-1.3B" or model_dim == 1536:
                         model_badge = "V1 · 1.3B · 64K→128K"
                     elif model_dim > 0 and model_seq > 0:
                         model_badge = f"d={model_dim} · {model_seq} ctx"
@@ -682,11 +688,15 @@ class ModelManager:
                 model_dict = cfg_dict.get("model")
                 if isinstance(model_dict, dict):
                     filtered = _filter_kwargs(ModelConfig, model_dict)
-                    return ModelConfig(**filtered), tokenizer_override
+                    mc_obj = ModelConfig(**filtered)
+                    mc_obj.model_name = _normalize_brand_model_name(mc_obj.model_name)
+                    return mc_obj, tokenizer_override
         mc = _read_json(ckpt_dir / "model_config.json")
         if isinstance(mc, dict):
             filtered = _filter_kwargs(ModelConfig, mc)
-            return ModelConfig(**filtered), tokenizer_override
+            mc_obj = ModelConfig(**filtered)
+            mc_obj.model_name = _normalize_brand_model_name(mc_obj.model_name)
+            return mc_obj, tokenizer_override
         return fallback, tokenizer_override
 
     @staticmethod

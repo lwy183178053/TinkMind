@@ -1,5 +1,5 @@
 """
-Read-only, CPU-only global dataset audit for LoopMind-1.3B (Sole Official V1, 49,152 vocab).
+Read-only, CPU-only global dataset audit for TinkMind-1.3B (Sole Official V1, 49,152 vocab).
 
 Verifies:
   1. Strict causal-shift alignment (`bad_align == 0`), non-empty loss masks, sequence length
@@ -425,7 +425,7 @@ def _check_manifest_counts(
 
 
 def run_audit(root: Path, posttrain_rel: str = "data/posttrain") -> Dict[str, Any]:
-    """Run full read-only audit across LoopMind-1.3B datasets under `root`."""
+    """Run full read-only audit across TinkMind-1.3B datasets under `root`."""
     pt_dir = root / posttrain_rel
     jsonl_results: Dict[str, Dict[str, Any]] = {}
     for fname, kind in (
@@ -485,7 +485,7 @@ def run_audit(root: Path, posttrain_rel: str = "data/posttrain") -> Dict[str, An
 
     return {
         "root": str(root),
-        "model": "LoopMind-1.3B",
+        "model": "TinkMind-1.3B",
         "vocab_size": VOCAB_SIZE,
         "ok": overall_ok,
         "total_bad_align": total_bad_align,
@@ -501,7 +501,7 @@ def run_audit(root: Path, posttrain_rel: str = "data/posttrain") -> Dict[str, An
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Read-only CPU-only dataset audit for LoopMind-1.3B.")
+    parser = argparse.ArgumentParser(description="Read-only CPU-only dataset audit for TinkMind-1.3B.")
     parser.add_argument("--root", default=str(Path(__file__).resolve().parent.parent))
     parser.add_argument("--posttrain-dir", default="data/posttrain")
     parser.add_argument("--strict", action="store_true", help="Exit with code 1 if any audit check fails")

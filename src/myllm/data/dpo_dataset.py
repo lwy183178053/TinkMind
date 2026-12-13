@@ -20,7 +20,7 @@ from myllm.data.cleaners import (
     is_clean_conversation,
     is_val_split,
 )
-from myllm.data.identity import build_loopmind_identity_dpo_pairs
+from myllm.data.identity import build_tinkmind_identity_dpo_pairs
 from myllm.data.tokenizer import BilingualTokenizer
 
 
@@ -321,12 +321,12 @@ def prepare_dpo_corpus(
 
     balanced = balance_bilingual_lists(zh_pairs, en_pairs, zh_ratio=cfg.zh_en_balance_ratio)
     identity_pairs = (
-        build_loopmind_identity_dpo_pairs(
+        build_tinkmind_identity_dpo_pairs(
             brand_en=cfg.model_brand_name,
             brand_zh=cfg.model_brand_zh,
             repeat=max(1, cfg.identity_repeat_count),
         )
-        if cfg.include_loopmind_identity
+        if cfg.include_tinkmind_identity
         else []
     )
 
@@ -357,7 +357,7 @@ def prepare_dpo_corpus(
             else:
                 f_tr.write(line)
                 n_train += 1
-        # Keep LoopMind identity preference anchors strictly in train split (mirrors SFT)
+        # Keep TinkMind identity preference anchors strictly in train split (mirrors SFT)
         for ctx, chosen, rejected in identity_pairs:
             sample = tokenize_dpo_pair(
                 ctx,

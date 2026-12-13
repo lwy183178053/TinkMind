@@ -485,7 +485,7 @@ def run_prepare_pipeline(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stage 0: Prepare LoopMind ModelScope datasets")
+    parser = argparse.ArgumentParser(description="Stage 0: Prepare TinkMind ModelScope datasets")
     parser.add_argument("--config", type=str, default="configs/default.yaml")
     parser.add_argument("--skip-download", action="store_true")
     parser.add_argument("--force", action="store_true")

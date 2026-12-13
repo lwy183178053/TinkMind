@@ -1,12 +1,11 @@
-# LoopMind-1.3B (灵环 V1) — Stage 1A: 1-Loop Straight-Through High-Speed Pretrain (0 -> 10B tokens)
-# Exact params: 1,302,395,957 (1.30B total | 371.3M active 1-loop | 737.8M effective 3-loop | 2.43 GiB BF16)
-# Strategy: `active_loops: 1` runs all 12 physical layers straight-through at maximum throughput while
-# keeping ALL 3-loop parameters allocated in state_dict for seamless Stage 1B resume.
-# Batch: 16 x 4 x 4096 = 262,144 tokens/step -> 38,150 steps ~= 10.0B tokens (WSD plateau 1.0x LR).
-# 96G Blackwell tuning: `grad_checkpoint: false`, `use_bf16_weights: true`, `use_compile: true`, fused BMM MoE.
+# TinkMind-1.3B — Stage 1B: 3-Loop Activation + MGAH Joint Pretrain (10B -> 18B tokens)
+# Resumes directly from Stage 1A checkpoint (`--resume checkpoints_1.3b_stage1a/stage1/step_038150 --reset-cursor`)
+# with `active_loops: null` (unlocks all 3 loops: 12 / 20 / 28 effective layers, smooth gate opening).
+# Steps 38,150 -> 49,597: Phase A-Loop (uniform anchor + aux exit); Steps 49,597 -> 68,647: Phase B-MGAH!
+# Saves `stable_end` snapshot at exact step 68,647 (`int(round(83920 * 0.818))`, ~18.0B tokens) ready for Stage 1C 64K WSD decay.
 
 model:
-  model_name: LoopMind-1.3B
+  model_name: TinkMind-1.3B
   vocab_size: 49152
   d_model: 1536
   max_seq_len: 4096
@@ -24,7 +23,7 @@ model:
   n_core_layers: 8
   n_coda: 2
   n_loops: 3
-  active_loops: 1
+  active_loops: null
   early_exit_threshold: 0.78
   loop_kv_mode: reuse_loop0
   d_ff_dense: 4096
@@ -81,7 +80,7 @@ data:
   raw_dir: data/raw
   cleaned_dir: data/cleaned
   tokenizer_dir: data/tokenizer
-  processed_dir: data/bucket_000
+  processed_dir: data/bucket_005
   vocab_size: 49152
   max_seq_len: 4096
   seed: 42
@@ -92,16 +91,16 @@ train:
   device: cuda
   use_compile: true
   use_bf16_weights: true
-  checkpoints_dir: checkpoints_1.3b_stage1a
-  logs_dir: logs/stage1a
+  checkpoints_dir: checkpoints_1.3b_stage1b
+  logs_dir: logs/stage1b
   keep_last_checkpoints: 2
-  pretrain_micro_batch_size: 16
-  pretrain_grad_accum_steps: 4
+  pretrain_micro_batch_size: 4
+  pretrain_grad_accum_steps: 16
   pretrain_total_steps: 83920
   pretrain_warmup_steps: 1000
   pretrain_phase_a_ratio: 0.591
   pretrain_decay_start_ratio: 0.818
-  pretrain_save_stable_snapshot: false
+  pretrain_save_stable_snapshot: true
   pretrain_muon_lr: 0.003
   pretrain_adamw_lr: 0.0006
   pretrain_engram_lr_mult: 4.0
@@ -112,7 +111,7 @@ train:
   pretrain_eval_max_batches: 50
   pretrain_save_interval: 500
   pretrain_log_interval: 10
-  pretrain_probe_interval: 5000
+  pretrain_probe_interval: 4000
   phase_b_prior:
     - 0.45
     - 0.33

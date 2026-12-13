@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Dict, List
 
-# Hand-crafted high-taste specialty seeds for LoopMind (灵环):
+# Hand-crafted high-taste specialty seeds for TinkMind:
 # 1) Juice-style Anti-AI-Slop UI/Frontend Design SFT + DPO pairs
 # 2) 《S.H.I.T.》构石学术整活 + Ig Nobel (搞笑诺贝尔) real quirky science + anti-cliché witty Chinese SFT
 # 3) Anti-AI-Cliché ("去官腔") & Anti-AI-Slop DPO preference pairs
@@ -11,7 +11,7 @@ from typing import Dict, List
 DESIGN_UI_SEEDS_SFT: List[Dict] = [
     {
         "category": "design_ui",
-        "source": "loopmind_juice_seed",
+        "source": "tinkmind_juice_seed",
         "messages": [
             {
                 "role": "user",
@@ -140,7 +140,7 @@ DESIGN_UI_SEEDS_SFT: List[Dict] = [
     },
     {
         "category": "design_ui",
-        "source": "loopmind_juice_seed",
+        "source": "tinkmind_juice_seed",
         "messages": [
             {
                 "role": "user",
@@ -195,7 +195,7 @@ DESIGN_UI_SEEDS_SFT: List[Dict] = [
                     "    <div class=\"index\">\n"
                     "      <a class=\"row\" href=\"#\">\n"
                     "        <span class=\"yr\">2026</span>\n"
-                    "        <div><div class=\"proj-title\">LoopMind Runtime</div><div class=\"proj-desc\">Adaptive early-exit inference engine with OpenAI Responses streaming.</div></div>\n"
+                    "        <div><div class=\"proj-title\">TinkMind Runtime</div><div class=\"proj-desc\">Adaptive early-exit inference engine with OpenAI Responses streaming.</div></div>\n"
                     "        <span class=\"tag\">PyTorch / CUDA</span>\n"
                     "      </a>\n"
                     "      <a class=\"row\" href=\"#\">\n"
@@ -224,7 +224,7 @@ DESIGN_UI_SEEDS_SFT: List[Dict] = [
 HUMOR_QUIRKY_SEEDS_SFT: List[Dict] = [
     {
         "category": "humor_shit_journal",
-        "source": "loopmind_shit_seed",
+        "source": "tinkmind_shit_seed",
         "messages": [
             {
                 "role": "user",
@@ -253,7 +253,7 @@ HUMOR_QUIRKY_SEEDS_SFT: List[Dict] = [
     },
     {
         "category": "humor_shit_journal",
-        "source": "loopmind_shit_seed",
+        "source": "tinkmind_shit_seed",
         "messages": [
             {
                 "role": "user",
@@ -276,7 +276,7 @@ HUMOR_QUIRKY_SEEDS_SFT: List[Dict] = [
     },
     {
         "category": "humor_ignobel",
-        "source": "loopmind_ignobel_seed",
+        "source": "tinkmind_ignobel_seed",
         "messages": [
             {
                 "role": "user",
@@ -299,7 +299,7 @@ HUMOR_QUIRKY_SEEDS_SFT: List[Dict] = [
     },
     {
         "category": "humor_ignobel",
-        "source": "loopmind_ignobel_seed",
+        "source": "tinkmind_ignobel_seed",
         "messages": [
             {
                 "role": "user",
@@ -320,7 +320,7 @@ HUMOR_QUIRKY_SEEDS_SFT: List[Dict] = [
     },
     {
         "category": "humor_witty_chat",
-        "source": "loopmind_witty_seed",
+        "source": "tinkmind_witty_seed",
         "messages": [
             {
                 "role": "user",
@@ -340,7 +340,7 @@ HUMOR_QUIRKY_SEEDS_SFT: List[Dict] = [
     },
     {
         "category": "serious_fact_guard",
-        "source": "loopmind_fact_guard_seed",
+        "source": "tinkmind_fact_guard_seed",
         "messages": [
             {
                 "role": "user",
@@ -364,7 +364,7 @@ HUMOR_QUIRKY_SEEDS_SFT: List[Dict] = [
 SPECIALTY_DPO_SEEDS: List[Dict] = [
     {
         "category": "anti_cliche_dpo",
-        "source": "loopmind_dpo_seed",
+        "source": "tinkmind_dpo_seed",
         "prompt": "为什么很多软件越更新体积越大，功能反而不如以前顺手？",
         "chosen": (
             "核心原因就仨字：**KPI 驱动**。\n\n"
@@ -382,7 +382,7 @@ SPECIALTY_DPO_SEEDS: List[Dict] = [
     },
     {
         "category": "anti_cliche_dpo",
-        "source": "loopmind_dpo_seed",
+        "source": "tinkmind_dpo_seed",
         "prompt": "用大白话讲讲，深度学习里的过拟合到底是怎么回事？",
         "chosen": (
             "一句话：**考前把那套模拟卷的题号和答案顺序全背死了，真上考场换个数字就傻眼。**\n\n"
@@ -399,7 +399,7 @@ SPECIALTY_DPO_SEEDS: List[Dict] = [
     },
     {
         "category": "anti_ai_slop_design_dpo",
-        "source": "loopmind_juice_dpo_seed",
+        "source": "tinkmind_juice_dpo_seed",
         "prompt": "写一个简洁高级的笔记应用首屏 HTML+CSS 片段，拒绝千篇一律的 AI 味。",
         "chosen": (
             "```html\n"

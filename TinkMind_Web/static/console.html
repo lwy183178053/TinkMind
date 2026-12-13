@@ -1,0 +1,1212 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>TinkMind · 节点与模型</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <style>
+    :root {
+      --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    }
+
+    :root,
+    [data-theme="dark"] {
+      --bg-page: #0A0A0B;
+      --bg-subtle: #111112;
+      --bg-surface: #161618;
+      --bg-hover: #202024;
+      --border: #26262A;
+      --border-strong: #36363C;
+      --text-primary: #F4F4F5;
+      --text-secondary: #A1A1AA;
+      --text-muted: #71717A;
+      --accent: #2563EB;
+      --success: #22C55E;
+      --danger: #EF4444;
+    }
+
+    [data-theme="light"] {
+      --bg-page: #FFFFFF;
+      --bg-subtle: #F7F7F8;
+      --bg-surface: #FFFFFF;
+      --bg-hover: #F3F4F6;
+      --border: #E5E7EB;
+      --border-strong: #D1D5DB;
+      --text-primary: #111111;
+      --text-secondary: #4B5563;
+      --text-muted: #6B7280;
+      --accent: #2563EB;
+      --success: #16A34A;
+      --danger: #DC2626;
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--bg-page);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button,
+    input,
+    select,
+    textarea {
+      font-family: inherit;
+      color: inherit;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    /* ==================== Auth Gate ==================== */
+
+    .gate-wrap {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+
+    .gate-card {
+      width: 100%;
+      max-width: 360px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .gate-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .gate-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .gate-form {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .gate-err {
+      font-size: 12px;
+      color: var(--danger);
+      min-height: 18px;
+    }
+
+    /* ==================== Dashboard Shell ==================== */
+
+    .console-shell {
+      max-width: 820px;
+      margin: 0 auto;
+      padding: 24px 20px 48px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .console-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .console-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .panel {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .panel-title {
+      margin: 0;
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .panel-meta {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    /* ==================== Controls ==================== */
+
+    .field-input {
+      width: 100%;
+      height: 34px;
+      padding: 0 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+      font-size: 13px;
+      outline: none;
+    }
+
+    .field-input:focus,
+    .field-select:focus,
+    .field-textarea:focus {
+      border-color: var(--accent);
+    }
+
+    .field-select {
+      width: 100%;
+      height: 34px;
+      padding: 0 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+      font-size: 13px;
+      outline: none;
+    }
+
+    .field-label {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .field-textarea {
+      width: 100%;
+      min-height: 92px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+      font-size: 13px;
+      line-height: 1.55;
+      resize: vertical;
+      outline: none;
+    }
+
+    .input-unit-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .input-unit-wrap .field-input {
+      padding-right: 32px;
+    }
+
+    .input-unit-suffix {
+      position: absolute;
+      right: 10px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      pointer-events: none;
+    }
+
+    .btn {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+    }
+
+    .btn:hover:not(:disabled) {
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+    }
+
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #FFFFFF;
+    }
+
+    .btn.primary:hover:not(:disabled) {
+      opacity: 0.92;
+      color: #FFFFFF;
+    }
+
+    .btn.danger:hover:not(:disabled) {
+      border-color: var(--danger);
+      color: var(--danger);
+    }
+
+    .btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    /* ==================== Nodes ==================== */
+
+    .nodes-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .node-card {
+      padding: 12px;
+      border-radius: 10px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .node-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .node-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--success);
+      flex-shrink: 0;
+    }
+
+    .node-name {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .mono-badge {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    .node-gpu-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+
+    .vram-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .vram-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .vram-bar {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--border);
+      overflow: hidden;
+    }
+
+    .vram-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--accent);
+      transition: width 0.25s ease;
+    }
+
+    .models-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .empty-row {
+      padding: 16px 8px;
+      text-align: center;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    /* ==================== Providers ==================== */
+
+    .provider-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .provider-row {
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .provider-main {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .provider-title {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .provider-meta {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .provider-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .provider-form {
+      padding: 12px;
+      border-radius: 10px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .provider-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .provider-grid .span-2 {
+      grid-column: 1 / -1;
+    }
+
+    .provider-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .status-msg {
+      font-size: 12px;
+      color: var(--text-muted);
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .status-msg.ok {
+      color: var(--success);
+    }
+
+    .status-msg.err {
+      color: var(--danger);
+    }
+
+    .form-btns {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    @media (max-width: 600px) {
+      .provider-grid {
+        grid-template-columns: 1fr;
+      }
+      .provider-row {
+        flex-direction: column;
+        align-items: stretch;
+      }
+      .provider-actions {
+        justify-content: flex-end;
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- Token Login Gate -->
+  <main id="gate-view" class="gate-wrap">
+    <section class="gate-card" aria-label="控制台验证">
+      <div class="gate-head">
+        <h1 class="gate-title">TinkMind · 管理验证</h1>
+        <button id="btn-theme-gate" class="btn" type="button">浅色</button>
+      </div>
+      <form id="auth-form" class="gate-form" autocomplete="off">
+        <input id="auth-token-input" class="field-input" type="password" placeholder="Admin Token" autocomplete="off" required />
+        <button id="btn-auth-submit" class="btn primary" type="submit">验证进入</button>
+        <div id="auth-error" class="gate-err" aria-live="polite"></div>
+      </form>
+    </section>
+  </main>
+
+  <!-- Authenticated Console Dashboard -->
+  <main id="dashboard-view" class="console-shell hidden">
+    <header class="console-header">
+      <h1 class="console-title">TinkMind · 节点与模型</h1>
+      <div class="header-actions">
+        <button id="btn-theme-dash" class="btn" type="button">浅色</button>
+        <button id="btn-logout" class="btn" type="button">退出登录</button>
+      </div>
+    </header>
+
+    <section class="panel" aria-label="算力节点">
+      <div class="panel-head">
+        <h2 class="panel-title">算力节点</h2>
+        <span id="nodes-count" class="panel-meta">0 在线</span>
+      </div>
+      <div id="nodes-list" class="nodes-list"></div>
+    </section>
+
+    <section class="panel" aria-label="外部 OpenAI 模型">
+      <div class="panel-head">
+        <h2 class="panel-title">外部 OpenAI 模型</h2>
+        <span id="providers-count" class="panel-meta">0 个配置</span>
+      </div>
+      <div id="provider-list" class="provider-list"></div>
+
+      <form id="provider-form" class="provider-form" autocomplete="off">
+        <div class="provider-grid">
+          <input id="prov-name" class="field-input" type="text" placeholder="名称 (如 OpenAI)" required />
+          <input id="prov-model-id" class="field-input" type="text" placeholder="模型 ID (逗号分隔)" required />
+          <input id="prov-base-url" class="field-input span-2" type="text" placeholder="API Base URL (含 /v1)" required />
+          <input id="prov-api-key" class="field-input" type="password" placeholder="API Key (sk-...)" autocomplete="off" required />
+          <div class="input-unit-wrap">
+            <input id="prov-ctx-k" class="field-input" type="number" min="1" step="1" value="128" placeholder="上下文长度" required />
+            <span class="input-unit-suffix">K</span>
+          </div>
+        </div>
+        <div class="provider-footer">
+          <span id="provider-status-msg" class="status-msg" aria-live="polite"></span>
+          <div class="form-btns">
+            <button id="btn-prov-test" class="btn" type="button">测试</button>
+            <button id="btn-prov-add" class="btn primary" type="submit">添加</button>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <section class="panel" aria-label="系统提示词">
+      <div class="panel-head">
+        <h2 class="panel-title">系统提示词</h2>
+        <span id="sys-prompt-len" class="panel-meta">0 字</span>
+      </div>
+      <form id="settings-form" class="provider-form" autocomplete="off">
+        <textarea id="sys-prompt-input" class="field-textarea" rows="4" placeholder="默认系统提示词"></textarea>
+        <div class="provider-footer">
+          <span id="settings-status-msg" class="status-msg" aria-live="polite"></span>
+          <div class="form-btns">
+            <button id="btn-sys-reset" class="btn" type="button">恢复默认</button>
+            <button id="btn-sys-save" class="btn primary" type="submit">保存</button>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <section class="panel" aria-label="联网搜索与 Agent">
+      <div class="panel-head">
+        <h2 class="panel-title">联网搜索与 Agent</h2>
+        <span id="search-meta-badge" class="panel-meta">builtin</span>
+      </div>
+      <form id="agent-settings-form" class="provider-form" autocomplete="off">
+        <div class="provider-grid">
+          <label class="field-label">
+            <span>搜索引擎</span>
+            <select id="search-engine" class="field-select">
+              <option value="builtin">内置免费融合 (DDG + Google News)</option>
+              <option value="tavily">Tavily Search API</option>
+              <option value="bocha">Bocha 博查搜索 API</option>
+              <option value="serper">Serper (Google Search API)</option>
+              <option value="brave">Brave Search API</option>
+              <option value="searxng">SearXNG 自建节点</option>
+            </select>
+          </label>
+          <label class="field-label">
+            <span>工具调用上限 (0=50轮)</span>
+            <input id="max-tool-rounds" class="field-input" type="number" min="0" max="50" step="1" value="20" />
+          </label>
+          <input id="search-api-key" class="field-input" type="password" placeholder="搜索 API Key (内置模式可留空)" autocomplete="off" />
+          <input id="search-base-url" class="field-input" type="text" placeholder="自定义端点 / SearXNG URL (可选)" />
+        </div>
+        <div class="provider-footer">
+          <span id="agent-status-msg" class="status-msg" aria-live="polite"></span>
+          <div class="form-btns">
+            <button id="btn-search-test" class="btn" type="button">试搜</button>
+            <button id="btn-agent-save" class="btn primary" type="submit">保存</button>
+          </div>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const THEME_STORAGE_KEY = "tinkmind_theme_v1";
+      const DEFAULT_CTX_LEN = 131072;
+      const DEFAULT_CTX_K = 128;
+      const basePath = window.location.pathname.replace(/\/+$/, "");
+
+      let pollTimer = null;
+      let currentTheme = "dark";
+
+      const $ = (id) => document.getElementById(id);
+      const el = {
+        gateView: $("gate-view"),
+        dashboardView: $("dashboard-view"),
+        authForm: $("auth-form"),
+        authTokenInput: $("auth-token-input"),
+        btnAuthSubmit: $("btn-auth-submit"),
+        authError: $("auth-error"),
+        btnThemeGate: $("btn-theme-gate"),
+        btnThemeDash: $("btn-theme-dash"),
+        btnLogout: $("btn-logout"),
+        nodesCount: $("nodes-count"),
+        nodesList: $("nodes-list"),
+        providersCount: $("providers-count"),
+        providerList: $("provider-list"),
+        providerForm: $("provider-form"),
+        provName: $("prov-name"),
+        provModelId: $("prov-model-id"),
+        provBaseUrl: $("prov-base-url"),
+        provApiKey: $("prov-api-key"),
+        provCtxK: $("prov-ctx-k"),
+        btnProvTest: $("btn-prov-test"),
+        btnProvAdd: $("btn-prov-add"),
+        providerStatusMsg: $("provider-status-msg"),
+        settingsForm: $("settings-form"),
+        sysPromptInput: $("sys-prompt-input"),
+        sysPromptLen: $("sys-prompt-len"),
+        btnSysReset: $("btn-sys-reset"),
+        btnSysSave: $("btn-sys-save"),
+        settingsStatusMsg: $("settings-status-msg"),
+        agentSettingsForm: $("agent-settings-form"),
+        searchMetaBadge: $("search-meta-badge"),
+        searchEngine: $("search-engine"),
+        maxToolRounds: $("max-tool-rounds"),
+        searchApiKey: $("search-api-key"),
+        searchBaseUrl: $("search-base-url"),
+        btnSearchTest: $("btn-search-test"),
+        btnAgentSave: $("btn-agent-save"),
+        agentStatusMsg: $("agent-status-msg"),
+      };
+
+      function escapeHtml(str) {
+        return String(str == null ? "" : str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      function formatContextShort(tokens) {
+        const val = Number(tokens || DEFAULT_CTX_LEN);
+        if (val >= 1024) return Math.round(val / 1024) + "K";
+        return String(Math.max(0, Math.round(val)));
+      }
+
+      function applyTheme(theme) {
+        currentTheme = theme === "light" ? "light" : "dark";
+        document.documentElement.setAttribute("data-theme", currentTheme);
+        const label = currentTheme === "dark" ? "浅色" : "深色";
+        if (el.btnThemeGate) el.btnThemeGate.textContent = label;
+        if (el.btnThemeDash) el.btnThemeDash.textContent = label;
+        try {
+          localStorage.setItem(THEME_STORAGE_KEY, currentTheme);
+        } catch (_) {}
+      }
+
+      function initTheme() {
+        let saved = "";
+        try {
+          saved = localStorage.getItem(THEME_STORAGE_KEY) || localStorage.getItem("tinkmind_theme") || "";
+        } catch (_) {}
+        applyTheme(saved === "light" ? "light" : "dark");
+      }
+
+      function stopPolling() {
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+      }
+
+      function showGate(errMsg) {
+        stopPolling();
+        el.dashboardView.classList.add("hidden");
+        el.gateView.classList.remove("hidden");
+        el.authError.textContent = errMsg || "";
+        if (el.authTokenInput) el.authTokenInput.focus();
+      }
+
+      function showDashboard() {
+        el.gateView.classList.add("hidden");
+        el.dashboardView.classList.remove("hidden");
+        el.authError.textContent = "";
+        loadNodes();
+        loadProviders();
+        loadSettings();
+        stopPolling();
+        pollTimer = setInterval(loadNodes, 5000);
+      }
+
+      function setProviderStatus(msg, kind) {
+        el.providerStatusMsg.textContent = msg || "";
+        el.providerStatusMsg.className = "status-msg" + (kind ? " " + kind : "");
+      }
+
+      function setSettingsStatus(msg, kind) {
+        el.settingsStatusMsg.textContent = msg || "";
+        el.settingsStatusMsg.className = "status-msg" + (kind ? " " + kind : "");
+      }
+
+      function setAgentStatus(msg, kind) {
+        el.agentStatusMsg.textContent = msg || "";
+        el.agentStatusMsg.className = "status-msg" + (kind ? " " + kind : "");
+      }
+
+      function syncSysPromptLen() {
+        const len = (el.sysPromptInput.value || "").trim().length;
+        el.sysPromptLen.textContent = len + " 字";
+      }
+
+      function applySettingsPayload(data) {
+        if (!data) return;
+        el.sysPromptInput.value = data.system_prompt || "";
+        syncSysPromptLen();
+        const eng = data.search_engine || "builtin";
+        el.searchEngine.value = eng;
+        el.searchMetaBadge.textContent = eng + (data.search_api_key_masked ? " · " + data.search_api_key_masked : "");
+        el.maxToolRounds.value = String(data.max_tool_rounds != null ? data.max_tool_rounds : 20);
+        el.searchBaseUrl.value = data.search_base_url || "";
+        el.searchApiKey.value = "";
+        el.searchApiKey.placeholder = data.search_api_key_masked
+          ? "已配置 (" + data.search_api_key_masked + ")，留空保持不变"
+          : "搜索 API Key (内置模式可留空)";
+      }
+
+      async function loadSettings() {
+        try {
+          const { res, data } = await apiFetch("/api/settings");
+          if (res.status === 401 || res.status === 403) {
+            showGate("会话已失效，请重新验证");
+            return;
+          }
+          if (!res.ok || !data) return;
+          applySettingsPayload(data);
+        } catch (_) {}
+      }
+
+      async function apiFetch(subPath, options) {
+        const opts = Object.assign({ credentials: "same-origin" }, options || {});
+        const res = await fetch(basePath + subPath, opts);
+        let data = null;
+        try {
+          data = await res.json();
+        } catch (_) {
+          data = null;
+        }
+        return { res, data };
+      }
+
+      async function checkSession() {
+        try {
+          const { res } = await apiFetch("/api/session");
+          if (res.status === 200) {
+            showDashboard();
+          } else {
+            showGate("");
+          }
+        } catch (_) {
+          showGate("");
+        }
+      }
+
+      async function loadNodes() {
+        try {
+          const { res, data } = await apiFetch("/api/nodes");
+          if (res.status === 401 || res.status === 403) {
+            showGate("会话已失效，请重新验证");
+            return;
+          }
+          if (!res.ok) return;
+          const nodes = Array.isArray(data && data.nodes) ? data.nodes : [];
+          el.nodesCount.textContent = nodes.length + " 在线";
+          if (nodes.length === 0) {
+            el.nodesList.innerHTML = '<div class="empty-row">暂无在线算力节点</div>';
+            return;
+          }
+          el.nodesList.innerHTML = nodes
+            .map((n) => {
+              const name = n.name || n.node_id || "GPU Node";
+              const jobs = Number(n.active_jobs || 0);
+              const gpuName = n.gpu_name || "CPU";
+              const gpuUtil = Number(n.gpu_util_pct || 0);
+              const vramUsed = Number(n.vram_used_mb || 0);
+              const vramTotal = Number(n.vram_total_mb || 0);
+              const vramPct = vramTotal > 0 ? Math.max(0, Math.min(100, (vramUsed / vramTotal) * 100)) : 0;
+              const models = Array.isArray(n.models) ? n.models : [];
+              const modelBadges = models.length > 0
+                ? models
+                    .map((m) =>
+                      '<span class="mono-badge">' +
+                        escapeHtml((m.id || m.name || "TinkMind-1.3B") + " · " + formatContextShort(m.context_length)) +
+                      "</span>"
+                    )
+                    .join("")
+                : '<span class="mono-badge">未加载模型</span>';
+
+              return (
+                '<div class="node-card">' +
+                  '<div class="node-head">' +
+                    '<div class="node-title-wrap">' +
+                      '<span class="status-dot" aria-label="在线"></span>' +
+                      '<span class="node-name">' + escapeHtml(name) + "</span>" +
+                    "</div>" +
+                    '<span class="mono-badge">' + escapeHtml(jobs + " 活跃任务") + "</span>" +
+                  "</div>" +
+                  '<div class="node-gpu-row">' +
+                    "<span>" + escapeHtml(gpuName) + "</span>" +
+                    '<span class="panel-meta">' + escapeHtml(gpuUtil.toFixed(0) + "%") + "</span>" +
+                  "</div>" +
+                  '<div class="vram-wrap">' +
+                    '<div class="vram-meta">' +
+                      "<span>显存</span>" +
+                      "<span>" + escapeHtml(Math.round(vramUsed) + " / " + Math.round(vramTotal) + " MB") + "</span>" +
+                    "</div>" +
+                    '<div class="vram-bar">' +
+                      '<div class="vram-fill" style="width:' + vramPct.toFixed(1) + '%"></div>' +
+                    "</div>" +
+                  "</div>" +
+                  '<div class="models-row">' + modelBadges + "</div>" +
+                "</div>"
+              );
+            })
+            .join("");
+        } catch (_) {}
+      }
+
+      async function loadProviders() {
+        try {
+          const { res, data } = await apiFetch("/api/providers");
+          if (res.status === 401 || res.status === 403) {
+            showGate("会话已失效，请重新验证");
+            return;
+          }
+          if (!res.ok) return;
+          const list = Array.isArray(data && data.providers) ? data.providers : [];
+          el.providersCount.textContent = list.length + " 个配置";
+          if (list.length === 0) {
+            el.providerList.innerHTML = '<div class="empty-row">暂无外部模型</div>';
+            return;
+          }
+          el.providerList.innerHTML = list
+            .map((p) => {
+              const modelsStr = Array.isArray(p.models) && p.models.length > 0 ? p.models.join(", ") : "-";
+              const ctxStr = formatContextShort(p.context_length || DEFAULT_CTX_LEN);
+              const keyMask = p.api_key_masked || "***";
+              return (
+                '<div class="provider-row">' +
+                  '<div class="provider-main">' +
+                    '<div class="provider-title">' +
+                      "<span>" + escapeHtml(p.name || p.id) + "</span>" +
+                      '<span class="mono-badge">' + escapeHtml(ctxStr) + "</span>" +
+                    "</div>" +
+                    '<div class="provider-meta">' + escapeHtml(modelsStr + " · " + keyMask) + "</div>" +
+                  "</div>" +
+                  '<div class="provider-actions">' +
+                    '<button class="btn" type="button" data-prov-test="' + escapeHtml(p.id) + '">测试</button>' +
+                    '<button class="btn danger" type="button" data-prov-del="' + escapeHtml(p.id) + '">删除</button>' +
+                  "</div>" +
+                "</div>"
+              );
+            })
+            .join("");
+        } catch (_) {}
+      }
+
+      async function testProvider(payload) {
+        setProviderStatus("测试连接中...", "");
+        try {
+          const { res, data } = await apiFetch("/api/providers/test", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          if (res.status === 401 || res.status === 403) {
+            showGate("会话已失效，请重新验证");
+            return;
+          }
+          if (res.ok && data && data.ok) {
+            const ms = data.latency_ms != null ? Math.round(data.latency_ms) + " ms" : "OK";
+            setProviderStatus("连接成功 · " + ms, "ok");
+          } else {
+            setProviderStatus((data && (data.error || data.detail)) || "连接失败", "err");
+          }
+        } catch (_) {
+          setProviderStatus("测试请求失败", "err");
+        }
+      }
+
+      el.authForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const token = (el.authTokenInput.value || "").trim();
+        if (!token) {
+          el.authError.textContent = "请输入 Token";
+          return;
+        }
+        el.btnAuthSubmit.disabled = true;
+        el.authError.textContent = "";
+        try {
+          const { res, data } = await apiFetch("/api/auth", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token }),
+          });
+          if (res.ok) {
+            el.authTokenInput.value = "";
+            showDashboard();
+          } else {
+            el.authError.textContent = (data && (data.detail || data.error)) || "验证失败";
+          }
+        } catch (_) {
+          el.authError.textContent = "网络请求失败";
+        } finally {
+          el.btnAuthSubmit.disabled = false;
+        }
+      });
+
+      el.btnLogout.addEventListener("click", async () => {
+        stopPolling();
+        try {
+          await apiFetch("/api/logout", { method: "POST" });
+        } catch (_) {}
+        showGate("");
+      });
+
+      el.providerList.addEventListener("click", async (e) => {
+        const testBtn = e.target.closest("[data-prov-test]");
+        if (testBtn) {
+          testProvider({ id: testBtn.dataset.provTest });
+          return;
+        }
+        const delBtn = e.target.closest("[data-prov-del]");
+        if (delBtn) {
+          const id = delBtn.dataset.provDel;
+          try {
+            const { res, data } = await apiFetch("/api/providers/" + encodeURIComponent(id), {
+              method: "DELETE",
+            });
+            if (res.status === 401 || res.status === 403) {
+              showGate("会话已失效，请重新验证");
+              return;
+            }
+            if (res.ok) {
+              setProviderStatus("已删除", "ok");
+              loadProviders();
+            } else {
+              setProviderStatus((data && (data.detail || data.error)) || "删除失败", "err");
+            }
+          } catch (_) {
+            setProviderStatus("删除请求失败", "err");
+          }
+        }
+      });
+
+      el.btnProvTest.addEventListener("click", () => {
+        const baseUrl = (el.provBaseUrl.value || "").trim();
+        const apiKey = (el.provApiKey.value || "").trim();
+        const modelRaw = (el.provModelId.value || "").trim();
+        const modelId = modelRaw.split(",").map((s) => s.trim()).filter(Boolean)[0] || "";
+        if (!baseUrl || !apiKey) {
+          setProviderStatus("请填写 Base URL 与 API Key", "err");
+          return;
+        }
+        testProvider({ base_url: baseUrl, api_key: apiKey, model_id: modelId });
+      });
+
+      el.providerForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const name = (el.provName.value || "").trim();
+        const baseUrl = (el.provBaseUrl.value || "").trim();
+        const apiKey = (el.provApiKey.value || "").trim();
+        const modelRaw = (el.provModelId.value || "").trim();
+        const ctxK = Math.max(1, Math.round(Number(el.provCtxK.value || DEFAULT_CTX_K) || DEFAULT_CTX_K));
+        const ctxLen = ctxK * 1024;
+        const models = modelRaw.split(",").map((s) => s.trim()).filter(Boolean);
+        if (!name || !baseUrl || !apiKey || models.length === 0) {
+          setProviderStatus("请完整填写模型配置", "err");
+          return;
+        }
+        el.btnProvAdd.disabled = true;
+        try {
+          const { res, data } = await apiFetch("/api/providers", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name,
+              base_url: baseUrl,
+              api_key: apiKey,
+              model_id: models[0],
+              models,
+              context_length: ctxLen,
+              context_length_k: ctxK,
+              enabled: true,
+            }),
+          });
+          if (res.status === 401 || res.status === 403) {
+            showGate("会话已失效，请重新验证");
+            return;
+          }
+          if (res.ok) {
+            el.provName.value = "";
+            el.provBaseUrl.value = "";
+            el.provApiKey.value = "";
+            el.provModelId.value = "";
+            el.provCtxK.value = String(DEFAULT_CTX_K);
+            setProviderStatus("已添加", "ok");
+            loadProviders();
+          } else {
+            setProviderStatus((data && (data.detail || data.error)) || "添加失败", "err");
+          }
+        } catch (_) {
+          setProviderStatus("添加请求失败", "err");
+        } finally {
+          el.btnProvAdd.disabled = false;
+        }
+      });
+
+      el.sysPromptInput.addEventListener("input", syncSysPromptLen);
+
+      el.settingsForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        el.btnSysSave.disabled = true;
+        setSettingsStatus("保存中...", "");
+        try {
+          const { res, data } = await apiFetch("/api/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ system_prompt: (el.sysPromptInput.value || "").trim() }),
+          });
+          if (res.status === 401 || res.status === 403) {
+            showGate("会话已失效，请重新验证");
+            return;
+          }
+          if (res.ok && data) {
+            el.sysPromptInput.value = data.system_prompt || "";
+            syncSysPromptLen();
+            setSettingsStatus("已保存", "ok");
+          } else {
+            setSettingsStatus((data && (data.detail || data.error)) || "保存失败", "err");
+          }
+        } catch (_) {
+          setSettingsStatus("保存请求失败", "err");
+        } finally {
+          el.btnSysSave.disabled = false;
+        }
+      });
+
+      el.btnSysReset.addEventListener("click", async () => {
+        el.btnSysReset.disabled = true;
+        setSettingsStatus("恢复中...", "");
+        try {
+          const { res, data } = await apiFetch("/api/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ reset: true }),
+          });
+          if (res.status === 401 || res.status === 403) {
+            showGate("会话已失效，请重新验证");
+            return;
+          }
+          if (res.ok && data) {
+            applySettingsPayload(data);
+            setSettingsStatus("已恢复默认", "ok");
+          } else {
+            setSettingsStatus((data && (data.detail || data.error)) || "恢复失败", "err");
+          }
+        } catch (_) {
+          setSettingsStatus("恢复请求失败", "err");
+        } finally {
+          el.btnSysReset.disabled = false;
+        }
+      });
+
+      el.agentSettingsForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        el.btnAgentSave.disabled = true;
+        setAgentStatus("保存中...", "");
+        try {
+          const rounds = Math.max(0, Math.min(50, Math.round(Number(el.maxToolRounds.value || 20))));
+          const payload = {
+            search_engine: el.searchEngine.value || "builtin",
+            search_base_url: (el.searchBaseUrl.value || "").trim(),
+            max_tool_rounds: Number.isFinite(rounds) ? rounds : 20,
+          };
+          const newKey = (el.searchApiKey.value || "").trim();
+          if (newKey) payload.search_api_key = newKey;
+          const { res, data } = await apiFetch("/api/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          if (res.status === 401 || res.status === 403) {
+            showGate("会话已失效，请重新验证");
+            return;
+          }
+          if (res.ok && data) {
+            applySettingsPayload(data);
+            setAgentStatus("已保存", "ok");
+          } else {
+            setAgentStatus((data && (data.detail || data.error)) || "保存失败", "err");
+          }
+        } catch (_) {
+          setAgentStatus("保存请求失败", "err");
+        } finally {
+          el.btnAgentSave.disabled = false;
+        }
+      });
+
+      el.btnSearchTest.addEventListener("click", async () => {
+        el.btnSearchTest.disabled = true;
+        setAgentStatus("试搜中...", "");
+        try {
+          const { res, data } = await apiFetch("/api/search/test", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ query: "贾玲 近况" }),
+          });
+          if (res.status === 401 || res.status === 403) {
+            showGate("会话已失效，请重新验证");
+            return;
+          }
+          const hits = data && data.result && Array.isArray(data.result.results) ? data.result.results : [];
+          const src = (data && data.result && data.result.source) || "-";
+          if (res.ok && hits.length > 0) {
+            setAgentStatus("成功 · " + src + " · " + hits.length + " 条 · " + Math.round(data.duration_ms || 0) + " ms", "ok");
+          } else {
+            setAgentStatus((data && data.result && (data.result.error || data.result.message)) || "无结果", "err");
+          }
+        } catch (_) {
+          setAgentStatus("试搜请求失败", "err");
+        } finally {
+          el.btnSearchTest.disabled = false;
+        }
+      });
+
+      const toggleTheme = () => applyTheme(currentTheme === "dark" ? "light" : "dark");
+      if (el.btnThemeGate) el.btnThemeGate.addEventListener("click", toggleTheme);
+      if (el.btnThemeDash) el.btnThemeDash.addEventListener("click", toggleTheme);
+
+      initTheme();
+      checkSession();
+    })();
+  </script>
+</body>
+</html>

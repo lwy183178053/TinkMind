@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""LoopMind Multi-CPU High-RAM ModelScope Corpus Factory Worker.
+"""TinkMind Multi-CPU High-RAM ModelScope Corpus Factory Worker.
 
 Runs standalone on headless multi-core CPU nodes (e.g. Colab High-RAM 8-vCPU / 50 GiB RAM)
 or locally to build the canonical 122B (22B lossless decoded + 100B curated) Chinese/English
-Zstd Parquet pretraining corpus on ModelScope (`AppleIsMyName/loopmind-datasets`):
+Zstd Parquet pretraining corpus on ModelScope (`AppleIsMyName/tinkmind-datasets`):
   - `pretrain/zh_web/*.parquet`
   - `pretrain/en_web/*.parquet`
   - `pretrain/code/*.parquet`
@@ -12,12 +12,12 @@ Zstd Parquet pretraining corpus on ModelScope (`AppleIsMyName/loopmind-datasets`
 
 Supports two autonomous phases:
   - `phase1_22b`:
-      Losslessly decodes assigned compiled 49k pretrain buckets from HF (`applewen/loopmind-datasets`),
+      Losslessly decodes assigned compiled 49k pretrain buckets from HF (`applewen/tinkmind-datasets`),
       runs multi-core hygiene filtering (strict ZH/EN+Code/Math purity, zero refusal slop,
       zero other-LLM identity, full untruncated docs with `char_len` metadata), classifies into
       the 5 domains, deduplicates via dual 64-bit fingerprints (exact normalized + 3-anchor),
       writes Zstd Parquet shards, saves exact sorted `uint64` hash index (`hashes_<bucket>.u64.zlib`),
-      and uploads directly to ModelScope `AppleIsMyName/loopmind-datasets`.
+      and uploads directly to ModelScope `AppleIsMyName/tinkmind-datasets`.
   - `phase2_100b`:
       Loads the complete merged 22B exact `uint64` hash index (`all_22b_hashes.u64.zlib`) plus a
       512 MiB `BloomDedup` snapshot, then curates high-quality multi-channel (ModelScope +
@@ -1308,16 +1308,16 @@ def main() -> None:
 
     slot_id = int(os.environ.get("SLOT_ID", "0"))
     phase = os.environ.get("PHASE", "phase1_22b").strip()
-    work = Path(os.environ.get("FACTORY_WORK_DIR", "/content/loopmind_factory"))
+    work = Path(os.environ.get("FACTORY_WORK_DIR", "/content/tinkmind_factory"))
     work.mkdir(parents=True, exist_ok=True)
 
     if _xxhash is None:
         raise RuntimeError("xxhash is required for deterministic 64-bit cross-phase deduplication hashes")
 
     hf_token = os.environ["HF_TOKEN"]
-    hf_repo = os.environ.get("HF_DATASET_REPO", "applewen/loopmind-datasets")
+    hf_repo = os.environ.get("HF_DATASET_REPO", "applewen/tinkmind-datasets")
     ms_token = os.environ["MODELSCOPE_TOKEN"]
-    ms_repo = os.environ.get("MODELSCOPE_DATASET_REPO", "AppleIsMyName/loopmind-datasets")
+    ms_repo = os.environ.get("MODELSCOPE_DATASET_REPO", "AppleIsMyName/tinkmind-datasets")
 
     _write_status(work, slot_id=slot_id, phase=phase, state="running", msg=f"Starting {phase} slot={slot_id}")
     try:

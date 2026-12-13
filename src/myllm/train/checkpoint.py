@@ -98,7 +98,7 @@ def _atomic_swap_dir(tmp_dir: Path, dst_dir: Path) -> None:
 
 class CheckpointManager:
     """
-    Windows-safe atomic full-parameter checkpoint manager for all 4 LoopMind stages:
+    Windows-safe atomic full-parameter checkpoint manager for all 4 TinkMind stages:
     Stage 1 (Pretrain), Stage 2 (Full-SFT), Stage 3 (Full-GRPO/RLVR), and Stage 4 (Full-DPO/SimPO).
     Preserves `model.safetensors`, MoE dynamic bias buffers, optimizer, scheduler,
     dataset cursor, RNG states, and metrics history.

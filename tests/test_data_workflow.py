@@ -259,7 +259,7 @@ def test_push_dataset_hf_dry_run_and_integrity(tmp_path: Path) -> None:
 
     result = push_hf.run_push_pipeline(
         data_root=out_root,
-        repo_id="applewen/loopmind-datasets",
+        repo_id="applewen/tinkmind-datasets",
         push_tokenizer=True,
         buckets="0",
         dry_run=True,
@@ -303,12 +303,12 @@ def test_colab_hub_train_ctl_helpers_runtime_yaml_and_tarball(tmp_path: Path) ->
 
     work_dir = tmp_path / "vm"
     (work_dir / "configs").mkdir(parents=True)
-    src_cfg = Path(__file__).resolve().parents[1] / "configs" / "loopmind_1.3b_stage1a.yaml"
-    shutil.copy2(src_cfg, work_dir / "configs" / "loopmind_1.3b_stage1a.yaml")
+    src_cfg = Path(__file__).resolve().parents[1] / "configs" / "tinkmind_1.3b_stage1a.yaml"
+    shutil.copy2(src_cfg, work_dir / "configs" / "tinkmind_1.3b_stage1a.yaml")
 
     rt_single, man_single = ctl.write_runtime_config(
         work_dir=work_dir,
-        base_config_rel="configs/loopmind_1.3b_stage1a.yaml",
+        base_config_rel="configs/tinkmind_1.3b_stage1a.yaml",
         bucket_names=["bucket_000"],
     )
     assert man_single is None
@@ -316,7 +316,7 @@ def test_colab_hub_train_ctl_helpers_runtime_yaml_and_tarball(tmp_path: Path) ->
 
     rt_multi, man_multi = ctl.write_runtime_config(
         work_dir=work_dir,
-        base_config_rel="configs/loopmind_1.3b_stage1a.yaml",
+        base_config_rel="configs/tinkmind_1.3b_stage1a.yaml",
         bucket_names=[f"bucket_{i:03d}" for i in range(5)],
         checkpoints_dir_override="checkpoints_1.3b_custom",
     )
@@ -345,7 +345,7 @@ def test_colab_hub_train_ctl_helpers_runtime_yaml_and_tarball(tmp_path: Path) ->
     assert len(ds_from_runtime.datasets) == 5
     assert len(ds_from_runtime) >= 5
 
-    raw_bytes = b"LOOPMIND_1_3B_BINARY_PAYLOAD_" * 1024
+    raw_bytes = b"TINKMIND_1_3B_BINARY_PAYLOAD_" * 1024
     z_src = tmp_path / "pretrain_train_tokens.bin.zlib"
     z_src.write_bytes(zlib.compress(raw_bytes, level=3))
     out_bin = ctl.decompress_zlib_file(z_src)
@@ -359,7 +359,7 @@ def test_colab_hub_train_ctl_helpers_runtime_yaml_and_tarball(tmp_path: Path) ->
         names = tf.getnames()
     assert "pyproject.toml" in names
     assert "src/myllm/config.py" in names
-    assert "configs/loopmind_1.3b_stage1a.yaml" in names
+    assert "configs/tinkmind_1.3b_stage1a.yaml" in names
     assert "scripts/train_pretrain.py" in names
     assert "scripts/train_grpo.py" in names
     assert not any(n.startswith(("data/", "checkpoints/", "logs/")) for n in names)
@@ -391,12 +391,12 @@ def test_colab_hub_train_ctl_stage1c_prefix_and_ckpt_root_normalization(
 
     work_dir = tmp_path / "vm_1c"
     (work_dir / "configs").mkdir(parents=True)
-    src_1c = Path(__file__).resolve().parents[1] / "configs" / "loopmind_1.3b_stage1c_64k.yaml"
-    shutil.copy2(src_1c, work_dir / "configs" / "loopmind_1.3b_stage1c_64k.yaml")
+    src_1c = Path(__file__).resolve().parents[1] / "configs" / "tinkmind_1.3b_stage1c_64k.yaml"
+    shutil.copy2(src_1c, work_dir / "configs" / "tinkmind_1.3b_stage1c_64k.yaml")
 
     rt_1c, man_1c = ctl.write_runtime_config(
         work_dir=work_dir,
-        base_config_rel="configs/loopmind_1.3b_stage1c_64k.yaml",
+        base_config_rel="configs/tinkmind_1.3b_stage1c_64k.yaml",
         bucket_names=bucket_names,
         checkpoints_dir_override="checkpoints_1.3b_64k/",
     )
@@ -431,7 +431,7 @@ def test_colab_hub_train_ctl_stage1c_prefix_and_ckpt_root_normalization(
             "colab_hub_train_ctl.py",
             "launch",
             "--config",
-            "configs/loopmind_1.3b_stage1c_64k.yaml",
+            "configs/tinkmind_1.3b_stage1c_64k.yaml",
             "--buckets",
             "0-1",
             "--prefix",
@@ -458,15 +458,15 @@ def test_colab_hub_train_ctl_stage1c_prefix_and_ckpt_root_normalization(
         accel="G4",
         fallback="H100",
         min_vram=70,
-        config_rel="configs/loopmind_1.3b_stage1b.yaml",
+        config_rel="configs/tinkmind_1.3b_stage1b.yaml",
         bucket_idx=5,
         bucket_tokens=2_000_000_000,
         seq_len=4096,
         wait_retry_sec=10,
         max_retries=1,
         hf_token="",
-        hf_dataset_repo="applewen/loopmind-datasets",
-        hf_ckpt_repo="applewen/loopmind-ckpts",
+        hf_dataset_repo="applewen/tinkmind-datasets",
+        hf_ckpt_repo="applewen/tinkmind-ckpts",
         sync_interval_min=15,
         buckets_spec="5-8",
         require_prepacked=True,

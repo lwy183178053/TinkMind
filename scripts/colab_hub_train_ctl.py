@@ -5,12 +5,12 @@ Runs completely without modifying live `h3-hub` or interfering with `MiniMax-H3`
   2. Uploads a slim MyLLM code archive (~250 KB) directly to the Colab VM (`/content/MyLLM`)
      over the Colab Jupyter Contents API (zero local data traffic).
   3. Syncs `tokenizers/bpe_49k/` & `compiled/bpe_49k/pretrain/bucket_XXX/` directly between Colab VM and `HF_DATASET_REPO`
-     (e.g. `applewen/loopmind-datasets`) — preferring locally pre-packed compact buckets
+     (e.g. `applewen/tinkmind-datasets`) — preferring locally pre-packed compact buckets
      (`--require-prepacked` fails fast instead of wasting GPU hours on CPU tokenization), with
      transparent `.zlib` decompression and multi-bucket `buckets_manifest.json` runtime config override.
   4. Launches `scripts/train_pretrain.py` with a disk-safe, deduplicated background checkpoint sync
      loop pushing `latest.json`, the latest `step_*` dir, `stable_end`, `final`, and `logs`
-     to `HF_CKPT_REPO` (e.g. `applewen/loopmind-ckpts`).
+     to `HF_CKPT_REPO` (e.g. `applewen/tinkmind-ckpts`).
 
 Environment variables (NEVER hardcode secrets in code):
   H3_HUB_SSH_HOST     SSH host running Docker container `h3-hub`
@@ -18,8 +18,8 @@ Environment variables (NEVER hardcode secrets in code):
   H3_HUB_SSH_PASS     SSH password (or use SSH key)
   H3_HUB_ADMIN_TOKEN  `X-Admin-Token` for `h3-hub`
   HF_TOKEN            HuggingFace Write token (reads HF_TOKEN / HUGGING_FACE_HUB_TOKEN)
-  HF_DATASET_REPO     Public HF dataset repo (NO README.md; default: applewen/loopmind-datasets)
-  HF_CKPT_REPO        Public HF model repo   (NO README.md; default: applewen/loopmind-ckpts)
+  HF_DATASET_REPO     Public HF dataset repo (NO README.md; default: applewen/tinkmind-datasets)
+  HF_CKPT_REPO        Public HF model repo   (NO README.md; default: applewen/tinkmind-ckpts)
 """
 
 from __future__ import annotations
@@ -374,7 +374,7 @@ async def main():
         r = await cl.post(
             "http://127.0.0.1:8000/api/llm/gpus/{node_id}/stop",
             headers={{"X-Admin-Token": {json.dumps(admin_token)}}},
-            json={{"reason": "loopmind_ctl_stop", "delete": {str(bool(delete))}}},
+            json={{"reason": "tinkmind_ctl_stop", "delete": {str(bool(delete))}}},
         )
         print("Stop:", r.status_code, r.text)
 asyncio.run(main())
@@ -420,14 +420,14 @@ async def main():
     jheaders = {{"X-Colab-Runtime-Proxy-Token": tok, "X-Colab-Client-Agent": "colab-cli", "Accept": "application/json"}}
     params = {{"authuser": "0", "colab-runtime-proxy-token": tok}}
     async with httpx.AsyncClient(timeout=30.0) as cl:
-        sr = await cl.post(f"{{base}}/api/sessions", params=params, headers=jheaders, json={{"path": "loopmind_probe.ipynb", "type": "notebook", "name": "loopmind_probe", "kernel": {{"name": "python3"}}}})
+        sr = await cl.post(f"{{base}}/api/sessions", params=params, headers=jheaders, json={{"path": "tinkmind_probe.ipynb", "type": "notebook", "name": "tinkmind_probe", "kernel": {{"name": "python3"}}}})
         sr.raise_for_status()
         kid = (sr.json().get("kernel") or {{}}).get("id") or sr.json().get("id")
         ws_url = f"wss://{{base.split('://', 1)[-1]}}/api/kernels/{{kid}}/channels?session_id={{uuid.uuid4().hex}}&authuser=0&colab-runtime-proxy-token={{quote(tok)}}"
         msg_id = uuid.uuid4().hex
         req = {{
             "channel": "shell",
-            "header": {{"msg_id": msg_id, "username": "loopmind", "session": uuid.uuid4().hex, "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "msg_type": "execute_request", "version": "5.3"}},
+            "header": {{"msg_id": msg_id, "username": "tinkmind", "session": uuid.uuid4().hex, "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "msg_type": "execute_request", "version": "5.3"}},
             "parent_header": {{}},
             "metadata": {{}},
             "content": {{"code": {json.dumps(vm_probe)}, "silent": False, "store_history": False, "user_expressions": {{}}, "allow_stdin": False, "stop_on_error": True}},
@@ -869,7 +869,7 @@ elif [ "{resume_from}" != "none" ] && [ -n "{resume_from}" ]; then
   fi
 fi
 
-# 6. Launch LoopMind-1.3B V1 Pretraining with generated runtime config
+# 6. Launch TinkMind-1.3B V1 Pretraining with generated runtime config
 {{train_cmd}}
 ''', encoding="utf-8")
 os.chmod(runner_sh, 0o755)
@@ -960,7 +960,7 @@ async def main():
             f"{{base}}/api/sessions",
             params=params,
             headers=jheaders,
-            json={{"path": "loopmind.ipynb", "type": "notebook", "name": "loopmind", "kernel": {{"name": "python3"}}}},
+            json={{"path": "tinkmind.ipynb", "type": "notebook", "name": "tinkmind", "kernel": {{"name": "python3"}}}},
             timeout=25.0,
         )
         sr.raise_for_status()
@@ -969,7 +969,7 @@ async def main():
         msg_id = uuid.uuid4().hex
         req = {{
             "channel": "shell",
-            "header": {{"msg_id": msg_id, "username": "loopmind", "session": uuid.uuid4().hex, "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "msg_type": "execute_request", "version": "5.3"}},
+            "header": {{"msg_id": msg_id, "username": "tinkmind", "session": uuid.uuid4().hex, "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "msg_type": "execute_request", "version": "5.3"}},
             "parent_header": {{}},
             "metadata": {{}},
             "content": {{"code": VM_CODE, "silent": False, "store_history": False, "user_expressions": {{}}, "allow_stdin": False, "stop_on_error": True}},
@@ -992,7 +992,7 @@ async def main():
                     saw_reply = True
                 elif mt == "status" and c.get("execution_state") == "idle":
                     saw_idle = True
-        print(f"[ctl] Node {{node_id}} running detached LoopMind-1.3B pipeline.", flush=True)
+        print(f"[ctl] Node {{node_id}} running detached TinkMind-1.3B pipeline.", flush=True)
     await db.close()
 
 asyncio.run(main())
@@ -1001,7 +1001,7 @@ asyncio.run(main())
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Headless LoopMind-1.3B Colab GPU controller via h3-hub")
+    parser = argparse.ArgumentParser(description="Headless TinkMind-1.3B Colab GPU controller via h3-hub")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="Show Colab CU balance, eligible GPUs, and active hub nodes")
@@ -1014,11 +1014,11 @@ def main() -> None:
     p_stop.add_argument("node_id", type=str)
     p_stop.add_argument("--keep-record", action="store_true")
 
-    p_launch = sub.add_parser("launch", help="Allocate G4/H100/A100, sync HF dataset/ckpts & start LoopMind-1.3B pretrain")
+    p_launch = sub.add_parser("launch", help="Allocate G4/H100/A100, sync HF dataset/ckpts & start TinkMind-1.3B pretrain")
     p_launch.add_argument("--accel", default="G4")
     p_launch.add_argument("--fallback", default="H100")
     p_launch.add_argument("--min-vram", type=int, default=70)
-    p_launch.add_argument("--config", default="configs/loopmind_1.3b_stage1a.yaml")
+    p_launch.add_argument("--config", default="configs/tinkmind_1.3b_stage1a.yaml")
     p_launch.add_argument("--bucket-idx", type=int, default=0)
     p_launch.add_argument("--buckets", type=str, default=None, help="Bucket list/range e.g. '0' or '0-4'")
     p_launch.add_argument("--prefix", type=str, default="bucket", help="Bucket directory prefix (e.g. 'bucket' or 'bucket_64k')")
@@ -1081,8 +1081,8 @@ def main() -> None:
             wait_retry_sec=args.wait_retry_sec,
             max_retries=args.max_retries,
             hf_token=hf_tok,
-            hf_dataset_repo=os.environ.get("HF_DATASET_REPO", "applewen/loopmind-datasets").strip(),
-            hf_ckpt_repo=os.environ.get("HF_CKPT_REPO", "applewen/loopmind-ckpts").strip(),
+            hf_dataset_repo=os.environ.get("HF_DATASET_REPO", "applewen/tinkmind-datasets").strip(),
+            hf_ckpt_repo=os.environ.get("HF_CKPT_REPO", "applewen/tinkmind-ckpts").strip(),
             sync_interval_min=args.sync_interval_min,
             buckets_spec=args.buckets,
             prefix=args.prefix,

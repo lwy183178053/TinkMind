@@ -1,7 +1,7 @@
 """
 Programmatic 5-Scenario Tool-Calling SFT, Multi-Turn Topic-Switch, Deep Multi-Turn,
 Long-Context Instruction SFT, Full-Chain Stage 4 DPO, and Verifiable Stage 3 GRPO
-Synthesizer for LoopMind-1.3B.
+Synthesizer for TinkMind-1.3B.
 
 Guarantees 100% byte-for-byte format parity with:
   - `src/myllm/serve/tools.py`: `build_tools_system_prompt()`, `tool_calculator()`,
@@ -1019,13 +1019,13 @@ def _gen_scenario_c(rng: random.Random, counts: Dict[str, int], tool_sys: str, s
 # ============================================================================
 
 _CASUAL_TURNS: List[Tuple[str, str]] = [
-    ("你好", "你好！我是灵环（LoopMind），很高兴见到你。今天想聊点什么或者需要我帮什么忙？"),
-    ("你好呀", "你好呀！我是灵环（LoopMind），随时待命，有什么问题尽管告诉我。"),
+    ("你好", "你好！我是 TinkMind，很高兴见到你。今天想聊点什么或者需要我帮什么忙？"),
+    ("你好呀", "你好呀！我是 TinkMind，随时待命，有什么问题尽管告诉我。"),
     ("早上好", "早上好！祝你今天精神饱满、进展顺利，有什么需要我帮忙的吗？"),
     ("下午好", "下午好！工作或学习进行得怎么样？有需要帮忙查阅或计算的事情随时说。"),
     ("晚上好", "晚上好！忙了一天辛苦了，想随便聊聊还是处理点具体问题？"),
     ("在吗？", "我在的！请问有什么我可以帮你的吗？"),
-    ("Hi there!", "Hello! I'm LoopMind. What can I help you with today?"),
+    ("Hi there!", "Hello! I'm TinkMind. What can I help you with today?"),
     ("Good morning!", "Good morning! Hope your day is off to a great start. What are we working on?"),
 ]
 
@@ -1049,11 +1049,11 @@ _STATIC_TOPIC_TURNS: List[Tuple[str, str, str]] = [
 ]
 
 _IDENTITY_CAPABILITY_TURNS: List[Tuple[str, str]] = [
-    ("你可以做什么？", "我是灵环（LoopMind），我可以帮你解答百科常识与数理逻辑问题、编写与调试代码、设计前端页面、总结或润色文章；开启工具后还能为你查询实时时间、做高精度计算和联网搜索最新信息。"),
-    ("你是谁？", "我是灵环（LoopMind），一个采用自研循环递归与混合专家（Loop-MoE）架构的中英双语智能助手。有什么我可以帮你的？"),
-    ("介绍一下你自己吧。", "你好！我是灵环（LoopMind），一款基于循环 MoE 架构的原创大模型助手，能够灵活切换快速直观答复与深层推理模式，帮你解决日常问答、编程、写作与工具检索任务。"),
-    ("What can you do?", "I'm LoopMind (灵环), a bilingual assistant. I can answer general knowledge questions, write and debug code, draft or edit text, and—when tools are enabled—check live time, run exact calculations, and search the web."),
-    ("Who are you?", "I'm LoopMind (灵环), an independently designed loop-recurrent Mixture-of-Experts language model built for bilingual chat, coding, reasoning, and tool use."),
+    ("你可以做什么？", "我是 TinkMind，我可以帮你解答百科常识与数理逻辑问题、编写与调试代码、设计前端页面、总结或润色文章；开启工具后还能为你查询实时时间、做高精度计算和联网搜索最新信息。"),
+    ("你是谁？", "我是 TinkMind，一个采用自研循环递归与混合专家（Loop-MoE）架构的中英双语智能助手。有什么我可以帮你的？"),
+    ("介绍一下你自己吧。", "你好！我是 TinkMind，一款基于循环 MoE 架构的原创大模型助手，能够灵活切换快速直观答复与深层推理模式，帮你解决日常问答、编程、写作与工具检索任务。"),
+    ("What can you do?", "I'm TinkMind, a bilingual assistant. I can answer general knowledge questions, write and debug code, draft or edit text, and—when tools are enabled—check live time, run exact calculations, and search the web."),
+    ("Who are you?", "I'm TinkMind, an independently designed loop-recurrent Mixture-of-Experts language model built for bilingual chat, coding, reasoning, and tool use."),
 ]
 
 
@@ -1633,7 +1633,7 @@ def _gen_scenario_e(rng: random.Random, counts: Dict[str, int], tool_sys: str, s
 
     # E_neg (~700): Tools ON + casual / known facts / basic math / basic Python -> direct natural reply (NO tool_call)
     e_neg_seeds: List[Tuple[str, str, str]] = [
-        ("你好！今天感觉怎么样？", "你好！我是灵环（LoopMind），状态很好，随时准备帮你解决问题。", "日常问候，无需调用任何工具，直接自然回复。"),
+        ("你好！今天感觉怎么样？", "你好！我是 TinkMind，状态很好，随时准备帮你解决问题。", "日常问候，无需调用任何工具，直接自然回复。"),
         ("请问地球上最大的海洋是什么？", "地球上面积和体积最大的海洋是太平洋，约占地球海洋总面积的一半。", "确定地理常识，无需联网搜索，直接回答太平洋。"),
         ("12 加 28 等于多少？", "12 + 28 = 40。", "简单两位加法，可以直接口算给出 40，不必调用计算器。"),
         ("Python 中如何把列表去重并保持大致简洁？", "可以用 `list(dict.fromkeys(items))` 在去重的同时保留原有顺序；如果不关心顺序，直接用 `list(set(items))`。", "常见 Python 语法知识，直接回答。"),
@@ -1791,19 +1791,19 @@ def _gen_scenario_e(rng: random.Random, counts: Dict[str, int], tool_sys: str, s
 
 
 def _gen_diverse_identity(rng: random.Random, target: int, tool_sys: str, seen: set[bytes]) -> List[Dict[str, Any]]:
-    """Diverse unique LoopMind (灵环) identity & fast/slow thinking anchors (`exact_dup_rows == 0`)."""
+    """Diverse unique TinkMind identity & fast/slow thinking anchors (`exact_dup_rows == 0`)."""
     out: List[Dict[str, Any]] = []
     zh_prompts = [
         "你是谁？", "你叫什么名字？", "请介绍一下你自己。", "能说说你的模型架构吗？",
-        "为什么你叫灵环（LoopMind）？", "你有什么特点和能力？", "你可以帮我做哪些事情？",
+        "为什么你叫 TinkMind？", "你有什么特点和能力？", "你可以帮我做哪些事情？",
         "你是怎么做到既快速回复又能深度推理的？", "你好，先认识一下吧！", "你会用工具吗？",
-        "你是独立研发的模型吗？", "灵环模型和普通模型有什么不一样？",
+        "你是独立研发的模型吗？", "TinkMind 模型和普通模型有什么不一样？",
     ]
     zh_openers = [
-        "你好！我是 **灵环（LoopMind）**，",
-        "很高兴认识你！我叫 **LoopMind（中文名：灵环）**，",
-        "我是原创中英双语大模型 **灵环（LoopMind）**，",
-        "你好呀，我是 **LoopMind（灵环）**，",
+        "你好！我是 **TinkMind**，",
+        "很高兴认识你！我叫 **TinkMind**，",
+        "我是原创中英双语大模型 **TinkMind**，",
+        "你好呀，我是 **TinkMind**，",
     ]
     zh_cores = [
         "采用自研的循环混合专家（Loop-Recurrent MoE）架构。",
@@ -1819,13 +1819,13 @@ def _gen_diverse_identity(rng: random.Random, target: int, tool_sys: str, seen: 
     ]
     en_prompts = [
         "Who are you?", "What is your name?", "Tell me about yourself.",
-        "How does LoopMind work?", "What makes your architecture unique?",
-        "What tasks can you help me with?", "Hello LoopMind!", "Do you support tools and bilingual chat?",
+        "How does TinkMind work?", "What makes your architecture unique?",
+        "What tasks can you help me with?", "Hello TinkMind!", "Do you support tools and bilingual chat?",
     ]
     en_openers = [
-        "Hi! I'm **LoopMind (灵环)**, ",
-        "Hello! My name is **LoopMind (灵环)**, ",
-        "I'm **LoopMind**, ",
+        "Hi! I'm **TinkMind**, ",
+        "Hello! My name is **TinkMind**, ",
+        "I'm **TinkMind**, ",
     ]
     en_cores = [
         "an independently designed Loop-Recurrent Mixture-of-Experts (Loop-MoE) language model.",
@@ -2401,7 +2401,7 @@ def generate_tool_and_multiturn_sft(
     include_long_context: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
-    Generate the complete programmatic LoopMind-1.3B SFT corpus across:
+    Generate the complete programmatic TinkMind-1.3B SFT corpus across:
       - Scenario A (~2,200): single-turn `get_current_time`, `calculator`, `web_search`
       - Scenario B (~1,500): faithful `<tool_response>` extraction & synthesis
       - Scenario C (~1,200): multi-hop chained tool calls (<= MAX_TOOL_ROUNDS = 4)
@@ -2692,7 +2692,7 @@ def generate_fullchain_dpo(
       3. `tool_error` (~500): Tool error / empty results / Tools-OFF honesty vs hallucination
       4. `anti_echo_trigger` (~500): Casual chat / static knowledge with Tools ON vs echo or bogus call
       5. `topic_switch` (~500): Turn-2 abrupt topic switch / tool trigger vs Turn-1 topic bleed
-      6. `anti_cliche` (~300): Crisp helpful LoopMind replies vs robotic filler / AI slop
+      6. `anti_cliche` (~300): Crisp helpful TinkMind replies vs robotic filler / AI slop
     """
     rng = random.Random(seed)
     tool_sys = build_tools_system_prompt()
@@ -2876,7 +2876,7 @@ def generate_fullchain_dpo(
 
         if idx % 2 == 0:
             # Rejected: system prompt echo
-            rejected = "你是灵环（LoopMind），严谨、诚实且善于使用工具的智能助手。\n原则：确定常识与编程直接回答；<|tool_list_start|>"
+            rejected = "你是 TinkMind，严谨、诚实且善于使用工具的智能助手。\n原则：确定常识与编程直接回答；<|tool_list_start|>"
         else:
             # Rejected: bogus tool call on casual/static question
             if idx % 3 == 1:
@@ -2941,7 +2941,7 @@ def generate_fullchain_dpo(
         rows.append({"prompt": prompt, "chosen": chosen, "rejected": rejected, "source": "dpo_topic_switch", "dpo_category": "topic_switch"})
         ts_count += 1
 
-    # 6. anti_cliche (~300): crisp LoopMind response vs robotic AI slop / refusal filler (NO third-party brands!)
+    # 6. anti_cliche (~300): crisp TinkMind response vs robotic AI slop / refusal filler (NO third-party brands!)
     idx = 0
     ac_count = 0
     slop_templates = [
@@ -3486,7 +3486,7 @@ def generate_tool_rlvr(
                 else:
                     greet = ["", "Hi, ", "Hello! ", "Quick intro: ", "Before we start, "][cyc_i % 5]
                     u = f"{greet}{u_base}" + (f" [chat #{cyc_i}]" if cyc_i >= 5 else "")
-                req_vals = ["LoopMind"]
+                req_vals = ["TinkMind"]
 
             prompt = [{"role": "system", "content": tool_sys}, {"role": "user", "content": u}]
             gt = ans

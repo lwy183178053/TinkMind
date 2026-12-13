@@ -1185,7 +1185,7 @@
     const map = new Map();
     for (let i = 0; i < state.checkpoints.length; i++) {
       const ckpt = state.checkpoints[i];
-      const key = String(ckpt.model_group || ckpt.model_name || "LoopMind");
+      const key = String(ckpt.model_group || ckpt.model_name || "TinkMind");
       if (!map.has(key)) {
         map.set(key, {
           key: key,
@@ -1568,7 +1568,7 @@
   function setChatMode(mode) {
     state.mode = mode === "raw" ? "raw" : "chat";
     el.modeIndicator.classList.toggle("hidden", state.mode !== "raw");
-    el.chatInput.placeholder = state.mode === "raw" ? "输入底座续写前缀（如文段开头、代码片段或「问：...\\n答：」）..." : "给 LoopMind 发送消息";
+    el.chatInput.placeholder = state.mode === "raw" ? "输入底座续写前缀（如文段开头、代码片段或「问：...\\n答：」）..." : "给 TinkMind 发送消息";
     renderDeepThinkButton();
     renderToolsButton();
     renderWelcomeHero();

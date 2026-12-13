@@ -1,4 +1,4 @@
-/* MyLLM Minimal Light Chat UI (DeepSeek-inspired, Zero-CDN) */
+/* TinkMind Minimal Light Chat UI (DeepSeek-inspired, Zero-CDN) */
 
 :root {
   --bg-page: #ffffff;
@@ -130,8 +130,8 @@ select {
 .brand-name {
   font-size: 18px;
   font-weight: 700;
-  letter-spacing: -0.02em;
-  color: var(--accent);
+  letter-spacing: -0.025em;
+  color: #0F172A;
 }
 
 .sidebar-top-actions {

@@ -1,11 +1,11 @@
-# LoopMind-1.3B (灵环 V1 唯一正式版) — Default Local / Serving & 4-Stage Pipeline Config
+# TinkMind-1.3B — Default Local / Serving & 4-Stage Pipeline Config
 # Architecture: Prelude 2 + Core 8 x 3 Loops + Coda 2 (12 / 20 / 28 equiv layers), d_model=1536, 12Q/4KV (hd=128)
 # Exact Params: 1,302,395,957 (1,302.4M total | 371.3M active 1-loop | 737.8M effective 3-loop | 2.43 GiB BF16)
 # Context: Native 64K (rope_theta=2,000,000) -> YaRN 2x 128K | Max output: 16K (4K/8K/16K presets)
 # Training: 100% Pure Full-Parameter across Stage 1 (Pretrain 22B) -> Stage 2 (SFT 16K) -> Stage 3 (GRPO) -> Stage 4 (DPO)
 
 model:
-  model_name: LoopMind-1.3B
+  model_name: TinkMind-1.3B
   vocab_size: 49152
   d_model: 1536
   max_seq_len: 65536

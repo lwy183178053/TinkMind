@@ -90,9 +90,9 @@ def create_app(
     mm = model_manager or ModelManager(cfg)
 
     app = FastAPI(
-        title="LoopMind (灵环) Chat & Inference API",
+        title="TinkMind Chat & Inference API",
         version="0.2.0",
-        description="Lightweight local inference & checkpoint management server for LoopMind.",
+        description="Lightweight local inference & checkpoint management server for TinkMind.",
     )
 
     app.add_middleware(

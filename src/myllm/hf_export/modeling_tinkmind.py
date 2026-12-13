@@ -1,5 +1,5 @@
 """
-Self-contained HuggingFace `transformers` implementation of LoopMind (灵环):
+Self-contained HuggingFace `transformers` implementation of TinkMind:
 Prelude -> Mini-Engram -> Loop-Recurrent MoE Core (AttnRes + MGAH) -> Coda -> LM Head.
 
 Zero external dependency on the training repository — drop-in compatible with:
@@ -20,7 +20,7 @@ from transformers.generation import GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
 
-from .configuration_loopmind import LoopMindConfig
+from .configuration_tinkmind import TinkMindConfig
 
 _PRIMES_2G_A = (1000003, 1000033)
 _PRIMES_2G_B = (1000037, 1000039)
@@ -28,7 +28,7 @@ _PRIMES_3G_A = (1000081, 1000099, 1000117)
 _PRIMES_3G_B = (1000121, 1000133, 1000151)
 
 
-class LoopMindRMSNorm(nn.Module):
+class TinkMindRMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
         super().__init__()
         self.dim = int(dim)
@@ -44,7 +44,7 @@ class LoopMindRMSNorm(nn.Module):
         return ((x_fp32 * inv_rms) * self.weight.float()).to(x.dtype)
 
 
-class LoopMindRotaryEmbedding(nn.Module):
+class TinkMindRotaryEmbedding(nn.Module):
     def __init__(
         self,
         dim: int,
@@ -164,7 +164,7 @@ def _apply_rotary_pos_emb(
     return q_embed, (k * cos_k) + (_rotate_half(k) * sin_k)
 
 
-class LoopMindSwiGLU(nn.Module):
+class TinkMindSwiGLU(nn.Module):
     def __init__(self, d_model: int, d_ff: int) -> None:
         super().__init__()
         self.gate_proj = nn.Linear(d_model, d_ff, bias=False)
@@ -175,8 +175,8 @@ class LoopMindSwiGLU(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
-class LoopMindGQAAttention(nn.Module):
-    def __init__(self, config: LoopMindConfig) -> None:
+class TinkMindGQAAttention(nn.Module):
+    def __init__(self, config: TinkMindConfig) -> None:
         super().__init__()
         self.d_model = config.hidden_size
         self.n_q_heads = config.num_attention_heads
@@ -190,8 +190,8 @@ class LoopMindGQAAttention(nn.Module):
 
         self.use_qk_norm = bool(config.use_qk_norm)
         if self.use_qk_norm:
-            self.q_norm = LoopMindRMSNorm(self.head_dim, eps=config.rms_norm_eps)
-            self.k_norm = LoopMindRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+            self.q_norm = TinkMindRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+            self.k_norm = TinkMindRMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
         self.use_gated_attn = bool(config.use_gated_attn)
         if self.use_gated_attn:
@@ -258,13 +258,13 @@ class LoopMindGQAAttention(nn.Module):
         return self.o_proj(out), out_kv
 
 
-class LoopMindDenseBlock(nn.Module):
-    def __init__(self, config: LoopMindConfig) -> None:
+class TinkMindDenseBlock(nn.Module):
+    def __init__(self, config: TinkMindConfig) -> None:
         super().__init__()
-        self.attn_norm = LoopMindRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.attn = LoopMindGQAAttention(config)
-        self.ffn_norm = LoopMindRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.ffn = LoopMindSwiGLU(config.hidden_size, config.intermediate_size)
+        self.attn_norm = TinkMindRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.attn = TinkMindGQAAttention(config)
+        self.ffn_norm = TinkMindRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.ffn = TinkMindSwiGLU(config.hidden_size, config.intermediate_size)
 
     def forward(
         self,
@@ -290,8 +290,8 @@ class LoopMindDenseBlock(nn.Module):
         return x
 
 
-class LoopMindMiniEngram(nn.Module):
-    def __init__(self, config: LoopMindConfig) -> None:
+class TinkMindMiniEngram(nn.Module):
+    def __init__(self, config: TinkMindConfig) -> None:
         super().__init__()
         self.d_model = config.hidden_size
         self.engram_buckets = config.engram_buckets
@@ -302,9 +302,9 @@ class LoopMindMiniEngram(nn.Module):
         self.table_3g = nn.Embedding(self.engram_buckets, self.engram_dim)
         self.W_k = nn.Linear(2 * self.engram_dim, self.d_model, bias=False)
         self.W_v = nn.Linear(2 * self.engram_dim, self.d_model, bias=False)
-        self.norm_h = LoopMindRMSNorm(self.d_model, eps=config.rms_norm_eps)
-        self.norm_k = LoopMindRMSNorm(self.d_model, eps=config.rms_norm_eps)
-        self.norm_u = LoopMindRMSNorm(self.d_model, eps=config.rms_norm_eps)
+        self.norm_h = TinkMindRMSNorm(self.d_model, eps=config.rms_norm_eps)
+        self.norm_k = TinkMindRMSNorm(self.d_model, eps=config.rms_norm_eps)
+        self.norm_u = TinkMindRMSNorm(self.d_model, eps=config.rms_norm_eps)
         self.conv = nn.Conv1d(
             in_channels=self.d_model,
             out_channels=self.d_model,
@@ -414,8 +414,8 @@ class LoopMindMiniEngram(nn.Module):
         return out, new_state, signals
 
 
-class LoopMindFineGrainedMoE(nn.Module):
-    def __init__(self, config: LoopMindConfig, n_routers: int) -> None:
+class TinkMindFineGrainedMoE(nn.Module):
+    def __init__(self, config: TinkMindConfig, n_routers: int) -> None:
         super().__init__()
         self.d_model = config.hidden_size
         self.d_ff_expert = config.d_ff_expert
@@ -426,13 +426,13 @@ class LoopMindFineGrainedMoE(nn.Module):
         self.n_routers = int(n_routers)
 
         if self.n_shared_experts == 1:
-            self.shared_expert = LoopMindSwiGLU(self.d_model, self.d_ff_shared_expert)
+            self.shared_expert = TinkMindSwiGLU(self.d_model, self.d_ff_shared_expert)
         else:
             self.shared_expert = nn.ModuleList(
-                [LoopMindSwiGLU(self.d_model, self.d_ff_shared_expert) for _ in range(self.n_shared_experts)]
+                [TinkMindSwiGLU(self.d_model, self.d_ff_shared_expert) for _ in range(self.n_shared_experts)]
             )
         self.routed_experts = nn.ModuleList(
-            [LoopMindSwiGLU(self.d_model, self.d_ff_expert) for _ in range(self.n_routed_experts)]
+            [TinkMindSwiGLU(self.d_model, self.d_ff_expert) for _ in range(self.n_routed_experts)]
         )
         self.routers = nn.ModuleList(
             [nn.Linear(self.d_model, self.n_routed_experts, bias=False) for _ in range(self.n_routers)]
@@ -477,23 +477,23 @@ class LoopMindFineGrainedMoE(nn.Module):
         return (shared_out + routed_out).view(bsz, seq_len, dim)
 
 
-class LoopMindCoreMoEBlock(nn.Module):
-    def __init__(self, config: LoopMindConfig, n_routers: int) -> None:
+class TinkMindCoreMoEBlock(nn.Module):
+    def __init__(self, config: TinkMindConfig, n_routers: int) -> None:
         super().__init__()
         self.use_moe = bool(config.use_moe)
-        self.attn = LoopMindGQAAttention(config)
+        self.attn = TinkMindGQAAttention(config)
         if self.use_moe:
-            self.moe = LoopMindFineGrainedMoE(config, n_routers=n_routers)
+            self.moe = TinkMindFineGrainedMoE(config, n_routers=n_routers)
         else:
-            self.ffn = LoopMindSwiGLU(config.hidden_size, config.intermediate_size)
+            self.ffn = TinkMindSwiGLU(config.hidden_size, config.intermediate_size)
 
 
-class LoopMindExitGate(nn.Module):
+class TinkMindExitGate(nn.Module):
     def __init__(self, d_model: int, n_loops: int = 3, eps: float = 1e-6, mem_feature_dim: int = 2) -> None:
         super().__init__()
         self.n_loops = max(1, int(n_loops))
         self.n_exit_decisions = max(1, self.n_loops - 1)
-        self.exit_norm = LoopMindRMSNorm(d_model, eps=eps)
+        self.exit_norm = TinkMindRMSNorm(d_model, eps=eps)
         self.exit_proj = nn.Linear(d_model, 1, bias=True)
         self.exit_mem_proj = nn.Linear(mem_feature_dim, self.n_exit_decisions, bias=False)
 
@@ -511,8 +511,8 @@ class LoopMindExitGate(nn.Module):
         return torch.sigmoid(logits)
 
 
-class LoopMindRecurrentCore(nn.Module):
-    def __init__(self, config: LoopMindConfig) -> None:
+class TinkMindRecurrentCore(nn.Module):
+    def __init__(self, config: TinkMindConfig) -> None:
         super().__init__()
         self.config = config
         self.d_model = config.hidden_size
@@ -520,20 +520,20 @@ class LoopMindRecurrentCore(nn.Module):
         self.n_loops = config.n_loops
 
         n_routers = config.n_loops if config.loop_independent_router else 1
-        self.layers = nn.ModuleList([LoopMindCoreMoEBlock(config, n_routers=n_routers) for _ in range(self.n_core_layers)])
+        self.layers = nn.ModuleList([TinkMindCoreMoEBlock(config, n_routers=n_routers) for _ in range(self.n_core_layers)])
         n_ctrl = config.n_loops if config.loop_independent_norm else 1
         eps = config.rms_norm_eps
         self.pre_attn_norms = nn.ModuleList(
-            [nn.ModuleList([LoopMindRMSNorm(self.d_model, eps=eps) for _ in range(self.n_core_layers)]) for _ in range(n_ctrl)]
+            [nn.ModuleList([TinkMindRMSNorm(self.d_model, eps=eps) for _ in range(self.n_core_layers)]) for _ in range(n_ctrl)]
         )
         self.post_attn_norms = nn.ModuleList(
-            [nn.ModuleList([LoopMindRMSNorm(self.d_model, eps=eps) for _ in range(self.n_core_layers)]) for _ in range(n_ctrl)]
+            [nn.ModuleList([TinkMindRMSNorm(self.d_model, eps=eps) for _ in range(self.n_core_layers)]) for _ in range(n_ctrl)]
         )
         self.pre_moe_norms = nn.ModuleList(
-            [nn.ModuleList([LoopMindRMSNorm(self.d_model, eps=eps) for _ in range(self.n_core_layers)]) for _ in range(n_ctrl)]
+            [nn.ModuleList([TinkMindRMSNorm(self.d_model, eps=eps) for _ in range(self.n_core_layers)]) for _ in range(n_ctrl)]
         )
         self.post_moe_norms = nn.ModuleList(
-            [nn.ModuleList([LoopMindRMSNorm(self.d_model, eps=eps) for _ in range(self.n_core_layers)]) for _ in range(n_ctrl)]
+            [nn.ModuleList([TinkMindRMSNorm(self.d_model, eps=eps) for _ in range(self.n_core_layers)]) for _ in range(n_ctrl)]
         )
         n_gate = config.n_loops if config.loop_gated_update else 0
         self.gate_a = nn.ModuleList(
@@ -542,9 +542,9 @@ class LoopMindRecurrentCore(nn.Module):
         self.gate_m = nn.ModuleList(
             [nn.ModuleList([nn.Linear(self.d_model, 1, bias=True) for _ in range(self.n_core_layers)]) for _ in range(n_gate)]
         )
-        self.depth_norm = LoopMindRMSNorm(self.d_model, eps=eps)
+        self.depth_norm = TinkMindRMSNorm(self.d_model, eps=eps)
         self.depth_queries = nn.Parameter(torch.zeros(2 * self.n_loops - 1, self.d_model))
-        self.exit_gate = LoopMindExitGate(self.d_model, n_loops=self.n_loops, eps=eps)
+        self.exit_gate = TinkMindExitGate(self.d_model, n_loops=self.n_loops, eps=eps)
 
     @property
     def effective_n_loops(self) -> int:
@@ -677,11 +677,11 @@ class LoopMindRecurrentCore(nn.Module):
         return exit_state
 
 
-class LoopMindPreTrainedModel(PreTrainedModel):
-    config_class = LoopMindConfig
+class TinkMindPreTrainedModel(PreTrainedModel):
+    config_class = TinkMindConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = False
-    _no_split_modules = ["LoopMindDenseBlock", "LoopMindCoreMoEBlock"]
+    _no_split_modules = ["TinkMindDenseBlock", "TinkMindCoreMoEBlock"]
 
     def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, (nn.Linear, nn.Conv1d)):
@@ -690,15 +690,15 @@ class LoopMindPreTrainedModel(PreTrainedModel):
                 nn.init.zeros_(module.bias)
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
-        elif isinstance(module, LoopMindRMSNorm):
+        elif isinstance(module, TinkMindRMSNorm):
             nn.init.ones_(module.weight)
 
 
-class LoopMindModel(LoopMindPreTrainedModel):
-    def __init__(self, config: LoopMindConfig) -> None:
+class TinkMindModel(TinkMindPreTrainedModel):
+    def __init__(self, config: TinkMindConfig) -> None:
         super().__init__(config)
         self.tok_embeddings = nn.Embedding(config.vocab_size, config.hidden_size)
-        self.rotary_emb = LoopMindRotaryEmbedding(
+        self.rotary_emb = TinkMindRotaryEmbedding(
             dim=config.head_dim,
             max_position_embeddings=config.max_position_embeddings,
             base=config.rope_theta,
@@ -707,11 +707,11 @@ class LoopMindModel(LoopMindPreTrainedModel):
             yarn_beta_fast=config.yarn_beta_fast,
             yarn_beta_slow=config.yarn_beta_slow,
         )
-        self.prelude = nn.ModuleList([LoopMindDenseBlock(config) for _ in range(config.n_prelude)])
-        self.engram = LoopMindMiniEngram(config) if config.use_engram else None
-        self.core = LoopMindRecurrentCore(config)
-        self.coda = nn.ModuleList([LoopMindDenseBlock(config) for _ in range(config.n_coda)])
-        self.final_norm = LoopMindRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.prelude = nn.ModuleList([TinkMindDenseBlock(config) for _ in range(config.n_prelude)])
+        self.engram = TinkMindMiniEngram(config) if config.use_engram else None
+        self.core = TinkMindRecurrentCore(config)
+        self.coda = nn.ModuleList([TinkMindDenseBlock(config) for _ in range(config.n_coda)])
+        self.final_norm = TinkMindRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
         self.register_buffer("mgah_score_mean", torch.tensor(0.25, dtype=torch.float32))
         self.register_buffer("mgah_score_var", torch.tensor(0.04, dtype=torch.float32))
@@ -788,7 +788,7 @@ class LoopMindModel(LoopMindPreTrainedModel):
             sin = sin.to(h.dtype)
 
         attn_mask = self._build_attention_mask(seq_len, kv_len, device, attention_mask, past_len)
-        engram_state = getattr(past_key_values, "_loopmind_engram_state", None) if (past_key_values is not None and past_len > 0) else None
+        engram_state = getattr(past_key_values, "_tinkmind_engram_state", None) if (past_key_values is not None and past_len > 0) else None
         engram_signals = None
         use_mgah = bool(self.config.use_early_exit and self.config.use_memory_guided_halting and self.engram is not None)
 
@@ -805,7 +805,7 @@ class LoopMindModel(LoopMindPreTrainedModel):
                     return_signals=use_mgah,
                 )
                 if past_key_values is not None and new_engram_state is not None:
-                    setattr(past_key_values, "_loopmind_engram_state", new_engram_state)
+                    setattr(past_key_values, "_tinkmind_engram_state", new_engram_state)
 
         mem_features = self._compute_mem_features(engram_signals) if (use_mgah and engram_signals is not None) else None
         c_h = self.core(
@@ -827,12 +827,12 @@ class LoopMindModel(LoopMindPreTrainedModel):
         return self.final_norm(c_h), past_key_values if use_cache else None
 
 
-class LoopMindForCausalLM(LoopMindPreTrainedModel, GenerationMixin):
+class TinkMindForCausalLM(TinkMindPreTrainedModel, GenerationMixin):
     _tied_weights_keys = ["lm_head.weight"]
 
-    def __init__(self, config: LoopMindConfig) -> None:
+    def __init__(self, config: TinkMindConfig) -> None:
         super().__init__(config)
-        self.model = LoopMindModel(config)
+        self.model = TinkMindModel(config)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self.post_init()
 
@@ -848,7 +848,7 @@ class LoopMindForCausalLM(LoopMindPreTrainedModel, GenerationMixin):
     def set_output_embeddings(self, new_embeddings: nn.Linear) -> None:
         self.lm_head = new_embeddings
 
-    def get_decoder(self) -> LoopMindModel:
+    def get_decoder(self) -> TinkMindModel:
         return self.model
 
     def forward(
@@ -868,7 +868,7 @@ class LoopMindForCausalLM(LoopMindPreTrainedModel, GenerationMixin):
         **kwargs: Any,
     ) -> Union[Tuple[torch.Tensor, ...], CausalLMOutputWithPast]:
         if input_ids is None:
-            raise ValueError("LoopMindForCausalLM requires `input_ids` (used by Mini-Engram N-gram lookup).")
+            raise ValueError("TinkMindForCausalLM requires `input_ids` (used by Mini-Engram N-gram lookup).")
         return_dict = self.config.use_return_dict if return_dict is None else return_dict
 
         hidden_states, next_cache = self.model(

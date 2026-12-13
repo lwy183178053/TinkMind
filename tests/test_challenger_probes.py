@@ -52,7 +52,7 @@ def test_real_artifacts_stage0_and_checkpoints_integrity(tmp_path: Path) -> None
     post_dir = ROOT / "data" / "posttrain"
     ckpt_root = ROOT / load_config(ROOT / "configs" / "default.yaml").train.checkpoints_dir
     if not tok_path.exists() or not (post_dir / "sft_train.jsonl").exists():
-        pytest.skip("LoopMind-1.3B tokenizer / posttrain artifacts not present")
+        pytest.skip("TinkMind-1.3B tokenizer / posttrain artifacts not present")
 
     tok = BilingualTokenizer.load(ROOT / "data" / "tokenizer")
     assert tok.vocab_size == 49152

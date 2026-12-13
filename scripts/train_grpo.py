@@ -15,9 +15,9 @@ from myllm.train import GRPOTrainer, TrainingController, register_cli_signals
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Stage 3: Pure Full-Parameter GRPO / RLVR for LoopMind-1.3B (灵环)"
+        description="Stage 3: Pure Full-Parameter GRPO / RLVR for TinkMind-1.3B"
     )
-    parser.add_argument("--config", type=str, default="configs/loopmind_1.3b_posttrain.yaml")
+    parser.add_argument("--config", type=str, default="configs/tinkmind_1.3b_posttrain.yaml")
     parser.add_argument("--resume", type=str, default=None, help="'auto' or checkpoint path")
     parser.add_argument("--base-checkpoint", type=str, default=None, help="Stage 2 Full-SFT checkpoint dir")
     parser.add_argument(

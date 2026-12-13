@@ -14,7 +14,7 @@ from myllm.train import PretrainTrainer, TrainingController, register_cli_signal
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stage 1: Pretrain LoopMind (灵环)")
+    parser = argparse.ArgumentParser(description="Stage 1: Pretrain TinkMind")
     parser.add_argument("--config", type=str, default="configs/default.yaml")
     parser.add_argument("--resume", type=str, default=None, help="'auto' or checkpoint path")
     parser.add_argument(

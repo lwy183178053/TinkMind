@@ -1,5 +1,5 @@
 """
-Unified Post-Training Dataset Builder for LoopMind-1.3B (Sole Official V1, 49,152 vocab).
+Unified Post-Training Dataset Builder for TinkMind-1.3B (Sole Official V1, 49,152 vocab).
 
 Produces all 3 post-training stage datasets into `out_dir` (default `data/posttrain/`):
   - Stage 2 Full-Parameter SFT (`sft_train.jsonl`, `sft_val.jsonl`, max_seq_len=16384, bad_align=0)
@@ -62,7 +62,7 @@ from myllm.data.tool_synth import (
 )
 from myllm.serve.tools import build_tools_system_prompt
 
-DEFAULT_HF_DATASET_REPO = "applewen/loopmind-datasets"
+DEFAULT_HF_DATASET_REPO = "applewen/tinkmind-datasets"
 
 DEFAULT_POSTTRAIN_OPEN_SFT_TARGETS: Dict[str, int] = {
     "chinese_r1_distill": 27100,
@@ -1226,7 +1226,7 @@ def build_posttrain_datasets(
     avg_sft_len = sum(len(r["input_ids"]) for r in sft_train_tok) / max(1, len(sft_train_tok))
     real_cot_share = round(real_model_think_sft / max(1, total_think_sft), 4)
     manifest = {
-        "model": "LoopMind-1.3B",
+        "model": "TinkMind-1.3B",
         "vocab_size": vocab_size,
         "sft_max_seq_len": sft_max_seq_len,
         "dpo_max_seq_len": dpo_max_seq_len,
@@ -1269,7 +1269,7 @@ def build_posttrain_datasets(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Build unified LoopMind-1.3B (49,152-vocab) Stage 2 SFT (16K) + Stage 3 GRPO + Stage 4 DPO datasets."
+        description="Build unified TinkMind-1.3B (49,152-vocab) Stage 2 SFT (16K) + Stage 3 GRPO + Stage 4 DPO datasets."
     )
     parser.add_argument("--tokenizer-dir", default="data/tokenizer")
     parser.add_argument("--legacy-tokenizer-dir", default="data/tokenizer_legacy_32k")

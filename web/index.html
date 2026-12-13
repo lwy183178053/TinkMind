@@ -3,8 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LoopMind · 灵环极简对话</title>
-  <link rel="icon" href="data:," />
+  <title>TinkMind</title>
+  <link rel="icon" type="image/svg+xml" href="/static/tinkmind_favicon.svg" />
+  <link rel="alternate icon" href="/static/tinkmind_favicon.ico" />
   <link rel="stylesheet" href="/styles.css?v=9" />
 </head>
 <body>
@@ -14,13 +15,12 @@
       <div class="sidebar-top">
         <div class="brand-group" id="brand-home" title="回到新对话">
           <span class="brand-logo" aria-hidden="true">
-            <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
-              <circle cx="11.5" cy="14" r="6.5" stroke="#4d6bfe" stroke-width="2.5" />
-              <circle cx="16.5" cy="14" r="6.5" stroke="#4d6bfe" stroke-width="2.5" stroke-opacity="0.45" />
-              <circle cx="14" cy="14" r="2.1" fill="#4d6bfe" />
+            <svg viewBox="0 0 64 64" width="24" height="24" fill="none">
+              <path d="M 36.8 6.0 L 16.4 6.0 A 10.3 10.3 0 0 0 16.4 26.6 L 21.2 26.6 L 25.4 21.4 L 16.4 21.4 A 5.1 5.1 0 0 1 16.4 11.2 L 32.6 11.2 Z" fill="#0F172A" />
+              <path d="M 37.0 30.8 L 42.2 30.8 L 42.2 47.8 A 10.2 10.2 0 0 1 21.8 47.8 L 21.8 36.8 C 21.8 29.4, 27.2 25.2, 34.4 21.9 C 36.7 20.8, 37.2 19.6, 37.2 16.3 A 10.3 10.3 0 1 1 47.5 26.6 L 39.0 26.6 C 32.4 26.6, 27.0 30.2, 27.0 36.8 L 27.0 47.8 A 5.0 5.0 0 0 0 37.0 47.8 Z M 47.5 11.2 A 5.1 5.1 0 1 0 47.5 21.4 A 5.1 5.1 0 1 0 47.5 11.2 Z" fill="#0F172A" fill-rule="evenodd" />
             </svg>
           </span>
-          <span class="brand-name">LoopMind</span>
+          <span class="brand-name">TinkMind</span>
         </div>
         <div class="sidebar-top-actions">
           <button id="btn-search-toggle" class="icon-btn" type="button" title="搜索历史对话" aria-label="搜索历史对话">
@@ -112,10 +112,9 @@
         <div id="welcome-hero" class="welcome-hero">
           <div class="welcome-title-row">
             <span class="welcome-logo" aria-hidden="true">
-              <svg viewBox="0 0 36 36" width="32" height="32" fill="none">
-                <circle cx="14.5" cy="18" r="8.5" stroke="#4d6bfe" stroke-width="3" />
-                <circle cx="21.5" cy="18" r="8.5" stroke="#4d6bfe" stroke-width="3" stroke-opacity="0.4" />
-                <circle cx="18" cy="18" r="2.8" fill="#4d6bfe" />
+              <svg viewBox="0 0 64 64" width="32" height="32" fill="none">
+                <path d="M 36.8 6.0 L 16.4 6.0 A 10.3 10.3 0 0 0 16.4 26.6 L 21.2 26.6 L 25.4 21.4 L 16.4 21.4 A 5.1 5.1 0 0 1 16.4 11.2 L 32.6 11.2 Z" fill="#0F172A" />
+                <path d="M 37.0 30.8 L 42.2 30.8 L 42.2 47.8 A 10.2 10.2 0 0 1 21.8 47.8 L 21.8 36.8 C 21.8 29.4, 27.2 25.2, 34.4 21.9 C 36.7 20.8, 37.2 19.6, 37.2 16.3 A 10.3 10.3 0 1 1 47.5 26.6 L 39.0 26.6 C 32.4 26.6, 27.0 30.2, 27.0 36.8 L 27.0 47.8 A 5.0 5.0 0 0 0 37.0 47.8 Z M 47.5 11.2 A 5.1 5.1 0 1 0 47.5 21.4 A 5.1 5.1 0 1 0 47.5 11.2 Z" fill="#0F172A" fill-rule="evenodd" />
               </svg>
             </span>
             <h1 id="welcome-heading" class="welcome-heading">嗨！今天想聊些什么？</h1>
@@ -131,7 +130,7 @@
               id="chat-input"
               class="composer-textarea"
               rows="2"
-              placeholder="给 LoopMind 发送消息"
+              placeholder="给 TinkMind 发送消息"
               aria-label="输入消息"
             ></textarea>
 
@@ -188,7 +187,7 @@
             <button id="btn-welcome-pick-model" class="footnote-model-cta" type="button">
               当前未加载模型权重 · 点击快速加载本地 Checkpoint
             </button>
-            <span id="footnote-hint" class="footnote-hint hidden">内容由本地自研循环 MoE 模型 LoopMind（灵环）生成，按 Enter 发送、Shift + Enter 换行</span>
+            <span id="footnote-hint" class="footnote-hint hidden">内容由本地自研循环 MoE 模型 TinkMind 生成，按 Enter 发送、Shift + Enter 换行</span>
           </div>
         </div>
       </section>

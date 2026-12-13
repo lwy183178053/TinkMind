@@ -1,4 +1,4 @@
-# LoopMind-1.3B (灵环 V1) — Pure Full-Parameter Post-Training (Stage 2 SFT -> Stage 3 GRPO -> Stage 4 DPO)
+# TinkMind-1.3B — Pure Full-Parameter Post-Training (Stage 2 SFT -> Stage 3 GRPO -> Stage 4 DPO)
 # Chains onto completed Stage 1C 64K base (`checkpoints_1.3b_64k/stage1/final`, 22B tokens, 64K -> YaRN 128K).
 # ALL stages are 100% Pure Full-Parameter (zero LoRA / zero PEFT):
 #   - Stage 2: Full-Parameter SFT (16K max_seq_len, length-sorted dynamic token-budget packing + 8% pretrain replay)
@@ -6,7 +6,7 @@
 #   - Stage 4: Full-Parameter DPO (frozen BF16 ref_model; multi-turn anti-bleed, Round-2 tool faithfulness, anti-cliche)
 
 model:
-  model_name: LoopMind-1.3B
+  model_name: TinkMind-1.3B
   vocab_size: 49152
   d_model: 1536
   max_seq_len: 65536

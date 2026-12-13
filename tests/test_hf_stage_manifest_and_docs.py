@@ -188,7 +188,7 @@ def test_validate_no_readme_in_paths_rejects_readme_variants(mod: Any, bad_path:
     with pytest.raises(ValueError, match="NO-README"):
         mod.validate_no_readme_in_paths(
             ["posttrain/sft_train.jsonl", bad_path],
-            repo_id="applewen/loopmind-datasets",
+            repo_id="applewen/tinkmind-datasets",
         )
 
 
@@ -203,7 +203,7 @@ def test_validate_no_readme_in_paths_accepts_manifests_and_data(mod: Any) -> Non
             "posttrain/raw/dpo_val_raw.jsonl",
             "posttrain/manifest.json",
         ],
-        repo_id="applewen/loopmind-datasets",
+        repo_id="applewen/tinkmind-datasets",
     )
 
 
@@ -211,18 +211,18 @@ def test_validate_no_readme_in_paths_accepts_manifests_and_data(mod: Any) -> Non
 def test_verify_no_remote_readme_fails_when_remote_has_readme(mod: Any) -> None:
     api_bad = _FakeHfApi(
         remote_files={
-            "applewen/loopmind-datasets": {
+            "applewen/tinkmind-datasets": {
                 "posttrain/sft_train.jsonl": 100,
                 "posttrain/README.md": 42,
             }
         }
     )
     with pytest.raises(RuntimeError, match="NO-README"):
-        mod.verify_no_remote_readme(api_bad, "applewen/loopmind-datasets")
+        mod.verify_no_remote_readme(api_bad, "applewen/tinkmind-datasets")
 
     api_ok = _FakeHfApi(
         remote_files={
-            "applewen/loopmind-datasets": {
+            "applewen/tinkmind-datasets": {
                 "buckets/bucket_000/BUCKET_READY.json": 120,
                 "posttrain/sft_train.jsonl": 100,
                 "posttrain/grpo_train.jsonl": 80,
@@ -230,7 +230,7 @@ def test_verify_no_remote_readme_fails_when_remote_has_readme(mod: Any) -> None:
             }
         }
     )
-    files = mod.verify_no_remote_readme(api_ok, "applewen/loopmind-datasets")
+    files = mod.verify_no_remote_readme(api_ok, "applewen/tinkmind-datasets")
     assert "stage_dataset_manifest.json" in files
 
 
@@ -249,7 +249,7 @@ def test_stage_upload_and_bucket_push_refuse_staged_or_remote_readme(
 
     # 2) Remote repo already containing readme.md causes post-upload verification failure
     api_remote_bad = _FakeHfApi(
-        remote_files={"applewen/loopmind-datasets": {"readme.md": 12}},
+        remote_files={"applewen/tinkmind-datasets": {"readme.md": 12}},
     )
     with pytest.raises(RuntimeError, match="Remote NO-README"):
         stage_hf.push_posttrain_stage_dataset(
@@ -265,7 +265,7 @@ def test_stage_upload_and_bucket_push_refuse_staged_or_remote_readme(
     with pytest.raises(ValueError, match="NO-README"):
         bucket_hf.run_push_pipeline(
             data_root=data_root,
-            repo_id="applewen/loopmind-datasets",
+            repo_id="applewen/tinkmind-datasets",
             push_tokenizer=True,
             dry_run=True,
         )
@@ -273,13 +273,13 @@ def test_stage_upload_and_bucket_push_refuse_staged_or_remote_readme(
 
     # 4) push_dataset_hf refuses if mocked remote repo contains README.md
     fake_api = _FakeHfApi(
-        remote_files={"applewen/loopmind-datasets": {"README.md": 99}}
+        remote_files={"applewen/tinkmind-datasets": {"README.md": 99}}
     )
     monkeypatch.setattr("huggingface_hub.HfApi", lambda token=None: fake_api)
     with pytest.raises(RuntimeError, match="Remote NO-README"):
         bucket_hf.run_push_pipeline(
             data_root=data_root,
-            repo_id="applewen/loopmind-datasets",
+            repo_id="applewen/tinkmind-datasets",
             push_tokenizer=True,
             dry_run=False,
         )
@@ -306,7 +306,7 @@ def test_posttrain_upload_plan_touches_only_posttrain_and_preserves_live_dirs(tm
     forbidden_prefixes = ("buckets/", "tokenizer/", "search_agent/", "specialty/", "dataset_manifest.json")
     assert not any(rp.startswith(forbidden_prefixes) for rp in remote_paths)
 
-    assert manifest["model"] == "LoopMind-1.3B"
+    assert manifest["model"] == "TinkMind-1.3B"
     assert manifest["vocab_size"] == 49152
     assert manifest["no_readme_enforced"] is True
     assert "buckets/*" in manifest["preserved_untouched_paths"]
@@ -355,7 +355,7 @@ def test_mocked_push_posttrain_stage_dataset_preserves_buckets_and_verifies_remo
 
     api = _FakeHfApi(
         remote_files={
-            "applewen/loopmind-datasets": {
+            "applewen/tinkmind-datasets": {
                 "buckets/bucket_000/BUCKET_READY.json": 123,
                 "tokenizer/tokenizer.json": 456,
             }
@@ -375,8 +375,8 @@ def test_mocked_push_posttrain_stage_dataset_preserves_buckets_and_verifies_remo
     assert "posttrain/raw/sft_train_raw.jsonl" in uploaded
     assert not any("readme" in p.lower() for p in uploaded)
     # Pre-existing buckets/ and tokenizer/ remain untouched
-    assert api.remote_files["applewen/loopmind-datasets"]["buckets/bucket_000/BUCKET_READY.json"] == 123
-    assert api.remote_files["applewen/loopmind-datasets"]["tokenizer/tokenizer.json"] == 456
+    assert api.remote_files["applewen/tinkmind-datasets"]["buckets/bucket_000/BUCKET_READY.json"] == 123
+    assert api.remote_files["applewen/tinkmind-datasets"]["tokenizer/tokenizer.json"] == 456
     assert live_res["no_readme_verified"] is True
 
 
@@ -421,7 +421,7 @@ def test_zero_secrets_in_upload_scripts_and_manifests(rel_path: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. Doc & Config Alignment Checks (Sole Official V1: LoopMind-1.3B, Zero LoRA)
+# 4. Doc & Config Alignment Checks (Sole Official V1: TinkMind-1.3B, Zero LoRA)
 # ---------------------------------------------------------------------------
 
 
@@ -434,10 +434,10 @@ def test_dataset_map_json_schema_and_stage_alignment() -> None:
     assert data["policy"]["zero_canned_think_templates"] is True
     v1 = data["v1"]
     assert "v2" not in data
-    assert v1["model_name"] == "LoopMind-1.3B"
+    assert v1["model_name"] == "TinkMind-1.3B"
     assert v1["exact_params"] == 1302395957
     assert v1["vocab_size"] == 49152
-    assert v1["hf_repo"] == "applewen/loopmind-datasets"
+    assert v1["hf_repo"] == "applewen/tinkmind-datasets"
     assert v1["private"] is False
     assert v1["no_readme_ckpts"] is True
     assert v1["yaml_only_dataset_card"] is True
@@ -451,10 +451,10 @@ def test_docs_and_readme_alignment_and_zero_lora_policy() -> None:
     workflow_path = _REPO_ROOT / "doc" / "TRAINING_AND_DATA_WORKFLOW.md"
     assert workflow_path.is_file()
     wf_text = workflow_path.read_text(encoding="utf-8")
-    assert "LoopMind-1.3B" in wf_text
+    assert "TinkMind-1.3B" in wf_text
     assert "prepare_posttrain.py" in wf_text
     assert "train_grpo.py" in wf_text
-    assert "loopmind_1.3b_posttrain.yaml" in wf_text
+    assert "tinkmind_1.3b_posttrain.yaml" in wf_text
 
     data_layout_path = _REPO_ROOT / "doc" / "DATA_LAYOUT.md"
     assert data_layout_path.is_file()
@@ -466,8 +466,8 @@ def test_docs_and_readme_alignment_and_zero_lora_policy() -> None:
     readme_text = (_REPO_ROOT / "README.md").read_text(encoding="utf-8")
     scripts_readme_text = (_REPO_ROOT / "scripts" / "README.md").read_text(encoding="utf-8")
 
-    assert "LoopMind-1.3B" in readme_text
-    assert "loopmind_1.3b_posttrain.yaml" in readme_text
+    assert "TinkMind-1.3B" in readme_text
+    assert "tinkmind_1.3b_posttrain.yaml" in readme_text
     assert "train_grpo.py" in readme_text
     assert "push_stage_datasets_hf.py" in readme_text
     assert "doc/DATA_LAYOUT.md" in readme_text

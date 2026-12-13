@@ -586,7 +586,7 @@ class _FusedChunkedLinearCE(torch.autograd.Function):
 
 
 class MyLLMLoopMoE(nn.Module):
-    """LoopMind (灵环): Prelude + Mini-Engram + Recurrent MoE Core + Coda + Weight-Tied LM Head."""
+    """TinkMind: Prelude + Mini-Engram + Recurrent MoE Core + Coda + Weight-Tied LM Head."""
 
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()

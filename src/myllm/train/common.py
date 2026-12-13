@@ -110,11 +110,11 @@ def maybe_compile_model(model: nn.Module, enabled: bool, device: torch.device) -
             return model
         return torch.compile(model)
     except Exception as exc:
-        print(f"[LoopMind] torch.compile unavailable on this platform ({exc}); continuing eagerly.")
+        print(f"[TinkMind] torch.compile unavailable on this platform ({exc}); continuing eagerly.")
         return model
 
 
-def register_cli_signals(controller: TrainingController, label: str = "LoopMind") -> None:
+def register_cli_signals(controller: TrainingController, label: str = "TinkMind") -> None:
     def _handler(signum, _frame) -> None:
         print(f"\n[{label}] Received signal {signum}; saving checkpoint and stopping cleanly...")
         controller.request_stop()

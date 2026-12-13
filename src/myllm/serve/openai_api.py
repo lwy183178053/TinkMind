@@ -190,7 +190,7 @@ def _convert_chat_messages(raw_messages: Sequence[OpenAIMessage]) -> List[Dict[s
         if role == "developer":
             role = "system"
         elif role == "tool":
-            # Map OpenAI tool output into LoopMind's masked user `<tool_response>` turn
+            # Map OpenAI tool output into TinkMind's masked user `<tool_response>` turn
             wrapped = text if "<tool_response>" in text else f"<tool_response>\n{text}\n</tool_response>"
             converted.append({"role": "user", "content": wrapped})
             continue
@@ -528,7 +528,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                 "id": cfg.model.model_name,
                 "object": "model",
                 "created": now,
-                "owned_by": "loopmind",
+                "owned_by": "tinkmind",
                 "loaded": bool(status.get("loaded")),
             }
         ]
@@ -542,7 +542,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                         "id": cid,
                         "object": "model",
                         "created": int(ckpt.get("mtime", now)),
-                        "owned_by": "loopmind",
+                        "owned_by": "tinkmind",
                     }
                 )
         return {"object": "list", "data": entries}
@@ -621,7 +621,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                     "completion_tokens": c_tok,
                     "total_tokens": p_tok + c_tok,
                 },
-                "loopmind": {
+                "tinkmind": {
                     "avg_exit_steps": res["avg_exit_steps"],
                     "exit_distribution": res["exit_distribution"],
                     "latency_ms": res["latency_ms"],
@@ -719,7 +719,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                         "completion_tokens": c_tok,
                         "total_tokens": p_tok + c_tok,
                     }
-                final_chunk["loopmind"] = {
+                final_chunk["tinkmind"] = {
                     "avg_exit_steps": done_ev["avg_exit_steps"],
                     "exit_distribution": done_ev["exit_distribution"],
                     "latency_ms": done_ev["latency_ms"],
@@ -796,7 +796,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                     "completion_tokens": c_tok,
                     "total_tokens": p_tok + c_tok,
                 },
-                "loopmind": {
+                "tinkmind": {
                     "avg_exit_steps": res["avg_exit_steps"],
                     "exit_distribution": res["exit_distribution"],
                     "latency_ms": res["latency_ms"],
@@ -944,7 +944,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                     "output_tokens": out_tok,
                     "total_tokens": in_tok + out_tok,
                 },
-                "loopmind": {
+                "tinkmind": {
                     "avg_exit_steps": res["avg_exit_steps"],
                     "exit_distribution": res["exit_distribution"],
                     "latency_ms": res["latency_ms"],
@@ -1107,7 +1107,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                 },
             }
             if done_ev is not None:
-                completed_resp["loopmind"] = {
+                completed_resp["tinkmind"] = {
                     "avg_exit_steps": done_ev["avg_exit_steps"],
                     "exit_distribution": done_ev["exit_distribution"],
                     "latency_ms": done_ev["latency_ms"],

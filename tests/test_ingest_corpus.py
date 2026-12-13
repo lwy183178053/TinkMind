@@ -163,22 +163,22 @@ def test_corpus_hygiene_language_refusal_identity_and_v2_sanitization() -> None:
     assert ch.has_refusal_slop("As an aid, the applet tries to calculate equilibria.")[0] is False
     assert ch.has_refusal_slop("As an AI researcher, I study recurrent transformer architectures.")[0] is False
 
-    # 4. Other-LLM self-identity & generic AI self-cognition vs legitimate tech mention & LoopMind anchor
+    # 4. Other-LLM self-identity & generic AI self-cognition vs legitimate tech mention & TinkMind anchor
     assert ch.has_other_llm_identity("我的名字是Gemma，是一个由 Google 训练的大型语言模型。")[0] is True
     assert ch.has_other_llm_identity("你好，我是通义千问，由阿里云研发。")[0] is True
     assert ch.has_other_llm_identity("I am Claude, an AI assistant created by Anthropic.")[0] is True
     assert ch.has_other_llm_identity("I am an AI language model trained by OpenAI.")[0] is True
-    assert ch.has_other_llm_identity("我是人工智能助手，请问有什么可以帮你？", allow_loopmind_anchor=False)[0] is True
-    assert ch.has_other_llm_identity("早上好!我是一个 AI 助手,我可以为您提供各种帮助。", allow_loopmind_anchor=False)[0] is True
-    assert ch.has_other_llm_identity("我是一个文本模型,无法直接运行游戏。", allow_loopmind_anchor=False)[0] is True
-    assert ch.has_other_llm_identity("我是一个人工智能助理,我无法直接获取这个信息。", allow_loopmind_anchor=False)[0] is True
-    assert ch.has_other_llm_identity("Just remember, I'm an AI, not a therapist.", allow_loopmind_anchor=False)[0] is True
-    assert ch.has_other_llm_identity("I'm a language model, not a researcher!", allow_loopmind_anchor=False)[0] is True
+    assert ch.has_other_llm_identity("我是人工智能助手，请问有什么可以帮你？", allow_tinkmind_anchor=False)[0] is True
+    assert ch.has_other_llm_identity("早上好!我是一个 AI 助手,我可以为您提供各种帮助。", allow_tinkmind_anchor=False)[0] is True
+    assert ch.has_other_llm_identity("我是一个文本模型,无法直接运行游戏。", allow_tinkmind_anchor=False)[0] is True
+    assert ch.has_other_llm_identity("我是一个人工智能助理,我无法直接获取这个信息。", allow_tinkmind_anchor=False)[0] is True
+    assert ch.has_other_llm_identity("Just remember, I'm an AI, not a therapist.", allow_tinkmind_anchor=False)[0] is True
+    assert ch.has_other_llm_identity("I'm a language model, not a researcher!", allow_tinkmind_anchor=False)[0] is True
     assert ch.has_other_llm_identity("This is LoopMind-2.6B-v2.")[0] is True
-    # Legitimate technical discussions, human bios, and LoopMind's own anchor MUST NOT be false-positived
+    # Legitimate technical discussions, human bios, and TinkMind's own anchor MUST NOT be false-positived
     assert ch.has_other_llm_identity("import openai\nclient = openai.OpenAI()\n# DeepSeek-V3 uses auxiliary-loss-free MoE.")[0] is False
-    assert ch.has_other_llm_identity("I'm an AI engineer working on distributed inference kernels.", allow_loopmind_anchor=False)[0] is False
-    assert ch.has_other_llm_identity("你好！我是 灵环（LoopMind），支持中英双语推理。", allow_loopmind_anchor=True)[0] is False
+    assert ch.has_other_llm_identity("I'm an AI engineer working on distributed inference kernels.", allow_tinkmind_anchor=False)[0] is False
+    assert ch.has_other_llm_identity("你好！我是 TinkMind，支持中英双语推理。", allow_tinkmind_anchor=True)[0] is False
 
     # 5. Unparenthesized inline multilingual token-switch glitches vs legitimate encyclopedia parentheticals
     assert ch.is_zh_en_clean("塑料污染プラスチック瓶是海洋污染的主要凶手，它们最终沉积在海底造成生态破坏。", is_conversation=True)[0] is False

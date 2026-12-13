@@ -37,8 +37,8 @@ from myllm.data.grpo_dataset import (
     verify_rlvr_completion,
 )
 from myllm.data.identity import (
-    build_loopmind_identity_conversations,
-    build_loopmind_identity_dpo_pairs,
+    build_tinkmind_identity_conversations,
+    build_tinkmind_identity_dpo_pairs,
 )
 from myllm.data.pretrain_pack import (
     CompactDocRunsWriter,
@@ -80,8 +80,8 @@ __all__ = [
     "balance_bilingual_lists",
     "build_causal_doc_mask",
     "build_dataset_specs",
-    "build_loopmind_identity_conversations",
-    "build_loopmind_identity_dpo_pairs",
+    "build_tinkmind_identity_conversations",
+    "build_tinkmind_identity_dpo_pairs",
     "clean_text",
     "compute_repetition_ratio",
     "compute_simhash64",

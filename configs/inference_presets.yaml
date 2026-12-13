@@ -1,4 +1,4 @@
-# LoopMind-1.3B (灵环 V1) 统一推理预设配置
+# TinkMind-1.3B 统一推理预设配置
 # 完成 Stage 4 全量 DPO 后通过 `scripts/calibrate_inference_presets.py` 实测微调三档
 # 思考程度（low=快速 / medium=均衡 / high=深度），Web 端三档直切、无手调滑块。
 
@@ -43,10 +43,10 @@ default:
       max_new_tokens: 16384
 
 models:
-  # V1 唯一正式模型（LoopMind-1.3B · 22B 预训练 + 64K→128K，最高 16K 输出含深度思考）
-  LoopMind-1.3B:
+  # V1 唯一正式模型（TinkMind-1.3B · 22B 预训练 + 64K→128K，最高 16K 输出含深度思考）
+  TinkMind-1.3B:
     match:
-      model_name: LoopMind-1.3B
+      model_name: TinkMind-1.3B
       d_model: 1536
     calibrated_on: "pending_stage4_dpo"
     native_context_length: 65536

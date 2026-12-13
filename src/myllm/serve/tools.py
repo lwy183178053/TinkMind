@@ -1,9 +1,9 @@
 """
-Built-in lightweight Agent Tools for LoopMind Web UI & Chat API.
+Built-in lightweight Agent Tools for TinkMind Web UI & Chat API.
 
 Keeps the schema deliberately compact (~200 tokens total across 3 high-value tools) so
-context overhead stays minimal at 4K/8K and negligible across LoopMind-1.3B's 64K/128K context:
-  1. `web_search`        — Live web search matching LoopMind-1.3B Search-Agent training schema (`query`, `top_k`)
+context overhead stays minimal at 4K/8K and negligible across TinkMind-1.3B's 64K/128K context:
+  1. `web_search`        — Live web search matching TinkMind-1.3B Search-Agent training schema (`query`, `top_k`)
   2. `get_current_time`  — Exact local/timezone date, time, weekday, and unix timestamp
   3. `calculator`        — Safe Python AST math evaluator (no `eval()`)
 """
@@ -70,10 +70,10 @@ BUILTIN_TOOL_META: List[Dict[str, str]] = [
 
 
 def build_tools_system_prompt(user_system_prompt: Optional[str] = None) -> str:
-    """Build compact training-aligned system prompt injecting LoopMind's built-in tool schemas."""
+    """Build compact training-aligned system prompt injecting TinkMind's built-in tool schemas."""
     schema_json = json.dumps(BUILTIN_TOOL_SCHEMAS, ensure_ascii=False, separators=(",", ":"))
     core = (
-        "你是灵环（LoopMind），严谨、诚实且善于使用工具的智能助手。\n"
+        "你是 TinkMind，严谨、诚实且善于使用工具的智能助手。\n"
         "原则：确定常识与编程直接回答；遇到实时信息、时间日期、复杂计算或不确定事实，"
         "先用 <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call> 调用工具查证后再作答，绝不编造。\n"
         f"<|tool_list_start|>\n{schema_json}\n<|tool_list_end|>"
@@ -391,7 +391,7 @@ def _search_wikipedia(query: str, top_k: int, timeout: float = 7.0) -> List[Dict
         }
     )
     url = f"https://{lang}.wikipedia.org/w/api.php?{qs}"
-    req = urllib.request.Request(url, headers={"User-Agent": "LoopMind/1.0 (local research assistant)"})
+    req = urllib.request.Request(url, headers={"User-Agent": "TinkMind/1.0 (local research assistant)"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="ignore"))
     hits = (data.get("query") or {}).get("search") or []
@@ -461,7 +461,7 @@ def execute_tool_call(name: str, arguments: Optional[Dict[str, Any]] = None) -> 
 
 
 def format_tool_response_message(tool_outputs: Sequence[Dict[str, Any]]) -> str:
-    """Wrap one or more executed tool results into LoopMind's `<tool_response>` user message."""
+    """Wrap one or more executed tool results into TinkMind's `<tool_response>` user message."""
     if len(tool_outputs) == 1:
         payload: Any = tool_outputs[0]["result"]
     else:

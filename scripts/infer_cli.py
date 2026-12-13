@@ -17,7 +17,7 @@ from myllm.serve.model_manager import ModelManager
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="CLI inference for LoopMind (灵环) using ModelManager"
+        description="CLI inference for TinkMind using ModelManager"
     )
     parser.add_argument(
         "--config",

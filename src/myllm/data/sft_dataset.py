@@ -21,7 +21,7 @@ from myllm.data.cleaners import (
     is_clean_conversation,
     is_val_split,
 )
-from myllm.data.identity import build_loopmind_identity_conversations
+from myllm.data.identity import build_tinkmind_identity_conversations
 from myllm.data.pretrain_pack import PretrainDataset
 from myllm.data.tokenizer import BilingualTokenizer
 
@@ -156,7 +156,7 @@ def prepare_sft_corpus(
     tokenizer: BilingualTokenizer,
     extra_conversations: Optional[Iterable[List[Dict[str, str]]]] = None,
 ) -> Dict[str, object]:
-    """Process clean SFT datasets + optional LoopMind self-identity set into `sft_{train,val}.jsonl`."""
+    """Process clean SFT datasets + optional TinkMind self-identity set into `sft_{train,val}.jsonl`."""
     raw_root = Path(cfg.raw_dir)
     out_dir = Path(cfg.processed_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -206,8 +206,8 @@ def prepare_sft_corpus(
     balanced = balance_bilingual_lists(zh_convs, en_convs, zh_ratio=cfg.zh_en_balance_ratio)
 
     identity_convs: List[List[Dict[str, str]]] = []
-    if cfg.include_loopmind_identity:
-        identity_convs = build_loopmind_identity_conversations(
+    if cfg.include_tinkmind_identity:
+        identity_convs = build_tinkmind_identity_conversations(
             brand_en=cfg.model_brand_name,
             brand_zh=cfg.model_brand_zh,
             repeat=cfg.identity_repeat_count,
@@ -239,7 +239,7 @@ def prepare_sft_corpus(
                 f_tr.write(line)
                 n_train += 1
 
-        # Inject curated LoopMind identity & greeting dialogues cleanly into train split
+        # Inject curated TinkMind identity & greeting dialogues cleanly into train split
         for msgs in identity_convs:
             sample = tokenize_sft_messages(
                 msgs,

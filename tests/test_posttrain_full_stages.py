@@ -32,7 +32,7 @@ from myllm.train.grpo import build_grpo_rollout_tensors, compute_group_advantage
 
 def _make_tiny_config(tmp: Path, vocab_size: int) -> AppConfig:
     cfg = AppConfig()
-    cfg.model.model_name = "LoopMind-1.3B-TinyTest"
+    cfg.model.model_name = "TinkMind-1.3B-TinyTest"
     cfg.model.vocab_size = vocab_size
     cfg.model.d_model = 64
     cfg.model.n_q_heads = 4
@@ -214,7 +214,7 @@ def test_full_parameter_four_stage_pipeline_and_resume(tmp_path: Path) -> None:
 
     dpo_rec = tokenize_dpo_pair(
         [{"role": "user", "content": "你好"}],
-        chosen="你好，我是 LoopMind。",
+        chosen="你好，我是 TinkMind。",
         rejected="bad",
         tokenizer=tok,
         max_seq_len=64,
@@ -411,7 +411,7 @@ def test_cli_flags_stage1b_96g_safety_and_webui_stage4_mode() -> None:
     assert "--stage2-checkpoint" in proc.stdout
 
     # 2) Stage 1B config must keep coda_grad_checkpoint=True & mb*ga == 64 (exact 262,144 tok/step, 96G safe)
-    cfg_1b = load_config(repo_root / "configs" / "loopmind_1.3b_stage1b.yaml")
+    cfg_1b = load_config(repo_root / "configs" / "tinkmind_1.3b_stage1b.yaml")
     assert cfg_1b.model.coda_grad_checkpoint is True
     assert cfg_1b.train.pretrain_micro_batch_size * cfg_1b.train.pretrain_grad_accum_steps == 64
     assert cfg_1b.train.pretrain_micro_batch_size <= 4 or cfg_1b.model.grad_checkpoint is True

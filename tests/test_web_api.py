@@ -49,7 +49,7 @@ def _create_stage_checkpoints(create_synthetic_stage_checkpoint, cfg: AppConfig)
     return {"stage1": s1_dir, "stage2": s2_dir, "stage4": s4_dir}
 
 
-def test_zero_cdn_static_serving_and_loopmind_brand(tmp_path: Path, make_tiny_app_config) -> None:
+def test_zero_cdn_static_serving_and_tinkmind_brand(tmp_path: Path, make_tiny_app_config) -> None:
     cfg = make_tiny_app_config(tmp_path)
     web_dir = Path(cfg.serve.web_dir)
 
@@ -66,7 +66,7 @@ def test_zero_cdn_static_serving_and_loopmind_brand(tmp_path: Path, make_tiny_ap
     with TestClient(app) as client:
         r_html = client.get("/")
         assert r_html.status_code == 200
-        assert "LoopMind" in r_html.text
+        assert "TinkMind" in r_html.text
         assert 'id="effort-segmented"' in r_html.text
         assert 'id="btn-tools"' in r_html.text
         assert 'id="model-selector-group"' in r_html.text
@@ -80,7 +80,9 @@ def test_zero_cdn_static_serving_and_loopmind_brand(tmp_path: Path, make_tiny_ap
         assert 'id="context-pill-text"' in r_html.text
         assert 'id="welcome-subtitle"' in r_html.text
         assert 'id="welcome-examples"' in r_html.text
-        assert '<link rel="icon" href="data:,"' in r_html.text
+        assert "/static/tinkmind_favicon.svg" in r_html.text
+        r_fav = client.get("/static/tinkmind_favicon.svg")
+        assert r_fav.status_code == 200 and "<svg" in r_fav.text
         assert not re.search(r"https?://", r_html.text, re.IGNORECASE)
         assert "no-cache" in r_html.headers.get("cache-control", "").lower()
 
@@ -271,14 +273,14 @@ def test_openai_chat_completions_and_responses_api(
         # 3. Calling before loading returns OpenAI-formatted error
         r_err = client.post(
             "/v1/chat/completions",
-            json={"model": "LoopMind-1.3B", "messages": [{"role": "user", "content": "hi"}]},
+            json={"model": "TinkMind-1.3B", "messages": [{"role": "user", "content": "hi"}]},
         )
         assert r_err.status_code == 400
         assert r_err.json()["error"]["code"] == "model_not_loaded"
 
         r_err_resp = client.post(
             "/v1/responses",
-            json={"model": "LoopMind-1.3B", "input": "hi"},
+            json={"model": "TinkMind-1.3B", "input": "hi"},
         )
         assert r_err_resp.status_code == 400
         assert r_err_resp.json()["error"]["code"] == "model_not_loaded"
@@ -290,9 +292,9 @@ def test_openai_chat_completions_and_responses_api(
         r_cc = client.post(
             "/v1/chat/completions",
             json={
-                "model": "LoopMind-1.3B",
+                "model": "TinkMind-1.3B",
                 "messages": [
-                    {"role": "system", "content": "You are LoopMind."},
+                    {"role": "system", "content": "You are TinkMind."},
                     {"role": "user", "content": [{"type": "text", "text": "Hello world"}]},
                 ],
                 "tools": [
@@ -316,14 +318,14 @@ def test_openai_chat_completions_and_responses_api(
         assert cc["id"].startswith("chatcmpl-")
         assert cc["choices"][0]["message"]["role"] == "assistant"
         assert cc["usage"]["prompt_tokens"] > 0
-        assert "loopmind" in cc and "avg_exit_steps" in cc["loopmind"]
+        assert "tinkmind" in cc and "avg_exit_steps" in cc["tinkmind"]
 
         # 5. /v1/chat/completions (streaming SSE + include_usage)
         with client.stream(
             "POST",
             "/v1/chat/completions",
             json={
-                "model": "LoopMind-1.3B",
+                "model": "TinkMind-1.3B",
                 "messages": [{"role": "user", "content": "你好"}],
                 "max_tokens": 6,
                 "temperature": 0.0,
@@ -344,7 +346,7 @@ def test_openai_chat_completions_and_responses_api(
         r_rsp = client.post(
             "/v1/responses",
             json={
-                "model": "LoopMind-1.3B",
+                "model": "TinkMind-1.3B",
                 "instructions": "Be concise.",
                 "input": "Hello world",
                 "max_output_tokens": 6,
@@ -359,14 +361,14 @@ def test_openai_chat_completions_and_responses_api(
         assert isinstance(rsp["output_text"], str)
         assert rsp["output"][0]["type"] == "message"
         assert rsp["usage"]["input_tokens"] > 0
-        assert "loopmind" in rsp
+        assert "tinkmind" in rsp
 
         # 7. /v1/responses (streaming SSE events)
         with client.stream(
             "POST",
             "/v1/responses",
             json={
-                "model": "LoopMind-1.3B",
+                "model": "TinkMind-1.3B",
                 "input": [{"role": "user", "content": [{"type": "input_text", "text": "你好"}]}],
                 "max_output_tokens": 6,
                 "temperature": 0.0,
@@ -383,7 +385,7 @@ def test_openai_chat_completions_and_responses_api(
         r_cmpl1 = client.post(
             "/v1/completions",
             json={
-                "model": "LoopMind-1.3B",
+                "model": "TinkMind-1.3B",
                 "prompt": "Hello world",
                 "max_tokens": 8192,
                 "temperature": 0.0,
@@ -399,7 +401,7 @@ def test_openai_chat_completions_and_responses_api(
         r_cmpl2 = client.post(
             "/v1/completions",
             json={
-                "model": "LoopMind-1.3B",
+                "model": "TinkMind-1.3B",
                 "prompt": "Hello world",
                 "max_tokens": 8192,
                 "temperature": 0.0,
@@ -415,7 +417,7 @@ def test_openai_chat_completions_and_responses_api(
             "POST",
             "/v1/chat/completions",
             json={
-                "model": "LoopMind-1.3B",
+                "model": "TinkMind-1.3B",
                 "messages": [{"role": "user", "content": "Hello world"}],
                 "max_tokens": 20,
                 "temperature": 0.0,
@@ -429,7 +431,7 @@ def test_openai_chat_completions_and_responses_api(
         # Subsequent request must succeed immediately without hanging
         r_after = client.post(
             "/v1/completions",
-            json={"model": "LoopMind-1.3B", "prompt": "Hi", "max_tokens": 3, "temperature": 0.0},
+            json={"model": "TinkMind-1.3B", "prompt": "Hi", "max_tokens": 3, "temperature": 0.0},
         )
         assert r_after.status_code == 200
 
@@ -447,7 +449,7 @@ def test_openai_chat_completions_and_responses_api(
         r_low = client.post(
             "/v1/chat/completions",
             json={
-                "model": "LoopMind-1.3B",
+                "model": "TinkMind-1.3B",
                 "messages": [{"role": "user", "content": "你好"}],
                 "reasoning_effort": "low",
                 "enable_thinking": True,
@@ -457,15 +459,15 @@ def test_openai_chat_completions_and_responses_api(
         )
         assert r_low.status_code == 200, r_low.text
         low_body = r_low.json()
-        assert low_body["loopmind"]["early_exit_threshold"] == pytest.approx(0.55)
-        assert low_body["loopmind"]["reasoning_effort"] == "low"
-        assert low_body["loopmind"]["enable_thinking"] is True
+        assert low_body["tinkmind"]["early_exit_threshold"] == pytest.approx(0.55)
+        assert low_body["tinkmind"]["reasoning_effort"] == "low"
+        assert low_body["tinkmind"]["enable_thinking"] is True
 
         # Responses API standard nested `reasoning: {"effort": "high"}` + explicit override test
         r_high = client.post(
             "/v1/responses",
             json={
-                "model": "LoopMind-1.3B",
+                "model": "TinkMind-1.3B",
                 "input": "你好",
                 "reasoning": {"effort": "high"},
                 "enable_thinking": False,
@@ -474,13 +476,13 @@ def test_openai_chat_completions_and_responses_api(
             },
         )
         assert r_high.status_code == 200, r_high.text
-        assert r_high.json()["loopmind"]["early_exit_threshold"] == pytest.approx(0.92)
-        assert r_high.json()["loopmind"]["reasoning_effort"] == "high"
+        assert r_high.json()["tinkmind"]["early_exit_threshold"] == pytest.approx(0.92)
+        assert r_high.json()["tinkmind"]["reasoning_effort"] == "high"
 
         r_custom = client.post(
             "/v1/responses",
             json={
-                "model": "LoopMind-1.3B",
+                "model": "TinkMind-1.3B",
                 "input": "你好",
                 "reasoning": {"effort": "low"},
                 "early_exit_threshold": 0.67,
@@ -489,7 +491,7 @@ def test_openai_chat_completions_and_responses_api(
             },
         )
         assert r_custom.status_code == 200
-        assert r_custom.json()["loopmind"]["early_exit_threshold"] == pytest.approx(0.67)
+        assert r_custom.json()["tinkmind"]["early_exit_threshold"] == pytest.approx(0.67)
 
         # Web UI /api/infer/chat/stream with enable_thinking emits synthetic <think> opener first
         with client.stream(
@@ -595,7 +597,7 @@ def test_web_and_openai_sampling_params_wiring_and_validation(
         r_oai_chat = client.post(
             "/v1/chat/completions",
             json={
-                "model": "LoopMind-1.3B",
+                "model": "TinkMind-1.3B",
                 "messages": [{"role": "user", "content": "Hello"}],
                 "max_tokens": 4,
                 "top_k": 15,
@@ -608,7 +610,7 @@ def test_web_and_openai_sampling_params_wiring_and_validation(
         r_oai_cmpl = client.post(
             "/v1/completions",
             json={
-                "model": "LoopMind-1.3B",
+                "model": "TinkMind-1.3B",
                 "prompt": "Hello world",
                 "max_tokens": 4,
                 "top_k": 15,
@@ -682,17 +684,19 @@ def test_web_and_openai_sampling_params_wiring_and_validation(
 
 
 def test_unified_inference_presets_yaml_matching() -> None:
-    """Verify `configs/inference_presets.yaml` maps LoopMind-1.3B (sole official V1) and fallback models cleanly."""
+    """Verify `configs/inference_presets.yaml` maps TinkMind-1.3B (sole official V1) and fallback models cleanly."""
     from myllm.serve.model_manager import load_inference_presets_file, match_model_inference_presets
 
     doc = load_inference_presets_file()
     models_map = doc.get("models") or {}
-    assert "LoopMind-1.3B" in models_map
+    assert "TinkMind-1.3B" in models_map
     assert "LoopMind-325M" not in models_map
     assert "LoopMind-2.6B-v2" not in models_map
 
-    v1 = match_model_inference_presets(ModelConfig(model_name="LoopMind-1.3B", d_model=1536, max_seq_len=65536), doc)
-    assert v1["profile_key"] == "LoopMind-1.3B"
+    v1 = match_model_inference_presets(ModelConfig(model_name="TinkMind-1.3B", d_model=1536, max_seq_len=65536), doc)
+    assert v1["profile_key"] == "TinkMind-1.3B"
+    v1_legacy = match_model_inference_presets(ModelConfig(model_name="LoopMind-1.3B", d_model=1536, max_seq_len=65536), doc)
+    assert v1_legacy["profile_key"] == "TinkMind-1.3B"
     assert v1["native_context_length"] == 65536
     assert v1["max_context_length"] == 131072
     assert v1["yarn_factor"] == pytest.approx(2.0)
@@ -701,7 +705,7 @@ def test_unified_inference_presets_yaml_matching() -> None:
     assert v1["presets"]["high"]["max_new_tokens"] == 16384
     assert v1["presets"]["low"]["early_exit_threshold"] < v1["presets"]["medium"]["early_exit_threshold"] < v1["presets"]["high"]["early_exit_threshold"]
 
-    tiny = match_model_inference_presets(ModelConfig(model_name="LoopMind-1.3B", d_model=64, max_seq_len=64), doc)
+    tiny = match_model_inference_presets(ModelConfig(model_name="TinkMind-1.3B", d_model=64, max_seq_len=64), doc)
     assert tiny["profile_key"] == "default"
     assert tiny["presets"]["low"]["early_exit_threshold"] == pytest.approx(0.55)
     assert tiny["presets"]["medium"]["early_exit_threshold"] == pytest.approx(0.78)
@@ -723,10 +727,10 @@ def test_responses_stream_flush_reasoning_delta_and_think_splitter_contract() ->
 
     class _StubResponsesMM:
         def get_status(self):
-            return {"loaded": True, "model_name": "LoopMind-1.3B"}
+            return {"loaded": True, "model_name": "TinkMind-1.3B"}
 
         def get_active_preset_bundle(self):
-            return {"profile_key": "LoopMind-1.3B", "presets": {"medium": {"early_exit_threshold": 0.78}}}
+            return {"profile_key": "TinkMind-1.3B", "presets": {"medium": {"early_exit_threshold": 0.78}}}
 
         def resolve_inference_params(self, **kw):
             return (
@@ -769,7 +773,7 @@ def test_responses_stream_flush_reasoning_delta_and_think_splitter_contract() ->
         with client.stream(
             "POST",
             "/v1/responses",
-            json={"model": "LoopMind-1.3B", "input": "hi", "enable_thinking": True, "stream": True},
+            json={"model": "TinkMind-1.3B", "input": "hi", "enable_thinking": True, "stream": True},
         ) as resp:
             assert resp.status_code == 200
             sse_events = []

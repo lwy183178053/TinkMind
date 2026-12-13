@@ -1,6 +1,6 @@
-# LoopMind（灵环）研究总思路、架构定稿与对照消融指南
+# TinkMind 研究总思路、架构定稿与对照消融指南
 
-> **定位**：沉淀 LoopMind 的核心研究故事线、科学假设、严格等参对照实验矩阵、`LoopMind-1.3B`（V1 唯一正式版）工程规格定稿，以及从底座续写取证中提炼的数据清洗与推理解码校准原则。
+> **定位**：沉淀 TinkMind 的核心研究故事线、科学假设、严格等参对照实验矩阵、`TinkMind-1.3B`（V1 唯一正式版）工程规格定稿，以及从底座续写取证中提炼的数据清洗与推理解码校准原则。
 
 ---
 
@@ -39,9 +39,9 @@
 
 ---
 
-## 二、唯一正式版 `LoopMind-1.3B`（V1）架构与显存定稿
+## 二、唯一正式版 `TinkMind-1.3B`（V1）架构与显存定稿
 
-- **`LoopMind-1.3B`（V1 唯一正式版）**：精确 **`1,302,395,957`（`1.30B`）** 总参 / **`371.3M`** 单轮激活 / **`737.8M`** 三轮等效激活（`d_model=1536`, `12Q/4KV`, `head_dim=128`, `QK-Norm` + `Gated Attention`, `2:8:2 × 3` 物理 12L / 等效 28L, `d_ff_dense=4096`, `1 共享 (1024) + 16 路由 Top-2 (1024)` 融合 `torch.bmm` MoE, `Engram 524,288 × 384` `~405M`），`vocab=49,152`（`0..7` + `49088..49151`，`tie_word_embeddings=true`），固定 **`22B`** 全不重样预训练（`83,920` 步：1A `0→10B` `4K` `active_loops=1` → 1B `10→18B` `4K` `3 轮+MGAH`, `stable_end@68,647` → 1C `18→22B` 原生 **`64K`** WSD 退火，`rope_theta: 2000000.0`）→ 固定 **YaRN `2×`** 外推 **`128K (131,072)`**。后训练（`configs/loopmind_1.3b_posttrain.yaml`，`sft_max_seq_len: 16384`, `dpo_max_seq_len: 4096`, `use_flash_causal_only: false`）全链路执行 **Full-SFT → Full-GRPO/RLVR → Full-DPO/SimPO**，融合强模型开源 CoT（≥85% 真思考链，零模板 `<think>`）、4 档多轮对话、4K-16K 长文、5 场景内置三工具、Search-Agent 与 Specialty UI/Humor（`applewen/loopmind-datasets` 公开仓，严禁 `README.md`）。
+- **`TinkMind-1.3B`（V1 唯一正式版）**：精确 **`1,302,395,957`（`1.30B`）** 总参 / **`371.3M`** 单轮激活 / **`737.8M`** 三轮等效激活（`d_model=1536`, `12Q/4KV`, `head_dim=128`, `QK-Norm` + `Gated Attention`, `2:8:2 × 3` 物理 12L / 等效 28L, `d_ff_dense=4096`, `1 共享 (1024) + 16 路由 Top-2 (1024)` 融合 `torch.bmm` MoE, `Engram 524,288 × 384` `~405M`），`vocab=49,152`（`0..7` + `49088..49151`，`tie_word_embeddings=true`），固定 **`22B`** 全不重样预训练（`83,920` 步：1A `0→10B` `4K` `active_loops=1` → 1B `10→18B` `4K` `3 轮+MGAH`, `stable_end@68,647` → 1C `18→22B` 原生 **`64K`** WSD 退火，`rope_theta: 2000000.0`）→ 固定 **YaRN `2×`** 外推 **`128K (131,072)`**。后训练（`configs/tinkmind_1.3b_posttrain.yaml`，`sft_max_seq_len: 16384`, `dpo_max_seq_len: 4096`, `use_flash_causal_only: false`）全链路执行 **Full-SFT → Full-GRPO/RLVR → Full-DPO/SimPO**，融合强模型开源 CoT（≥85% 真思考链，零模板 `<think>`）、4 档多轮对话、4K-16K 长文、5 场景内置三工具、Search-Agent 与 Specialty UI/Humor（`applewen/tinkmind-datasets` 公开仓，严禁 `README.md`）。
   - **RTX 5070 12 GB 推理显存**：BF16 权重 **`2.43 GiB` (`~2.6 GB`)**；原生 `64K` 总占 **`~4.1 GB`**；YaRN `2×` **`128K`** 总占 **`~5.6 GB`**（`reuse_loop0` 共享 12 物理层 KV 较 28 层省 `2.3×`）。
   - **架构取舍**：采纳 `QK-Norm` 与纯 `Gated Attention`（100% 兼容 FlashAttention-2，消除异常激活尖峰）及融合 `torch.bmm` MoE 派发；排除破坏原生 FlashAttention-2 的虚拟 Sink、与 AttnRes 重叠的 Prelude 重注入、以及易丢失长文多跳/工具定义的 SWA 滑窗注意力。
 
@@ -49,7 +49,7 @@
 
 ## 三、工程根因复盘与推理解码校准（Continuation & Inference Lessons）
 
-源自早期原型续写现象取证，已全量落地于 `LoopMind-1.3B` 流水线：
+源自早期原型续写现象取证，已全量落地于 `TinkMind-1.3B` 流水线：
 
 1. **网页脏标记清洗（`strip_web_markup`）**：早期验证集实测含 `4.8%` `$P$$P$` 网页排版符。`clean_text(..., strip_web_markup=...)` 默认 `False` 以保真 SFT 前端 HTML/UI 代码；预训练入口及 `prepare_pretrain_buckets.py`（`strip_web_markup=not is_code`）均默认剥离复合 `$P$$P$`、`(I_M_G)`、白名单 BBCode 与 HTML 实体，同时保留数理合法变量 `$P$` 与 `$x^2+y^2=z^2$`。
 2. **推理解码防复读与 `raw` / `chat` 严格解耦**：单 Token `repetition_penalty=1.1` 无法打断多词换槽死循环。`_sample_next_token`、`generate()`（`try ... finally` 恢复训练态）与 `generate_stream()` 仅对 **`generated_tokens`**（绝不惩罚用户输入 Prompt）施加 `no_repeat_ngram_size`、`top_k`、`frequency_penalty` 与 `repetition_window`。`raw` 底座续写默认 `no_repeat_ngram_size=4, top_k=50, repetition_window=128`；`chat` / OpenAI API / EvalScope 默认 `no_repeat_ngram_size=0`，避免破坏 JSON `<tool_call>`、代码缩进与闭合标签。
@@ -62,11 +62,11 @@
 
 所有参数量均由 `MyLLMLoopMoE` 在 `meta` 设备实测计算（同尺度总参误差 `< 1.5%`）。所有对照组共用同一份 `49,152` 词表、预训练分桶、`seed=42` 与总 Token 数，并严格隔离 `checkpoints_dir` 与 `logs_dir`。
 
-### 4.1 唯一正式主力模型与消融设计（`LoopMind-1.3B` V1，总参 `1,302.4M`）
+### 4.1 唯一正式主力模型与消融设计（`TinkMind-1.3B` V1，总参 `1,302.4M`）
 
-| 编号 | 名称 | 核心验证目标 | 相对 `configs/loopmind_1.3b_stage1b.yaml` 关键改动 | 等效深度 | 总参 / 3 轮等效激活 | Engram 参 |
+| 编号 | 名称 | 核心验证目标 | 相对 `configs/tinkmind_1.3b_stage1b.yaml` 关键改动 | 等效深度 | 总参 / 3 轮等效激活 | Engram 参 |
 | :--- | :--- | :--- | :--- | :---: | :---: | :---: |
-| **A0** | **`LoopMind-1.3B` (Full + MGAH)** | V1 主方法（完整三轴 + MGAH + Gated Attn） | 默认官方配置（`2:8:2 × 3`, `16` 专家 Top-2） | 28L | **1,302.4M** / `737.8M` | `402.7M` |
+| **A0** | **`TinkMind-1.3B` (Full + MGAH)** | V1 主方法（完整三轴 + MGAH + Gated Attn） | 默认官方配置（`2:8:2 × 3`, `16` 专家 Top-2） | 28L | **1,302.4M** / `737.8M` | `402.7M` |
 | **A1** | **w/o MGAH (Fixed Prior)** | 单独验证 **MGAH 动态先验 + 旁路** 净收益 | `use_memory_guided_halting: false` | 28L | 1,302.4M / `737.8M` | `402.7M` |
 | **A2** | **w/o AttnRes (Standard Res)** | 验证跨循环 `AttnRes` 深度残差贡献 | `residual_mode: standard` | 28L | 1,302.4M / `737.8M` | `402.7M` |
 | **A3** | **w/o Early-Exit (Fixed 3-Loop)** | 验证自适应早停对比固定 3 轮的精度/速度权衡 | `use_early_exit: false`, `use_memory_guided_halting: false` | 28L | 1,302.4M / `737.8M` | `402.7M` |
@@ -85,7 +85,7 @@
 | **S3** | 102M NonLoop MoE NoEng (iso) | 同 S2，`use_engram: false`, `d_ff_expert: 384` | 12L | 99.74M | 0.00M |
 
 - **三轴分配律扫描（H2）**：固定总参 ≈102M，调节 Engram 占比 $\eta \in \{0\%, 6\%, 12\%, 20\%, 30\%\}$ 并在 $K \in \{1, 2, 4\}$ 下绘制 `Validation Loss vs. η` 曲线；同时通过 `S0 vs S1` 与 `S2 vs S3` 检验 **H1（2×2 超线性协同）**。
-- **三步推进顺序**：（1）102M MVP 验证 `S0 vs S0-fix vs S1 vs S2 vs S3`（确认 Phase B 后 `mgah_exit_corr < -0.25` 且 `S0` 占优）→（2）完成 `LoopMind-1.3B` 全量 `22B` 预训练（1A→1B→1C 64K）与四阶段全量后训练（SFT→GRPO→DPO）→（3）在 EvalScope 全套基准上评测测试时计算帕累托前沿。
+- **三步推进顺序**：（1）102M MVP 验证 `S0 vs S0-fix vs S1 vs S2 vs S3`（确认 Phase B 后 `mgah_exit_corr < -0.25` 且 `S0` 占优）→（2）完成 `TinkMind-1.3B` 全量 `22B` 预训练（1A→1B→1C 64K）与四阶段全量后训练（SFT→GRPO→DPO）→（3）在 EvalScope 全套基准上评测测试时计算帕累托前沿。
 
 ---
 

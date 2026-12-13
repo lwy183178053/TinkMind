@@ -1,4 +1,4 @@
-# `scripts/` 执行脚本索引（`LoopMind-1.3B` V1 纯全参四阶段）
+# `scripts/` 执行脚本索引（`TinkMind-1.3B` V1 纯全参四阶段）
 
 > **隔离约定**：本地跑数据构建、审计或离线单测时请设置 `$env:CUDA_VISIBLE_DEVICES="-1"`；Windows PowerShell 5.1 使用 `;` 连接命令，勿用 `&&`。
 
@@ -26,9 +26,9 @@
 | [`ingest_corpus.py`](ingest_corpus.py) | 通用语料清洗入库（中英双语过滤、去拒答与无关自我认知）、后训练 Zstd Parquet 转换（`posttrain/{sft,dpo,rl}/`）、预训练分桶五领域转换（`pretrain/{zh_web,en_web,code,math_stem,wiki_books}/`）与 ModelScope 卡片生成 | `build-posttrain`, `decode-bucket`, `ingest --stage pretrain\|sft\|dpo\|rl --input ... --source ... --domain auto --hub modelscope --push`, `render-readme --hub modelscope` |
 | [`curate_corpus_modelscope.py`](curate_corpus_modelscope.py) | 多核 CPU 双语高质量语料策展与全局双指纹去重引擎（保留完整文档 `char_len`，按五领域写入 Zstd Parquet 并推送至 ModelScope） | `PHASE=phase1_22b\|phase2_100b`, `SLOT_ID=0\|1\|2`, 认证仅读 `HF_TOKEN` / `MODELSCOPE_TOKEN` |
 | [`audit_datasets.py`](audit_datasets.py) | 只读全量数据集审计：验证因果移位 `bad_align == 0`、词表边界 `49152`、GRPO 结构及 `manifest.json` 完整性 | `--strict`, `--root .`, `--posttrain-dir data/posttrain`, `--json-out` |
-| [`push_dataset_hf.py`](push_dataset_hf.py) | SHA-256 校验、生成 `dataset_manifest.json` 并推送预编译分桶与词表至 `applewen/loopmind-datasets` | `--data-root data`, `--repo-id`, `--push-tokenizer`, `--prefix bucket\|bucket_64k`, `--buckets 0-4`, `--push-specialty`, `--compress none\|zlib`, `--dry-run`, `--verify-remote` |
-| [`push_stage_datasets_hf.py`](push_stage_datasets_hf.py) | 校验（`bad_align == 0`）并断点续传预编译 `data/posttrain/`（SFT + GRPO + DPO）至 `applewen/loopmind-datasets` | `--posttrain-dir data/posttrain`, `--repo-id`, `--dry-run`, `--verify-remote` |
-| [`colab_hub_train_ctl.py`](colab_hub_train_ctl.py) | 远端 GPU 训练控制器：拉取预编译分桶（`--require-prepacked`）、断点续训与去重同步权重至 `applewen/loopmind-ckpts` | `status`, `logs <node_id> --tail 40`, `stop <node_id>`, `launch --accel --fallback --min-vram --config --prefix --buckets --seq-len --max-steps --require-prepacked --resume-from --reset-cursor --checkpoints-dir --sync-interval-min` |
+| [`push_dataset_hf.py`](push_dataset_hf.py) | SHA-256 校验、生成 `dataset_manifest.json` 并推送预编译分桶与词表至 `applewen/tinkmind-datasets` | `--data-root data`, `--repo-id`, `--push-tokenizer`, `--prefix bucket\|bucket_64k`, `--buckets 0-4`, `--push-specialty`, `--compress none\|zlib`, `--dry-run`, `--verify-remote` |
+| [`push_stage_datasets_hf.py`](push_stage_datasets_hf.py) | 校验（`bad_align == 0`）并断点续传预编译 `data/posttrain/`（SFT + GRPO + DPO）至 `applewen/tinkmind-datasets` | `--posttrain-dir data/posttrain`, `--repo-id`, `--dry-run`, `--verify-remote` |
+| [`colab_hub_train_ctl.py`](colab_hub_train_ctl.py) | 远端 GPU 训练控制器：拉取预编译分桶（`--require-prepacked`）、断点续训与去重同步权重至 `applewen/tinkmind-ckpts` | `status`, `logs <node_id> --tail 40`, `stop <node_id>`, `launch --accel --fallback --min-vram --config --prefix --buckets --seq-len --max-steps --require-prepacked --resume-from --reset-cursor --checkpoints-dir --sync-interval-min` |
 
 > 完整作业流程与 Stage 1A→1B→1C→2→3→4 命令请参阅 [../doc/TRAINING_AND_DATA_WORKFLOW.md](../doc/TRAINING_AND_DATA_WORKFLOW.md)，数据布局见 [../doc/DATA_LAYOUT.md](../doc/DATA_LAYOUT.md)。
 
@@ -49,7 +49,7 @@
 | 脚本 | 职责 | 关键参数 |
 |---|---|---|
 | [`serve_web.py`](serve_web.py) | 启动 FastAPI 零 CDN WebUI 与 OpenAI 兼容服务端（`/api/*`, `/v1/chat/completions` 支持流式/非流式 `reasoning_content` + 标准 `tool_calls`, `/v1/completions`, `/v1/responses`） | `--config`, `--host`, `--port`, `--checkpoint`, `--device` |
-| [`export_hf_model.py`](export_hf_model.py) | 将任意 LoopMind Checkpoint 导出为零 `myllm` 依赖的独立 HuggingFace 目录（兼容 `AutoModelForCausalLM.from_pretrained(..., trust_remote_code=True)` 与 `AutoTokenizer.apply_chat_template`） | `--checkpoint`, `--output`, `--config`, `--tokenizer`, `--dtype`, `--yarn-factor`, `--max-position-embeddings`, `--verify` |
+| [`export_hf_model.py`](export_hf_model.py) | 将任意 TinkMind Checkpoint 导出为零 `myllm` 依赖的独立 HuggingFace 目录（兼容 `AutoModelForCausalLM.from_pretrained(..., trust_remote_code=True)` 与 `AutoTokenizer.apply_chat_template`） | `--checkpoint`, `--output`, `--config`, `--tokenizer`, `--dtype`, `--yarn-factor`, `--max-position-embeddings`, `--verify` |
 | [`infer_cli.py`](infer_cli.py) | 命令行单次续写与 ChatML 多轮对话（纯全参权重加载；`raw` 默认 `no_repeat_ngram_size=4`，`--chat` 默认 `0`） | `--config`, `--checkpoint`, `--prompt`, `--chat`, `--system`, `--threshold`, `--max-new-tokens`, `--temperature`, `--top-p`, `--repetition-penalty`, `--top-k`, `--no-repeat-ngram`, `--frequency-penalty`, `--device` |
 | [`eval_evalscope.py`](eval_evalscope.py) | 自动拉起临时服务（或复用 `--api-url`）调用 EvalScope 运行 `C-Eval`、`CMMLU`、`GSM8K`、`IFEval` 等客观评测 | `--config`, `--checkpoint`, `--api-url`, `--device`, `--preset quick\|zh\|core\|full`, `--datasets`, `--limit`, `--few-shot`, `--threshold`, `--dataset-hub` |
 | [`calibrate_inference_presets.py`](calibrate_inference_presets.py) | 在 Stage 4 DPO / Stage 3 GRPO / Stage 2 SFT 全量权重上实测 `cum_p` 分位数与生成多样性/复读指标，生成 `configs/inference_presets.yaml` 三档推荐参数 | `--checkpoint`, `--config`, `--device`, `--max-new-tokens` |

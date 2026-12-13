@@ -16,9 +16,9 @@ from myllm.train.optim import MuonAdamW, is_engram_table_parameter, is_muon_para
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_loopmind_1_3b_default_config_and_optional_gated_attn_off() -> None:
+def test_tinkmind_1_3b_default_config_and_optional_gated_attn_off() -> None:
     cfg = ModelConfig()
-    assert cfg.model_name == "LoopMind-1.3B"
+    assert cfg.model_name == "TinkMind-1.3B"
     assert cfg.vocab_size == 49152
     assert cfg.d_model == 1536
     assert cfg.n_q_heads == 12
@@ -67,28 +67,28 @@ def test_loopmind_1_3b_default_config_and_optional_gated_attn_off() -> None:
     assert any("k_norm.weight" in k for k in sd_keys)
 
 
-def test_loopmind_1_3b_meta_param_counts_and_optim_partition() -> None:
+def test_tinkmind_1_3b_meta_param_counts_and_optim_partition() -> None:
     for cfg_name in (
         "default.yaml",
-        "loopmind_1.3b_stage1a.yaml",
-        "loopmind_1.3b_stage1b.yaml",
-        "loopmind_1.3b_stage1c_64k.yaml",
-        "loopmind_1.3b_posttrain.yaml",
+        "tinkmind_1.3b_stage1a.yaml",
+        "tinkmind_1.3b_stage1b.yaml",
+        "tinkmind_1.3b_stage1c_64k.yaml",
+        "tinkmind_1.3b_posttrain.yaml",
     ):
         cfg = load_config(PROJECT_ROOT / "configs" / cfg_name)
-        assert cfg.model.model_name == "LoopMind-1.3B"
+        assert cfg.model.model_name == "TinkMind-1.3B"
         assert cfg.model.vocab_size == 49152
         assert cfg.model.use_gated_attn is True
         assert cfg.model.use_qk_norm is True
         assert cfg.model.init_mode == "mup_depth_scaled"
 
-    cfg_1c = load_config(PROJECT_ROOT / "configs" / "loopmind_1.3b_stage1c_64k.yaml")
+    cfg_1c = load_config(PROJECT_ROOT / "configs" / "tinkmind_1.3b_stage1c_64k.yaml")
     assert cfg_1c.model.max_seq_len == 65536
     assert cfg_1c.model.use_flash_causal_only is True
     assert cfg_1c.model.use_chunked_ce is True
     assert cfg_1c.model.yarn_original_max_position_embeddings == 65536
 
-    cfg_1a = load_config(PROJECT_ROOT / "configs" / "loopmind_1.3b_stage1a.yaml")
+    cfg_1a = load_config(PROJECT_ROOT / "configs" / "tinkmind_1.3b_stage1a.yaml")
     with torch.device("meta"):
         model = MyLLMLoopMoE(cfg_1a.model)
 
@@ -109,7 +109,7 @@ def test_loopmind_1_3b_meta_param_counts_and_optim_partition() -> None:
 
     assert g_proj_count == 2 + 8 + 2  # all 12 physical layers
     assert engram_table_params == 2 * 524288 * 384  # 402,653,184
-    assert total_params == 1_302_395_957, f"Unexpected LoopMind-1.3B total params: {total_params:,}"
+    assert total_params == 1_302_395_957, f"Unexpected TinkMind-1.3B total params: {total_params:,}"
 
 
 def test_gated_attn_and_shared_expert_dim(make_tiny_model_config) -> None:
@@ -458,15 +458,15 @@ def test_sft_dpo_flash_causal_only_guard_and_stage1c_yarn_config(
     from myllm.train.dpo import _guard_flash_causal_only as dpo_guard
     from myllm.train.sft import _guard_flash_causal_only as sft_guard
 
-    # 1) Verify LoopMind-1.3B Stage 1C 64K & Posttrain configs
-    cfg_1c = load_config(PROJECT_ROOT / "configs" / "loopmind_1.3b_stage1c_64k.yaml")
+    # 1) Verify TinkMind-1.3B Stage 1C 64K & Posttrain configs
+    cfg_1c = load_config(PROJECT_ROOT / "configs" / "tinkmind_1.3b_stage1c_64k.yaml")
     assert cfg_1c.model.max_seq_len == 65536
     assert cfg_1c.model.rope_theta == pytest.approx(2000000.0)
     assert cfg_1c.model.yarn_original_max_position_embeddings == 65536
     assert cfg_1c.model.yarn_factor == pytest.approx(1.0)
     assert cfg_1c.model.use_flash_causal_only is True
 
-    cfg_post = load_config(PROJECT_ROOT / "configs" / "loopmind_1.3b_posttrain.yaml")
+    cfg_post = load_config(PROJECT_ROOT / "configs" / "tinkmind_1.3b_posttrain.yaml")
     assert cfg_post.model.use_flash_causal_only is False
 
     # 2) Direct guard helper checks
@@ -593,13 +593,13 @@ def test_doc_links_removed_stale_docs_and_meta_param_counts() -> None:
                 resolved = (doc_path.parent / target_path_str).resolve()
                 assert resolved.exists(), f"Broken link {target!r} in {doc_path}"
 
-    # 3) Exact meta-device deduplicated param count for LoopMind-1.3B (1,302,395,957) across all official configs
+    # 3) Exact meta-device deduplicated param count for TinkMind-1.3B (1,302,395,957) across all official configs
     expected_counts = {
         "configs/default.yaml": 1_302_395_957,
-        "configs/loopmind_1.3b_stage1a.yaml": 1_302_395_957,
-        "configs/loopmind_1.3b_stage1b.yaml": 1_302_395_957,
-        "configs/loopmind_1.3b_stage1c_64k.yaml": 1_302_395_957,
-        "configs/loopmind_1.3b_posttrain.yaml": 1_302_395_957,
+        "configs/tinkmind_1.3b_stage1a.yaml": 1_302_395_957,
+        "configs/tinkmind_1.3b_stage1b.yaml": 1_302_395_957,
+        "configs/tinkmind_1.3b_stage1c_64k.yaml": 1_302_395_957,
+        "configs/tinkmind_1.3b_posttrain.yaml": 1_302_395_957,
     }
     for rel_cfg, expected_params in expected_counts.items():
         cfg = load_config(PROJECT_ROOT / rel_cfg)
@@ -698,8 +698,8 @@ def test_stage1b_stable_end_exact_step_alignment(tmp_path: Path, make_tiny_model
     from myllm.config import AppConfig, DataConfig, ServeConfig, TrainConfig
     from myllm.train.pretrain import PretrainTrainer
 
-    cfg_1b = load_config(PROJECT_ROOT / "configs" / "loopmind_1.3b_stage1b.yaml")
-    cfg_1c = load_config(PROJECT_ROOT / "configs" / "loopmind_1.3b_stage1c_64k.yaml")
+    cfg_1b = load_config(PROJECT_ROOT / "configs" / "tinkmind_1.3b_stage1b.yaml")
+    cfg_1c = load_config(PROJECT_ROOT / "configs" / "tinkmind_1.3b_stage1c_64k.yaml")
 
     assert cfg_1b.train.pretrain_total_steps == 83920
     assert cfg_1c.train.pretrain_total_steps == 83920
@@ -713,8 +713,8 @@ def test_stage1b_stable_end_exact_step_alignment(tmp_path: Path, make_tiny_model
 
     # Configs and canonical docs must reflect exact 68,647 and contain zero stale 68,670 drift
     checked_files = (
-        PROJECT_ROOT / "configs" / "loopmind_1.3b_stage1b.yaml",
-        PROJECT_ROOT / "configs" / "loopmind_1.3b_stage1c_64k.yaml",
+        PROJECT_ROOT / "configs" / "tinkmind_1.3b_stage1b.yaml",
+        PROJECT_ROOT / "configs" / "tinkmind_1.3b_stage1c_64k.yaml",
         PROJECT_ROOT / "README.md",
         PROJECT_ROOT / "doc" / "TRAINING_AND_DATA_WORKFLOW.md",
         PROJECT_ROOT / "doc" / "research_plan_and_ablations.md",
@@ -1239,7 +1239,7 @@ def test_cuda_cold_probe_inside_grad_checkpoint_and_cross_loop_moe_pack_parity(m
         assert blk.moe._share_packed_weights is False
 
 
-def test_loopmind_1_3b_zero_retrain_state_dict_and_checkpoint_schema_parity() -> None:
+def test_tinkmind_1_3b_zero_retrain_state_dict_and_checkpoint_schema_parity() -> None:
     """Zero-retrain contract: exact 756 state_dict keys, 755 deduplicated safetensors keys, 1,302,395,957 params, and 8 load_bias keys."""
     from safetensors import safe_open
 

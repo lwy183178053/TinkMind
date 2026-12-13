@@ -31,7 +31,7 @@ def _make_synthetic_tokenizer(
     corpus = [
         "Hello world! Machine learning, neural networks, web search, and Python code.\n"
         "<think>step by step reasoning</think><tool_call>{\"name\":\"calculator\"}</tool_call>\n",
-        "你好世界！我是灵环 LoopMind，支持中文与英文对话、推理、代码与前端设计。\n"
+        "你好世界！我是 TinkMind，支持中文与英文对话、推理、代码与前端设计。\n"
         "今天北京天气晴，计算结果等于多少？太阳系八大行星与地球沸点。\n",
     ] * 15 + list(extra_texts)
     return train_bilingual_tokenizer(
@@ -86,7 +86,7 @@ def test_prepare_specialty_tokenize_and_repack_from_raw(tmp_path: Path) -> None:
             "source": "seed",
             "messages": [
                 {"role": "user", "content": "Design a clean card component in HTML."},
-                {"role": "assistant", "content": "<div class='card'>Hello LoopMind UI</div>"},
+                {"role": "assistant", "content": "<div class='card'>Hello TinkMind UI</div>"},
             ],
         },
         {
@@ -181,7 +181,7 @@ def test_prepare_specialty_tokenize_and_repack_from_raw(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. scripts/prepare_posttrain.py (Sole Official LoopMind-1.3B V1)
+# 2. scripts/prepare_posttrain.py (Sole Official TinkMind-1.3B V1)
 # ---------------------------------------------------------------------------
 
 
@@ -192,7 +192,7 @@ def test_prepare_posttrain_offline_pipeline_zero_canned_think_and_grpo(tmp_path:
     tok = _make_synthetic_tokenizer(
         tok_dir,
         vocab_size=640,
-        extra_texts=["Extra domain vocabulary for LoopMind-1.3B bilingual posttrain alignment.\n"] * 5,
+        extra_texts=["Extra domain vocabulary for TinkMind-1.3B bilingual posttrain alignment.\n"] * 5,
     )
 
     processed_dir = tmp_path / "processed"
@@ -299,7 +299,7 @@ def test_prepare_posttrain_offline_pipeline_zero_canned_think_and_grpo(tmp_path:
                 "source": "uigen_seed",
                 "messages": [
                     {"role": "user", "content": "Create a warm hero banner."},
-                    {"role": "assistant", "content": "<section class='p-8 bg-amber-50'><h1>LoopMind</h1></section>"},
+                    {"role": "assistant", "content": "<section class='p-8 bg-amber-50'><h1>TinkMind</h1></section>"},
                 ],
             },
             ensure_ascii=False,
@@ -407,7 +407,7 @@ def _build_valid_audit_tree(root: Path) -> None:
     full_ids, full_lbl = tok.encode_chat_with_mask(
         [
             {"role": "user", "content": "Hello"},
-            {"role": "assistant", "content": "Hi! LoopMind is ready."},
+            {"role": "assistant", "content": "Hi! TinkMind is ready."},
         ]
     )
     valid_sft = json.dumps({"input_ids": full_ids[:-1], "labels": full_lbl[1:]}, separators=(",", ":")) + "\n"

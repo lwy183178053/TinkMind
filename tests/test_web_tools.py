@@ -65,7 +65,7 @@ def test_web_search_fallback_chain(monkeypatch: pytest.MonkeyPatch) -> None:
         "_search_bing_rss",
         lambda q, k: [{"title": "Bing Hit", "snippet": "Fresh info", "url": "https://example.com/1"}],
     )
-    r1 = tool_web_search("LoopMind", top_k=2)
+    r1 = tool_web_search("TinkMind", top_k=2)
     assert r1["source"] == "bing_rss"
     assert len(r1["results"]) == 1
 
@@ -79,7 +79,7 @@ def test_web_search_fallback_chain(monkeypatch: pytest.MonkeyPatch) -> None:
         "_search_ddg_html",
         lambda q, k: [{"title": "DDG Hit", "snippet": "Backup info", "url": "https://example.com/2"}],
     )
-    r2 = tool_web_search("LoopMind", top_k=2)
+    r2 = tool_web_search("TinkMind", top_k=2)
     assert r2["source"] == "duckduckgo"
     assert r2["results"][0]["title"] == "DDG Hit"
 

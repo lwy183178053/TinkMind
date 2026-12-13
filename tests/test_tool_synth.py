@@ -354,7 +354,7 @@ def test_full_scale_generation_counts_and_uniqueness() -> None:
         "再查一次时间确认",
         "重新搜索一次确认结果",
         "用户继续围绕",
-        "直接清晰介绍灵环",
+        "直接清晰介绍 TinkMind",
         "直接自然回复",
     )
     think_blocks: List[str] = []

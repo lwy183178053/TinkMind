@@ -325,7 +325,7 @@ def _build_synthetic_full_ckpt_fixture(
     cfg = make_tiny_app_config(
         tmp_path,
         model_overrides=dict(
-            model_name="LoopMind-FastLoadTest",
+            model_name="TinkMind-FastLoadTest",
             vocab_size=512,
             n_prelude=1,
             n_coda=1,
@@ -342,7 +342,7 @@ def _build_synthetic_full_ckpt_fixture(
         Path(cfg.data.tokenizer_dir),
         vocab_size=512,
         corpus=[
-            "Hello world! LoopMind fast loading parity test. 你好世界！",
+            "Hello world! TinkMind fast loading parity test. 你好世界！",
             "Testing full-parameter safetensors loading and tied embeddings deduplication.",
         ] * 15,
     )
@@ -457,7 +457,7 @@ def test_stream_generate_vs_generate_utf8_and_stop_sequence_parity(
     cfg = make_tiny_app_config(
         tmp_path,
         model_overrides=dict(
-            model_name="LoopMind-Test",
+            model_name="TinkMind-Test",
             vocab_size=tok.vocab_size,
             n_loops=2,
             n_core_layers=1,

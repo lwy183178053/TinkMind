@@ -8,7 +8,7 @@ import yaml
 
 @dataclass
 class ModelConfig:
-    model_name: str = "LoopMind-1.3B"
+    model_name: str = "TinkMind-1.3B"
     vocab_size: int = 49152
     d_model: int = 1536
     max_seq_len: int = 65536
@@ -112,14 +112,14 @@ class DataConfig:
     grpo_max_prompt_len: int = 2048
     dpo_max_seq_len: int = 4096
     replay_ratio: float = 0.08
-    # Contamination & quality filters + LoopMind identity injection
+    # Contamination & quality filters + TinkMind identity injection
     filter_identity_and_refusals: bool = True
     enable_near_dedup: bool = True
     max_repetition_ratio: float = 0.25
-    include_loopmind_identity: bool = True
+    include_tinkmind_identity: bool = True
     identity_repeat_count: int = 3
-    model_brand_name: str = "LoopMind"
-    model_brand_zh: str = "灵环"
+    model_brand_name: str = "TinkMind"
+    model_brand_zh: str = ""
     seed: int = 42
 
     def to_dict(self) -> Dict[str, Any]:
@@ -277,9 +277,13 @@ def load_config(path: Optional[str | Path] = None) -> AppConfig:
     with p.open("r", encoding="utf-8") as f:
         raw = yaml.safe_load(f) or {}
 
+    raw_data = dict(raw.get("data") or {})
+    if "include_loopmind_identity" in raw_data and "include_tinkmind_identity" not in raw_data:
+        raw_data["include_tinkmind_identity"] = raw_data["include_loopmind_identity"]
+
     return AppConfig(
         model=ModelConfig(**_filter_kwargs(ModelConfig, raw.get("model"))),
-        data=DataConfig(**_filter_kwargs(DataConfig, raw.get("data"))),
+        data=DataConfig(**_filter_kwargs(DataConfig, raw_data)),
         train=TrainConfig(**_filter_kwargs(TrainConfig, raw.get("train"))),
         serve=ServeConfig(**_filter_kwargs(ServeConfig, raw.get("serve"))),
     )

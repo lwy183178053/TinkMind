@@ -1,7 +1,7 @@
-"""Stage-mapped HuggingFace dataset uploader & pre-flight validator for LoopMind-1.3B (Sole Official V1).
+"""Stage-mapped HuggingFace dataset uploader & pre-flight validator for TinkMind-1.3B (Sole Official V1).
 
 Uploads upgraded post-training stage files (`sft_*`, `grpo_*`, `dpo_*`, `raw/*`, `manifest.json`,
-`stage_dataset_manifest.json`) to `applewen/loopmind-datasets` (public, **strictly NO README.md**)
+`stage_dataset_manifest.json`) to `applewen/tinkmind-datasets` (public, **strictly NO README.md**)
 while preserving all existing pretrain `buckets/*`, `tokenizer/`, `search_agent/`, `specialty/`, and
 `dataset_manifest.json` completely untouched!
 
@@ -41,7 +41,7 @@ from push_dataset_hf import (  # noqa: E402
     verify_no_remote_readme,
 )
 
-DEFAULT_DATASET_REPO = "applewen/loopmind-datasets"
+DEFAULT_DATASET_REPO = "applewen/tinkmind-datasets"
 
 PRESERVED_UNTOUCHED_PATHS = (
     "buckets/*",
@@ -114,7 +114,7 @@ def build_posttrain_upload_plan(
 
     manifest = {
         "schema_version": 2,
-        "model": "LoopMind-1.3B",
+        "model": "TinkMind-1.3B",
         "vocab_size": VOCAB_SIZE,
         "repo_id": repo_id,
         "no_readme_enforced": True,
@@ -173,7 +173,7 @@ def push_posttrain_stage_dataset(
             path_in_repo=item["remote_path"],
             repo_id=repo_id,
             repo_type="dataset",
-            commit_message=f"Sync LoopMind-1.3B {item['remote_path']}",
+            commit_message=f"Sync TinkMind-1.3B {item['remote_path']}",
         )
 
     manifest_bytes = (json.dumps(stage_manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
@@ -182,7 +182,7 @@ def push_posttrain_stage_dataset(
         path_in_repo="stage_dataset_manifest.json",
         repo_id=repo_id,
         repo_type="dataset",
-        commit_message="Update stage_dataset_manifest.json for LoopMind-1.3B V1",
+        commit_message="Update stage_dataset_manifest.json for TinkMind-1.3B V1",
     )
 
     remote_files: List[str] = []
@@ -204,7 +204,7 @@ def push_posttrain_stage_dataset(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Validate (bad_align == 0, zero README) and upload LoopMind-1.3B posttrain datasets to HF."
+        description="Validate (bad_align == 0, zero README) and upload TinkMind-1.3B posttrain datasets to HF."
     )
     parser.add_argument("--posttrain-dir", default="data/posttrain")
     parser.add_argument("--repo-id", default=DEFAULT_DATASET_REPO)

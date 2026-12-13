@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-Export any LoopMind checkpoint into a standalone HuggingFace `transformers` model directory
+Export any TinkMind checkpoint into a standalone HuggingFace `transformers` model directory
 compatible with `AutoModelForCausalLM.from_pretrained(..., trust_remote_code=True)` and
 `AutoTokenizer.from_pretrained(...)` (zero dependency on the `myllm` training package).
 
 Usage:
     python scripts/export_hf_model.py \
         --checkpoint checkpoints_1.3b_64k/stage4/final \
-        --config configs/loopmind_1.3b_posttrain.yaml \
+        --config configs/tinkmind_1.3b_posttrain.yaml \
         --tokenizer data/tokenizer \
-        --output exports/LoopMind-1.3B-HF \
+        --output exports/TinkMind-1.3B-HF \
         --dtype bfloat16 \
         --verify
 """
@@ -36,8 +36,8 @@ from myllm.config import AppConfig, ModelConfig, load_config  # noqa: E402
 
 HF_TEMPLATES_DIR = SRC_DIR / "myllm" / "hf_export"
 
-# Standard ChatML + <think> + tools Jinja2 template matching LoopMind's exact training format
-LOOPMIND_CHAT_TEMPLATE = (
+# Standard ChatML + <think> + tools Jinja2 template matching TinkMind's exact training format
+TINKMIND_CHAT_TEMPLATE = (
     "{%- for message in messages -%}"
     "{{ '<|im_start|>' + message['role'] + '\\n' + (message['content'] or '') + '<|im_end|>\\n' }}"
     "{%- endfor -%}"
@@ -63,15 +63,15 @@ _DTYPE_STR = {
 
 
 def build_hf_config_dict(mcfg: ModelConfig, torch_dtype: str = "bfloat16") -> Dict[str, Any]:
-    """Convert LoopMind `ModelConfig` into an official HuggingFace `config.json` dict."""
+    """Convert TinkMind `ModelConfig` into an official HuggingFace `config.json` dict."""
     n_phys = int(mcfg.n_prelude) + int(mcfg.n_core_layers) + int(mcfg.n_coda)
     return {
-        "architectures": ["LoopMindForCausalLM"],
+        "architectures": ["TinkMindForCausalLM"],
         "auto_map": {
-            "AutoConfig": "configuration_loopmind.LoopMindConfig",
-            "AutoModelForCausalLM": "modeling_loopmind.LoopMindForCausalLM",
+            "AutoConfig": "configuration_tinkmind.TinkMindConfig",
+            "AutoModelForCausalLM": "modeling_tinkmind.TinkMindForCausalLM",
         },
-        "model_type": "loopmind",
+        "model_type": "tinkmind",
         "model_name": str(mcfg.model_name),
         "torch_dtype": torch_dtype,
         "vocab_size": int(mcfg.vocab_size),
@@ -163,7 +163,7 @@ def export_hf_model(
     yarn_factor: Optional[float] = None,
     max_position_embeddings: Optional[int] = None,
 ) -> Path:
-    """Export a LoopMind checkpoint directory into a self-contained HuggingFace `transformers` directory."""
+    """Export a TinkMind checkpoint directory into a self-contained HuggingFace `transformers` directory."""
     ckpt_dir = Path(checkpoint_dir)
     out_dir = Path(output_dir)
     weights_file = ckpt_dir / "model.safetensors"
@@ -183,7 +183,7 @@ def export_hf_model(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1) Copy self-contained HF modeling & config modules
-    for fname in ("configuration_loopmind.py", "modeling_loopmind.py"):
+    for fname in ("configuration_tinkmind.py", "modeling_tinkmind.py"):
         shutil.copy2(HF_TEMPLATES_DIR / fname, out_dir / fname)
 
     # 2) Write config.json & generation_config.json
@@ -292,7 +292,7 @@ def export_hf_model(
             "unk_token": "<|unk|>",
             "clean_up_tokenization_spaces": False,
             "added_tokens_decoder": added_tokens_decoder,
-            "chat_template": LOOPMIND_CHAT_TEMPLATE,
+            "chat_template": TINKMIND_CHAT_TEMPLATE,
         }
         (out_dir / "tokenizer_config.json").write_text(
             json.dumps(tok_cfg, ensure_ascii=False, indent=2) + "\n",
@@ -334,18 +334,18 @@ def verify_hf_export(export_dir: Path, checkpoint_dir: Path, config_path: Option
     if (export_dir / "tokenizer.json").is_file():
         tok = AutoTokenizer.from_pretrained(str(export_dir))
         rendered = tok.apply_chat_template(
-            [{"role": "user", "content": "Hello LoopMind"}],
+            [{"role": "user", "content": "Hello TinkMind"}],
             tokenize=False,
             add_generation_prompt=True,
         )
-        tok_ok = "<|im_start|>user\nHello LoopMind<|im_end|>\n<|im_start|>assistant\n" == rendered
+        tok_ok = "<|im_start|>user\nHello TinkMind<|im_end|>\n<|im_start|>assistant\n" == rendered
 
     return {"max_logit_diff": max_diff, "tokenizer_chat_template_ok": tok_ok}
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Export LoopMind checkpoint to standalone HuggingFace format.")
-    parser.add_argument("--checkpoint", type=Path, required=True, help="Source LoopMind checkpoint dir (contains model.safetensors)")
+    parser = argparse.ArgumentParser(description="Export TinkMind checkpoint to standalone HuggingFace format.")
+    parser.add_argument("--checkpoint", type=Path, required=True, help="Source TinkMind checkpoint dir (contains model.safetensors)")
     parser.add_argument("--output", type=Path, required=True, help="Target HuggingFace export directory")
     parser.add_argument("--config", type=Path, default=None, help="Optional YAML config (auto-detected if omitted)")
     parser.add_argument("--tokenizer", type=Path, default=None, help="Tokenizer dir (defaults to data/tokenizer)")

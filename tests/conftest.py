@@ -16,7 +16,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 _DEFAULT_SYNTHETIC_CORPUS = [
     "Hello world! Machine learning models process Chinese and English text cleanly.",
-    "你好世界！LoopMind 灵环循环混合专家模型能够流畅地理解和生成中英文回答。",
+    "你好世界！TinkMind 循环混合专家模型能够流畅地理解和生成中英文回答。",
     "Recurrent depth loops allow adaptive early exit per token.",
     "深度学习中的注意力机制和混合专家网络可以提升推理效率。",
 ] * 20
@@ -51,7 +51,7 @@ def make_tiny_model_config() -> Callable[..., ModelConfig]:
             )
         elif preset == "v1_3":
             cfg_kwargs = dict(
-                model_name="LoopMind-1.3B-Tiny",
+                model_name="TinkMind-1.3B-Tiny",
                 vocab_size=256,
                 d_model=64,
                 max_seq_len=32,
@@ -97,7 +97,7 @@ def make_tiny_model_config() -> Callable[..., ModelConfig]:
             n_loops = int(overrides.get("n_loops", 4))
             use_engram = bool(overrides.get("use_engram", True))
             cfg_kwargs = dict(
-                model_name="LoopMind-Test",
+                model_name="TinkMind-Test",
                 vocab_size=256,
                 d_model=64,
                 max_seq_len=64,

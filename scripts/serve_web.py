@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import os
 import socket
 import sys
 import threading
@@ -18,11 +20,13 @@ if str(_SRC_DIR) not in sys.path:
 
 from myllm.config import AppConfig, load_config
 from myllm.serve.app import create_app
+from myllm.serve.model_manager import ModelManager
+from myllm.serve.relay_worker import RelayWorker
 
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Launch LoopMind (灵环) Web Chat & Model Inference Server"
+        description="Launch TinkMind Web Chat & Model Inference Server"
     )
     parser.add_argument(
         "--config",
@@ -57,7 +61,36 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--open-browser",
         action="store_true",
-        help="Automatically open the LoopMind Web UI in the default browser once the server starts listening",
+        help="Automatically open the TinkMind Web UI in the default browser once the server starts listening",
+    )
+    parser.add_argument(
+        "--relay",
+        type=str,
+        default=os.environ.get("TINKMIND_RELAY_URL"),
+        help="Optional outbound relay WebSocket URL (default: env TINKMIND_RELAY_URL)",
+    )
+    parser.add_argument(
+        "--worker-token",
+        type=str,
+        default=os.environ.get("TINKMIND_WORKER_TOKEN"),
+        help="Worker authentication token for --relay (default: env TINKMIND_WORKER_TOKEN)",
+    )
+    parser.add_argument(
+        "--node-name",
+        type=str,
+        default=os.environ.get("TINKMIND_NODE_NAME"),
+        help="Display name for this compute node on the relay hub (default: env TINKMIND_NODE_NAME or hostname)",
+    )
+    parser.add_argument(
+        "--node-id",
+        type=str,
+        default=os.environ.get("TINKMIND_NODE_ID"),
+        help="Stable node ID for this worker on the relay hub (default: env TINKMIND_NODE_ID)",
+    )
+    parser.add_argument(
+        "--relay-only",
+        action="store_true",
+        help="Run only the outbound RelayWorker without starting the local HTTP/uvicorn server",
     )
     return parser.parse_args()
 
@@ -99,8 +132,50 @@ def main() -> None:
             raise FileNotFoundError(f"Config file not found: {args.config}")
     cfg = load_config(cfg_path) if cfg_path is not None else AppConfig()
 
+    relay_url = (args.relay or "").strip()
+    worker_token = (args.worker_token or "").strip()
+    if args.relay_only and not relay_url:
+        raise SystemExit("--relay-only requires --relay or TINKMIND_RELAY_URL.")
+    if relay_url and not worker_token:
+        raise SystemExit("--worker-token or TINKMIND_WORKER_TOKEN must be non-empty when --relay is set.")
+
     host = args.host or cfg.serve.host
     port = args.port or cfg.serve.port
+
+    if args.relay_only:
+        mm = ModelManager(cfg)
+        if args.checkpoint:
+            info = mm.load_model(
+                checkpoint_path=args.checkpoint,
+                device=args.device,
+            )
+            print(
+                f"[TinkMind Relay Worker] Auto-loaded {info['checkpoint_path']} "
+                f"on {info['device']} ({info['dtype']})",
+                flush=True,
+            )
+        else:
+            threading.Thread(target=_bg_warmup_runtime, name="torch-warmup", daemon=True).start()
+
+        worker = RelayWorker(
+            model_manager=mm,
+            config=cfg,
+            relay_url=relay_url,
+            worker_token=worker_token,
+            node_name=args.node_name,
+            node_id=args.node_id,
+        )
+        print(
+            f"[TinkMind Relay Worker] Connecting outbound to {relay_url} "
+            f"as {worker.node_name} ({worker.node_id})",
+            flush=True,
+        )
+        try:
+            asyncio.run(worker.run_forever())
+        except KeyboardInterrupt:
+            worker.stop()
+        return
+
     app = create_app(config=cfg)
     if args.checkpoint:
         info = app.state.model_manager.load_model(
@@ -108,12 +183,29 @@ def main() -> None:
             device=args.device,
         )
         print(
-            f"[LoopMind Server] Auto-loaded {info['checkpoint_path']} "
+            f"[TinkMind Server] Auto-loaded {info['checkpoint_path']} "
             f"on {info['device']} ({info['dtype']}) | OpenAI API ready at http://{host}:{port}/v1",
             flush=True,
         )
     else:
         threading.Thread(target=_bg_warmup_runtime, name="torch-warmup", daemon=True).start()
+
+    relay_worker: Optional[RelayWorker] = None
+    if relay_url:
+        relay_worker = RelayWorker(
+            model_manager=app.state.model_manager,
+            config=cfg,
+            relay_url=relay_url,
+            worker_token=worker_token,
+            node_name=args.node_name,
+            node_id=args.node_id,
+        )
+        relay_worker.start_background()
+        print(
+            f"[TinkMind Relay Worker] Connecting outbound to {relay_url} "
+            f"as {relay_worker.node_name} ({relay_worker.node_id})",
+            flush=True,
+        )
 
     if args.open_browser:
         threading.Thread(
@@ -122,7 +214,11 @@ def main() -> None:
             name="open-browser",
             daemon=True,
         ).start()
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    try:
+        uvicorn.run(app, host=host, port=port, log_level="info")
+    finally:
+        if relay_worker is not None:
+            relay_worker.stop()
 
 
 if __name__ == "__main__":

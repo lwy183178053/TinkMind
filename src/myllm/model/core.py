@@ -80,7 +80,7 @@ class ExitGate(nn.Module):
 
 class RecurrentCore(nn.Module):
     """
-    LoopMind Recurrent MoE Core with Kimi AttnRes, Sandwich RMSNorm, GLM-5.4 token gates,
+    TinkMind Recurrent MoE Core with Kimi AttnRes, Sandwich RMSNorm, GLM-5.4 token gates,
     generalized N-layer Loop-0 KV reuse, and active-token sparse early-exit inference.
     """
 

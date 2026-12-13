@@ -37,7 +37,7 @@ from myllm.data.cleaners import (
     is_val_split,
     normalize_and_filter_pretrain_doc,
 )
-from myllm.data.identity import build_loopmind_identity_conversations
+from myllm.data.identity import build_tinkmind_identity_conversations
 from myllm.data.download import (
     DatasetFileSpec,
     build_dataset_specs,
@@ -80,11 +80,11 @@ def _train_small_test_tokenizer(save_dir: Path | None = None) -> BilingualTokeni
     )
 
 
-def test_config_roundtrip_and_loopmind_1_3b_defaults(tmp_path: Path) -> None:
+def test_config_roundtrip_and_tinkmind_1_3b_defaults(tmp_path: Path) -> None:
     cfg = load_config("configs/default.yaml")
     d = cfg.model.to_dict()
     assert isinstance(d, dict)
-    assert d["model_name"] == "LoopMind-1.3B"
+    assert d["model_name"] == "TinkMind-1.3B"
     assert d["vocab_size"] == 49152
     assert d["d_model"] == 1536
     assert d["n_q_heads"] == 12
@@ -102,7 +102,7 @@ def test_config_roundtrip_and_loopmind_1_3b_defaults(tmp_path: Path) -> None:
     assert d["residual_mode"] == "attnres"
     assert d["use_mtp"] is False
     assert cfg.data.zh_en_balance_ratio == pytest.approx(0.85)
-    assert cfg.data.include_loopmind_identity is True
+    assert cfg.data.include_tinkmind_identity is True
 
     # Ensure zero LoRA / PEFT fields remain in TrainConfig
     train_dict = cfg.train.to_dict()
@@ -113,7 +113,7 @@ def test_config_roundtrip_and_loopmind_1_3b_defaults(tmp_path: Path) -> None:
     reloaded = load_config(out_yaml)
     assert reloaded.to_dict() == cfg.to_dict()
 
-    cloud_cfg = load_config("configs/loopmind_1.3b_stage1c_64k.yaml")
+    cloud_cfg = load_config("configs/tinkmind_1.3b_stage1c_64k.yaml")
     assert cloud_cfg.model.max_seq_len == 65536
     assert cloud_cfg.model.rope_theta == pytest.approx(2000000.0)
     assert cloud_cfg.model.grad_checkpoint is True
@@ -152,7 +152,7 @@ def test_cleaners_dedup_lang_and_split() -> None:
     assert contains_identity_contamination("我是一个由OpenAI开发的大型语言模型。")
     assert contains_identity_contamination("你好，我是通义千问。")
     assert contains_identity_contamination("As an AI language model, I cannot do that.")
-    assert not contains_identity_contamination("LoopMind（灵环）是一个自研循环混合专家模型。")
+    assert not contains_identity_contamination("TinkMind 是一个自研循环混合专家模型。")
 
     assert contains_refusal_cliche("抱歉，我无法为您提供帮助。请提供更多信息，我将尽力为您提供帮助。")
     assert contains_refusal_cliche("I'm sorry, as an AI I cannot assist with this request.")
@@ -168,13 +168,13 @@ def test_cleaners_dedup_lang_and_split() -> None:
     assert near.is_near_duplicate_or_add(slightly_edited)
     assert not near.is_near_duplicate_or_add("Quantum mechanics describes physical phenomena at atomic scales using wavefunctions and operators.")
 
-    # LoopMind identity conversations pass strict cleaner
-    id_convs = build_loopmind_identity_conversations("LoopMind", "灵环", repeat=1)
+    # TinkMind identity conversations pass strict cleaner
+    id_convs = build_tinkmind_identity_conversations("TinkMind", "", repeat=1)
     assert len(id_convs) >= 20
     stats = FilterStats()
     for conv in id_convs:
         assert is_clean_conversation(conv, filter_identity=False, filter_refusal=True, stats=stats)
-        assert any("LoopMind" in m["content"] or "灵环" in m["content"] or len(m["content"]) > 4 for m in conv if m["role"] == "assistant")
+        assert any("TinkMind" in m["content"] or len(m["content"]) > 4 for m in conv if m["role"] == "assistant")
 
     # 85/15 proportional interleaving
     mixed = balance_bilingual_lists(["z"] * 85, ["e"] * 15, zh_ratio=0.85)
@@ -446,7 +446,7 @@ def test_dpo_dataset_formatting_and_collate(tmp_path: Path) -> None:
         dpo_max_seq_len=256,
         val_ratio=0.0,
         include_hh_rlhf_cn=True,
-        include_loopmind_identity=False,
+        include_tinkmind_identity=False,
     )
     stats = prepare_dpo_corpus(dcfg, tokenizer=tok)
     assert stats["train"] == 2  # 1 filtered because chosen == rejected
@@ -920,7 +920,7 @@ def test_dpo_dataset_preserves_multiturn_prompt_list_and_normalizes_tool_roles(t
     curated_sample = sa_prep.CURATED_DPO_PAIRS[0]
     multiturn_tool_sample = {
         "prompt": [
-            {"role": "system", "content": "You are LoopMind."},
+            {"role": "system", "content": "You are TinkMind."},
             {"role": "user", "content": "Check status alpha."},
             {"role": "assistant", "content": '<tool_call>\n{"name": "web_search", "arguments": {"query": "alpha"}}\n</tool_call>'},
             {"role": "tool", "content": '{"result": "raw tool json"}'},

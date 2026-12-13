@@ -650,7 +650,7 @@ def repack_from_raw(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Prepare LoopMind Specialty Datasets (UI Design Aesthetics + Humor/Quirky + DPO)")
+    parser = argparse.ArgumentParser(description="Prepare TinkMind Specialty Datasets (UI Design Aesthetics + Humor/Quirky + DPO)")
     parser.add_argument("--out-dir", type=str, default="data/specialty")
     parser.add_argument("--tokenizer-dir", type=str, default="data/tokenizer")
     parser.add_argument("--keep-raw-cache", action="store_true", help="Keep downloaded raw HF cache")
@@ -698,7 +698,7 @@ def main() -> None:
     for _ in range(4):
         all_dpo.extend(SPECIALTY_DPO_SEEDS)
 
-    # Save portable tokenizer-independent raw JSONLs (reusable directly for LoopMind-1.3B 49K/64K!)
+    # Save portable tokenizer-independent raw JSONLs (reusable directly for TinkMind-1.3B 49K/64K!)
     _write_jsonl(design_sft, raw_dir / "design_ui_sft.jsonl")
     _write_jsonl(humor_sft, raw_dir / "humor_quirky_sft.jsonl")
     _write_jsonl(all_dpo, raw_dir / "specialty_dpo.jsonl")

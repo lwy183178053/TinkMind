@@ -11,9 +11,13 @@ dist/
 !/data/DATASET_MAP.json
 /logs/
 /exports/
-/assets/loopmind_detailed_blocks.png
-/web/loopmind_visualizer.html
-/web/loopmind_circuit_3d.html
+/assets/tinkmind_detailed_blocks.png
+/web/tinkmind_visualizer.html
+/web/tinkmind_circuit_3d.html
+/TinkMind_Web/data/
+/TinkMind_Web/tinkmind-web
+/TinkMind_Web/tinkmind-web.exe
+*.env
 *.db
 *.sqlite
 *.sqlite3

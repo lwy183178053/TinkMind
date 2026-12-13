@@ -1,7 +1,7 @@
 """Build Search-Agent ("不知道就调 web_search 查证、绝不瞎编") SFT & Anti-Hallucination DPO datasets.
 
 Generates tokenizer-agnostic raw JSONLs under `data/search_agent/raw/` (consumed by
-`scripts/prepare_posttrain.py` for LoopMind-1.3B 49,152-vocab post-training).
+`scripts/prepare_posttrain.py` for TinkMind-1.3B 49,152-vocab post-training).
 
 Four calibrated regimes:
   1. Chinese & English Single-Hop Search-and-Cite (`cmrc2018` + `hotpot_qa` -> `<think>` -> `<tool_call>` -> `<tool_response>` -> cited answer)
@@ -40,18 +40,18 @@ SEARCH_TOOL_SCHEMA = [
 ]
 
 SYSTEM_WITH_SEARCH_ZH = (
-    "你是灵环（LoopMind），严谨、诚实且善于利用工具的智能助手。\n"
+    "你是 TinkMind，严谨、诚实且善于利用工具的智能助手。\n"
     "原则：确定掌握的基础常识与编程逻辑直接回答；遇到不确定的冷门事实、实时信息或需要核验的数据，必须先调用 `web_search` 查证后再作答，绝不编造。\n"
     f"<|tool_list_start|>\n{json.dumps(SEARCH_TOOL_SCHEMA, ensure_ascii=False)}\n<|tool_list_end|>"
 )
 
 SYSTEM_NO_SEARCH_ZH = (
-    "你是灵环（LoopMind），严谨、诚实的智能助手。当前环境未提供联网搜索工具。"
+    "你是 TinkMind，严谨、诚实的智能助手。当前环境未提供联网搜索工具。"
     "遇到你不确定的实时信息、最新事件或冷门数据，必须坦诚说明无法核实，绝不猜测或编造具体数字。"
 )
 
 SYSTEM_WITH_SEARCH_EN = (
-    "You are LoopMind, a careful and truthful assistant.\n"
+    "You are TinkMind, a careful and truthful assistant.\n"
     "Rule: Answer well-known facts and coding/math questions directly. Whenever a question asks about "
     "uncertain, obscure, multi-hop, or real-time facts, call `web_search` first and ground your answer "
     "in the returned results rather than guessing.\n"
@@ -544,7 +544,7 @@ def main() -> None:
         regime_counts[r] = regime_counts.get(r, 0) + 1
 
     manifest = {
-        "dataset": "LoopMind Search-Agent (Abstain-or-Search) SFT & DPO",
+        "dataset": "TinkMind Search-Agent (Abstain-or-Search) SFT & DPO",
         "tokenizer_agnostic": True,
         "total_sft_samples": len(all_sft),
         "total_dpo_pairs": len(dpo_items),

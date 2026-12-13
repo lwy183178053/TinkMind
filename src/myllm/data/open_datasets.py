@@ -1,5 +1,5 @@
 """
-Open HuggingFace Dataset Collector & Strict Denoiser for LoopMind-1.3B Post-Training.
+Open HuggingFace Dataset Collector & Strict Denoiser for TinkMind-1.3B Post-Training.
 
 Provides:
   - `validate_think_block`: Balanced `<think>...</think>` guard (12..40,000 chars,
@@ -293,7 +293,7 @@ def is_clean_messages(
     allow_tool_call: bool = True,
 ) -> bool:
     """
-    Validate a ChatML dialogue against LoopMind denoising rules:
+    Validate a ChatML dialogue against TinkMind denoising rules:
       - Non-empty conversation with >= 1 user turn and final assistant turn.
       - All turns: zero third-party AI brands, zero `\\ufffd`/control/surrogate chars.
       - Assistant turns only: zero refusal clichés, zero AI filler clichés, zero

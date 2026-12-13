@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-labelledby="banner-title banner-desc">
-  <title id="banner-title">LoopMind · 灵环 — Loop-Recurrent MoE Language Model</title>
-  <desc id="banner-desc">Hero banner for LoopMind-1.3B featuring the dual-ring emblem and key specs: 1.30B total / 371.3M active, 2:8:2 x 3 Loops (28L Eq.), 64K to 128K YaRN 2x, 100% Full-Param 4-Stage.</desc>
+  <title id="banner-title">TinkMind — Loop-Recurrent MoE Language Model</title>
+  <desc id="banner-desc">Hero banner for TinkMind-1.3B featuring the Logo 01 Continuous Loop T emblem and key specs: 1.30B total / 371.3M active, 2:8:2 x 3 Loops (28L Eq.), 64K to 128K YaRN 2x, 100% Full-Param 4-Stage.</desc>
   <defs>
     <linearGradient id="bg-card" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0b1120" />
@@ -8,23 +8,14 @@
       <stop offset="100%" stop-color="#111827" />
     </linearGradient>
     <radialGradient id="glow-left" cx="18%" cy="48%" r="42%">
-      <stop offset="0%" stop-color="#4d6bfe" stop-opacity="0.28" />
-      <stop offset="60%" stop-color="#22d3ee" stop-opacity="0.07" />
+      <stop offset="0%" stop-color="#2563eb" stop-opacity="0.28" />
+      <stop offset="60%" stop-color="#3b82f6" stop-opacity="0.08" />
       <stop offset="100%" stop-color="#0b1120" stop-opacity="0" />
     </radialGradient>
     <radialGradient id="glow-right" cx="86%" cy="28%" r="36%">
-      <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.18" />
+      <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.18" />
       <stop offset="100%" stop-color="#0b1120" stop-opacity="0" />
     </radialGradient>
-    <linearGradient id="ring-primary" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#60a5fa" />
-      <stop offset="50%" stop-color="#4d6bfe" />
-      <stop offset="100%" stop-color="#22d3ee" />
-    </linearGradient>
-    <linearGradient id="ring-secondary" x1="100%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#a78bfa" />
-      <stop offset="100%" stop-color="#4d6bfe" />
-    </linearGradient>
     <linearGradient id="title-grad" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#f8fafc" />
       <stop offset="70%" stop-color="#e0e7ff" />
@@ -45,30 +36,22 @@
   <text x="1156" y="42" text-anchor="end" fill="#64748b" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" letter-spacing="1.2">OPEN-SOURCE · APACHE-2.0 · V1 ARCHITECTURE</text>
   <line x1="860" y1="54" x2="1156" y2="54" stroke="#26344d" stroke-width="1" />
 
-  <!-- Dual-Ring LoopMind Emblem (echoing web/index.html) -->
+  <!-- Logo 01 ("Continuous Loop T") TinkMind Emblem -->
   <g transform="translate(158, 150)">
-    <!-- Outer orbital dashed ring -->
     <circle cx="0" cy="0" r="88" fill="none" stroke="#334155" stroke-width="1.2" stroke-dasharray="5 6" />
-    <circle cx="0" cy="0" r="76" fill="#0f172a" fill-opacity="0.72" stroke="#1e293b" stroke-width="1.5" />
-    <!-- Dual interlocking rings -->
-    <circle cx="-22" cy="0" r="44" fill="none" stroke="url(#ring-primary)" stroke-width="8" />
-    <circle cx="22" cy="0" r="44" fill="none" stroke="url(#ring-secondary)" stroke-width="8" stroke-opacity="0.78" />
-    <!-- Inner subtle highlight arc -->
-    <circle cx="-22" cy="0" r="44" fill="none" stroke="#93c5fd" stroke-width="1.5" stroke-opacity="0.45" />
-    <!-- Center core node -->
-    <circle cx="0" cy="0" r="14" fill="#0b1120" stroke="#60a5fa" stroke-width="2" />
-    <circle cx="0" cy="0" r="7" fill="#4d6bfe" />
-    <circle cx="0" cy="0" r="3" fill="#e0f2fe" />
-    <!-- Orbital nodes -->
-    <circle cx="-88" cy="0" r="4" fill="#22d3ee" />
-    <circle cx="88" cy="0" r="4" fill="#a78bfa" />
-    <circle cx="0" cy="-88" r="3.5" fill="#60a5fa" />
+    <circle cx="0" cy="0" r="76" fill="#0f172a" fill-opacity="0.88" stroke="#1e293b" stroke-width="1.5" />
+    <g transform="translate(-60.8, -60.8) scale(1.9)">
+      <path d="M 36.8 6.0 L 16.4 6.0 A 10.3 10.3 0 0 0 16.4 26.6 L 21.2 26.6 L 25.4 21.4 L 16.4 21.4 A 5.1 5.1 0 0 1 16.4 11.2 L 32.6 11.2 Z" fill="#F8FAFC" />
+      <path d="M 37.0 30.8 L 42.2 30.8 L 42.2 47.8 A 10.2 10.2 0 0 1 21.8 47.8 L 21.8 36.8 C 21.8 29.4, 27.2 25.2, 34.4 21.9 C 36.7 20.8, 37.2 19.6, 37.2 16.3 A 10.3 10.3 0 1 1 47.5 26.6 L 39.0 26.6 C 32.4 26.6, 27.0 30.2, 27.0 36.8 L 27.0 47.8 A 5.0 5.0 0 0 0 37.0 47.8 Z M 47.5 11.2 A 5.1 5.1 0 1 0 47.5 21.4 A 5.1 5.1 0 1 0 47.5 11.2 Z" fill="#F8FAFC" fill-rule="evenodd" />
+    </g>
+    <circle cx="-88" cy="0" r="3.5" fill="#60a5fa" />
+    <circle cx="88" cy="0" r="3.5" fill="#93c5fd" />
   </g>
 
   <!-- Title & Subtitle -->
-  <text x="292" y="108" fill="url(#title-grad)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="48" font-weight="800" letter-spacing="0.5">LoopMind · 灵环</text>
-  <rect x="714" y="75" width="144" height="32" rx="16" fill="#172554" stroke="#3b82f6" stroke-width="1.2" />
-  <text x="786" y="96" text-anchor="middle" fill="#93c5fd" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="14" font-weight="700">LoopMind-1.3B</text>
+  <text x="292" y="108" fill="url(#title-grad)" font-family="'Inter', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="48" font-weight="800" letter-spacing="-0.02em">TinkMind</text>
+  <rect x="536" y="75" width="152" height="32" rx="16" fill="#172554" stroke="#3b82f6" stroke-width="1.2" />
+  <text x="612" y="96" text-anchor="middle" fill="#93c5fd" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="14" font-weight="700">TinkMind-1.3B</text>
 
   <text x="294" y="148" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="19" font-weight="500">Loop-Recurrent MoE · Mini-Engram · MGAH Adaptive Thinking</text>
   <text x="294" y="176" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14.5">循环深度推理 × 静态条件记忆 × 细粒度混合专家 — 消费级 12 GB 显卡可部署的纯全参闭环小模型</text>

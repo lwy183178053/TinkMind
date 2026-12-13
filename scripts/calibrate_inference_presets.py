@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-LoopMind Inference Preset Calibrator (`low` / `medium` / `high`).
+TinkMind Inference Preset Calibrator (`low` / `medium` / `high`).
 
 Empirically benchmarks a finished Stage 4 DPO (or Stage 3 GRPO / Stage 2 SFT) checkpoint across a bilingual
 single-turn + multi-turn prompt suite to measure:
@@ -204,7 +204,7 @@ def evaluate_profile(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Empirically calibrate low/medium/high presets for a LoopMind checkpoint.")
+    parser = argparse.ArgumentParser(description="Empirically calibrate low/medium/high presets for a TinkMind checkpoint.")
     parser.add_argument("--checkpoint", required=True, help="Path to Stage 4 DPO (or Stage 3 GRPO / Stage 2 SFT) checkpoint.")
     parser.add_argument("--config", default="configs/default.yaml", help="App config path.")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")

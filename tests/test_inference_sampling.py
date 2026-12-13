@@ -199,7 +199,7 @@ def test_model_manager_raw_vs_chat_default_ngram_and_explicit_override(
     make_synthetic_tokenizer(
         Path(cfg.data.tokenizer_dir),
         vocab_size=512,
-        corpus=["Hello world! LoopMind base continuation test. 你好世界。"] * 20,
+        corpus=["Hello world! TinkMind base continuation test. 你好世界。"] * 20,
     )
 
     ckpt_dir, _ = create_synthetic_stage_checkpoint(
