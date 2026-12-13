@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" width="1200" height="480" role="img" aria-labelledby="pipe-title pipe-desc">
   <title id="pipe-title">LoopMind-1.3B 4-Stage Pure Full-Parameter Training Pipeline (Zero LoRA/PEFT)</title>
-  <desc id="pipe-desc">Four-stage full-parameter pipeline: Stage 1A (0->10B, 4K, active_loops=1, 38,150 steps, Running on RTX PRO 6000 96G), Stage 1B (10->18B, 4K, 3-loop+MGAH, stable_end@68,647), Stage 1C (18->22B, 64K WSD ->83,920), Stage 2 Full SFT (16K, 161,544 train, 92.91% real CoT), Stage 3 Full GRPO/RLVR (3,733 train, Math+Python+Tools), Stage 4 Full DPO/SimPO (4K, 15,799 train) to WebUI/OpenAI API/HF Export.</desc>
+  <desc id="pipe-desc">Four-stage full-parameter pipeline: Stage 1A (0->10B, 4K, active_loops=1, 38,150 steps), Stage 1B (10->18B, 4K, 3-loop+MGAH, stable_end@68,647), Stage 1C (18->22B, 64K WSD ->83,920), Stage 2 Full SFT (16K, 160,471 train, 93.98% real CoT), Stage 3 Full GRPO/RLVR (32,652 train, Math+Python+Tools), Stage 4 Full DPO/SimPO (4K, 47,576 train) to WebUI/OpenAI API/HF Export.</desc>
   <defs>
     <linearGradient id="bg-card" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0b1120" />
@@ -39,11 +39,11 @@
   <g transform="translate(54, 130)">
     <rect x="0" y="0" width="336" height="118" rx="12" fill="#111c33" stroke="#3b82f6" stroke-width="1.5" />
     <text x="16" y="24" fill="#93c5fd" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="13" font-weight="700">Stage 1A · 底座建立</text>
-    <rect x="194" y="9" width="128" height="22" rx="11" fill="#422006" stroke="#f59e0b" stroke-width="1" />
-    <text x="258" y="24" text-anchor="middle" fill="#fde68a" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="10.5" font-weight="700">IN PROGRESS</text>
+    <rect x="206" y="9" width="116" height="22" rx="11" fill="#172554" stroke="#3b82f6" stroke-width="1" />
+    <text x="264" y="24" text-anchor="middle" fill="#93c5fd" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="10.5" font-weight="700">1-LOOP FAST</text>
     <text x="16" y="50" fill="#f8fafc" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="13" font-weight="700">0 → 10B · 4K · active_loops=1</text>
     <text x="16" y="72" fill="#cbd5e1" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12">bucket_000..004 · 38,150 steps</text>
-    <text x="16" y="96" fill="#fbbf24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600">Running on RTX PRO 6000 96G (~55K+ tok/s)</text>
+    <text x="16" y="96" fill="#93c5fd" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600">完整保留 3-Loop 槽位 · 零改动无缝衔接 1B</text>
   </g>
 
   <line x1="390" y1="189" x2="424" y2="189" stroke="#60a5fa" stroke-width="2.2" marker-end="url(#arr-blue)" />
@@ -79,9 +79,9 @@
     <rect x="16" y="14" width="134" height="22" rx="6" fill="#4c1d95" />
     <text x="83" y="29" text-anchor="middle" fill="#ddd6fe" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11" font-weight="700">STAGE 2 · FULL SFT</text>
     <text x="16" y="58" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15" font-weight="700">全参指令与长思考微调</text>
-    <text x="16" y="82" fill="#cbd5e1" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12">seq_len = 16K · 161,544 train</text>
-    <text x="16" y="102" fill="#34d399" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700">92.91% 真实强模型 CoT</text>
-    <text x="16" y="122" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">0 罐头 &lt;think&gt; + 8% 预训练回放</text>
+    <text x="16" y="82" fill="#cbd5e1" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12">seq_len = 16K · 160,471 train</text>
+    <text x="16" y="102" fill="#34d399" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700">93.98% 真实强模型 CoT</text>
+    <text x="16" y="122" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">零模板 &lt;think&gt; + 8% 预训练回放</text>
     <text x="16" y="139" fill="#64748b" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11">scripts/train_sft.py</text>
   </g>
 
@@ -93,7 +93,7 @@
     <rect x="16" y="14" width="196" height="22" rx="6" fill="#164e63" />
     <text x="114" y="29" text-anchor="middle" fill="#67e8f9" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11" font-weight="700">STAGE 3 · FULL GRPO/RLVR</text>
     <text x="16" y="58" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15" font-weight="700">可验证奖励强化学习</text>
-    <text x="16" y="82" fill="#cbd5e1" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12">3,733 train · 181 val</text>
+    <text x="16" y="82" fill="#cbd5e1" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12">32,652 train · 1,398 val</text>
     <text x="16" y="102" fill="#22d3ee" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700">Math + Python 单测 + 工具奖励</text>
     <text x="16" y="122" fill="#94a3b8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11.5">G=4 KV Rollout (3.05×–6.12×)</text>
     <text x="16" y="139" fill="#64748b" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11">scripts/train_grpo.py</text>
@@ -107,9 +107,9 @@
     <rect x="16" y="14" width="196" height="22" rx="6" fill="#064e3b" />
     <text x="114" y="29" text-anchor="middle" fill="#6ee7b7" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11" font-weight="700">STAGE 4 · FULL DPO/SimPO</text>
     <text x="16" y="58" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15" font-weight="700">全参偏好对齐精调</text>
-    <text x="16" y="82" fill="#cbd5e1" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12">seq_len = 4K · 15,799 train</text>
+    <text x="16" y="82" fill="#cbd5e1" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12">seq_len = 4K · 47,576 train</text>
     <text x="16" y="102" fill="#34d399" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700">多轮防串台 + Round-2 工具</text>
-    <text x="16" y="122" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">去套话 / 格式忠实 / 317 val</text>
+    <text x="16" y="122" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">去套话 / 格式忠实 / 1,005 val</text>
     <text x="16" y="139" fill="#64748b" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11">scripts/train_dpo.py</text>
   </g>
 

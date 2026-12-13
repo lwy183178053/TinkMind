@@ -7,7 +7,7 @@
 **循环深度 × 静态条件记忆 × 细粒度 MoE —— 面向消费级显卡的纯全参开源推理小模型**
 
 <p>
-  <a href="https://github.com/lwy183178053/loopmind"><img src="https://img.shields.io/badge/GitHub-loopmind-181717?style=flat-square&logo=github" alt="GitHub"></a>
+  <a href="https://github.com/lwy183178053/LoopMind"><img src="https://img.shields.io/badge/GitHub-LoopMind-181717?style=flat-square&logo=github" alt="GitHub"></a>
   <a href="https://www.modelscope.cn/datasets/AppleIsMyName/loopmind-datasets"><img src="https://img.shields.io/badge/ModelScope-Datasets-624aff?style=flat-square" alt="ModelScope Datasets"></a>
   <a href="https://huggingface.co/applewen/loopmind-ckpts"><img src="https://img.shields.io/badge/HuggingFace-Checkpoints-ffd21e?style=flat-square&logo=huggingface&logoColor=000" alt="HuggingFace Checkpoints"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-3b82f6?style=flat-square" alt="License: Apache-2.0"></a>
@@ -59,7 +59,7 @@
 
 | 资源 | 仓库链接 | 说明 |
 | :--- | :--- | :--- |
-| **代码仓库 (GitHub)** | [`lwy183178053/loopmind`](https://github.com/lwy183178053/loopmind) | 完整模型架构、纯全参四阶段训练器、数据管道、WebUI/OpenAI 服务、EvalScope 脚本与 HF 导出器 |
+| **代码仓库 (GitHub)** | [`lwy183178053/LoopMind`](https://github.com/lwy183178053/LoopMind) | 完整模型架构、纯全参四阶段训练器、数据管道、WebUI/OpenAI 服务、EvalScope 脚本与 HF 导出器 |
 | **开源数据集 (ModelScope)** | [`AppleIsMyName/loopmind-datasets`](https://www.modelscope.cn/datasets/AppleIsMyName/loopmind-datasets) | 中英双语 Zstd Parquet 语料（`pretrain/*`、`posttrain/{sft,dpo,rl}`）与 `49,152` BPE 分词器（`tokenizers/bpe_49k`） |
 | **模型权重 (HuggingFace)** | [`applewen/loopmind-ckpts`](https://huggingface.co/applewen/loopmind-ckpts) | `LoopMind-1.3B` 各阶段全量参数权重（Stage 1 Base / Stage 2–4 Instruct，随训练完成持续发布） |
 | **预编译训练缓存 (HuggingFace)** | [`applewen/loopmind-datasets`](https://huggingface.co/datasets/applewen/loopmind-datasets) | 面向高速训练的 `compiled/bpe_49k/` 二进制分桶（`runs_u32`）与预分词后训练缓存 |
@@ -105,9 +105,9 @@
 
 | 模型 (Model) | 总参 / 激活参 | 上下文窗口 | C-Eval | CMMLU | MMLU | GSM8K | MATH-500 | HumanEval | MBPP | 备注 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`LoopMind-1.3B` (Low · `0.55`)** | `1.30B / 371M+` | `64K → 128K` | TBD | TBD | TBD | TBD | TBD | TBD | TBD | 1~2 轮自适应快答档 |
-| **`LoopMind-1.3B` (Medium · `0.78`)** | `1.30B / 371M+` | `64K → 128K` | TBD | TBD | TBD | TBD | TBD | TBD | TBD | 默认自适应均衡档 |
-| **`LoopMind-1.3B` (High · `0.92`)** | `1.30B / 738M` | `64K → 128K` | TBD | TBD | TBD | TBD | TBD | TBD | TBD | 3 轮全深度推理档 |
+| **`LoopMind-1.3B` (Low · `0.55`)** | `1.30B / 371M–738M` | `64K → 128K` | TBD | TBD | TBD | TBD | TBD | TBD | TBD | 1~2 轮自适应快答档 |
+| **`LoopMind-1.3B` (Medium · `0.78`)** | `1.30B / 371M–738M` | `64K → 128K` | TBD | TBD | TBD | TBD | TBD | TBD | TBD | 1~3 轮默认自适应均衡档 |
+| **`LoopMind-1.3B` (High · `0.92`)** | `1.30B / 371M–738M` | `64K → 128K` | TBD | TBD | TBD | TBD | TBD | TBD | TBD | 偏重 3 轮全深度推理档 |
 | `Qwen2.5-1.5B-Instruct` *(Ref)* | `1.54B / 1.54B` | `32K` | TBD | TBD | TBD | TBD | TBD | TBD | TBD | 同协议复测参考基线 |
 | `SmolLM2-1.7B-Instruct` *(Ref)* | `1.71B / 1.71B` | `8K` | TBD | TBD | TBD | TBD | TBD | TBD | TBD | 同协议复测参考基线 |
 | `Dense-1.3B Baseline` *(Iso-Token Ref)* | `~1.30B Dense` | `4K–64K` | TBD | TBD | TBD | TBD | TBD | TBD | TBD | 等参 / 等 Token 对照预留 |
@@ -127,14 +127,26 @@
 # 安装评测依赖
 pip install -e ".[eval]"
 
-# 运行核心基准套件（自动拉起临时 OpenAI 兼容服务端，支持 quick / zh / core / full 预设）
+# 1) 核心综合套件（C-Eval / CMMLU / MMLU / ARC-C / HellaSwag / WinoGrande / GSM8K / IFEval）
 python scripts/eval_evalscope.py `
   --config configs/default.yaml `
   --checkpoint checkpoints/stage4/final `
   --preset full `
   --few-shot 5 `
+  --max-tokens 2048 `
+  --threshold 0.78
+
+# 2) 0-shot 数学、代码与工具调用专项（MATH-500 / HumanEval / MBPP / BFCL v3）
+python scripts/eval_evalscope.py `
+  --config configs/default.yaml `
+  --checkpoint checkpoints/stage4/final `
+  --datasets math_500 humaneval mbpp bfcl_v3 `
+  --few-shot 0 `
+  --max-tokens 4096 `
   --threshold 0.78
 ```
+
+> 注：NIAH（64K 原生 / 128K `YaRN 2×`）长上下文大海捞针测试将使用统一长文探针脚本单独复测并附完整热力图。
 
 </details>
 
@@ -152,14 +164,14 @@ python scripts/eval_evalscope.py `
 - **Mini-Engram 静态条件记忆**：插在 Prelude 第 0 层与第 1 层之间，以 `2/3-gram` 双哈希查表（`2 × 524,288 × 384`）+ 上下文门控 `α` + 因果 `Conv1d(k=4)` 注入短语与事实记忆，并向 `ExitGate` 导出 `.detach()` 置信度信号 `(α, ρ)`，彻底防止早停 KL 梯度污染记忆表。
 - **GQA 3:1 + QK-Norm + Gated Attention**：`12Q / 4KV`（`head_dim=128`），输出端加入 `g_proj` + `sigmoid` 门控与 `QK-Norm`，原生兼容 FlashAttention-2 / cuDNN SDPA（支持自动探测 `enable_gqa=True` 原生融合路径，消除 3× K/V 拷贝），有效抑制深循环与 64K 长序列下的注意力尖峰。
 - **三明治双 RMSNorm + Token 级门控 + Kimi AttnRes**：Core 内 8 层在 3 轮间共享主体权重，每轮配备极轻量独立 Pre/Post RMSNorm、Token 级写入门控（`g_a / g_m`）与独立 Router（总控参占比仅 `0.02%`）；轮间通过 **Kimi AttnRes** 沿深度轴对历史快照 `H_0 .. H_r` 做归一化加权聚合，同时在全部 8 层 Core 复用 Loop 0 的 KV Cache（较 28 层独立模型节省 **`2.3×`** KV 显存）。
-- **高性能细粒度 MoE 派发**：`1` 个共享专家（`1024`）+ `16` 个路由专家 Top-2（`1024`），结合 DeepSeek-V3 无辅助损失动态偏置（`gamma=0.001`）；CUDA 训练/推理自动优选零填充、零同步原生 **`F.grouped_mm`** 分组 GEMM（并配融合 `torch.bmm` 与稀疏回退）及 `torch.compile` SwiGLU 融合，实现全路径零图中断。
+- **高性能细粒度 MoE 派发**：`1` 个共享专家（`1024`）+ `16` 个路由专家 Top-2（`1024`），结合 DeepSeek-V3 无辅助损失动态偏置（`gamma=0.001`）；CUDA 训练/推理自动优选零填充、零同步原生 **`F.grouped_mm`** 分组 GEMM（并配融合 `torch.bmm` 与稀疏回退），结合预探测硬件开关与 `torch.compile` SwiGLU / Chunked CE 融合，显著降低显存峰值与 GPU-CPU 同步开销。
 
 <details>
 <summary><b>🔬 点击展开：LoopMind-1.3B 逐块内部微架构详解图（Sandwich RMSNorm · 双残差 · AttnRes 纵向注意力全拆解）</b></summary>
 
 <br>
 
-![LoopMind Detailed Micro-Architecture](assets/loopmind_detailed_blocks.png)
+![LoopMind Detailed Micro-Architecture](assets/loopmind_detailed_blocks.svg)
 
 </details>
 
@@ -241,9 +253,13 @@ python scripts/eval_evalscope.py `
 ### 1. 环境安装与离线单测验证
 
 ```bash
-git clone https://github.com/lwy183178053/loopmind.git
-cd loopmind
-pip install -e ".[cloud]"
+git clone https://github.com/lwy183178053/LoopMind.git
+cd LoopMind
+# 基础本地推理 / WebUI / 训练与离线单测依赖
+pip install -e .
+# 可选：云端数据集同步 (huggingface_hub / datasets) 或 EvalScope 评测
+# pip install -e ".[cloud]"
+# pip install -e ".[eval]"
 ```
 
 ```powershell
@@ -357,7 +373,7 @@ python scripts/train_dpo.py --config configs/loopmind_1.3b_posttrain.yaml --resu
 ### 1. 目录结构
 
 ```text
-MyLLM/
+LoopMind/
 ├── assets/          # 项目横幅、架构图、微架构详解图、MGAH 分流图、显存/参数图与训练流水线图
 ├── configs/         # LoopMind-1.3B V1 唯一正式配置与三档校准推理预设 (inference_presets.yaml)
 ├── doc/             # 数据布局总览 (DATA_LAYOUT.md)、标准训练手册与研究消融矩阵
@@ -452,7 +468,7 @@ MyLLM/
   title  = {LoopMind-1.3B: Loop-Recurrent MoE with Static Conditional Memory and Memory-Guided Adaptive Halting},
   author = {LoopMind Contributors},
   year   = {2026},
-  url    = {https://github.com/lwy183178053/loopmind}
+  url    = {https://github.com/lwy183178053/LoopMind}
 }
 ```
 

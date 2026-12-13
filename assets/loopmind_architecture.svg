@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">LoopMind-1.3B End-to-End Loop-Recurrent MoE Architecture</title>
-  <desc id="arch-desc">Architecture diagram showing Input (49,152 BPE) -> Tied Embedding (1536) -> Prelude (2L Dense) -> Mini-Engram (O(1) 2/3-gram 524K x 384) -> Recurrent Core (8L x 3 Loops with GQA, QK-Norm, Gated Attn, 1 Shared + 16 Top-2 bmm MoE, Kimi AttnRes, Loop-0 KV Reuse, MGAH ExitGate) -> Coda (2L Dense) -> Tied LM Head.</desc>
+  <desc id="arch-desc">Architecture diagram showing Input (49,152 BPE) -> Tied Embedding (1536) -> Prelude (2L Dense) -> Mini-Engram (O(1) 2/3-gram 524K x 384) -> Recurrent Core (8L x 3 Loops with GQA, QK-Norm, Gated Attn, 1 Shared + 16 Top-2 grouped_mm/bmm MoE, Kimi AttnRes, Loop-0 KV Reuse, MGAH ExitGate) -> Coda (2L Dense) -> Tied LM Head.</desc>
   <defs>
     <linearGradient id="bg-card" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0b1120" />
@@ -111,7 +111,7 @@
     <text x="342" y="88" text-anchor="middle" fill="#a78bfa" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700">FINE-GRAINED MoE (8L)</text>
     <text x="342" y="112" text-anchor="middle" fill="#f8fafc" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="13" font-weight="700">1 Shared + 16 Top-2</text>
     <text x="342" y="133" text-anchor="middle" fill="#cbd5e1" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11.5">expert_ffn = 1,024</text>
-    <text x="342" y="153" text-anchor="middle" fill="#c4b5fd" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11.5">torch.bmm Fused Dispatch</text>
+    <text x="342" y="153" text-anchor="middle" fill="#c4b5fd" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11.5">F.grouped_mm / bmm</text>
     <text x="342" y="173" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">DeepSeek-V3 无损偏置</text>
     <text x="342" y="196" text-anchor="middle" fill="#64748b" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11">642.3M (49.3%)</text>
 

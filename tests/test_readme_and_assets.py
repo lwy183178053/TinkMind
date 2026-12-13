@@ -12,6 +12,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_SVGS: Tuple[str, ...] = (
     "assets/loopmind_banner.svg",
     "assets/loopmind_architecture.svg",
+    "assets/loopmind_detailed_blocks.svg",
     "assets/loopmind_mgah_thinking.svg",
     "assets/loopmind_pipeline.svg",
     "assets/loopmind_vram_params.svg",
@@ -276,11 +277,31 @@ def test_readme_authenticity_zero_secrets_and_unmodified_visualizer() -> None:
         f"{fabricated_rows}"
     )
 
-    # 3) Untracked web/loopmind_visualizer.html remains intact if present and is not claimed deleted
+    # 3) Untracked local visualizer files remain intact if present locally, never referenced in README.md,
+    #    and never cause fresh git clones to fail the test suite.
     visualizer_path = _REPO_ROOT / "web" / "loopmind_visualizer.html"
-    assert visualizer_path.is_file(), "Untracked web/loopmind_visualizer.html must not be deleted"
+    if visualizer_path.exists():
+        assert visualizer_path.is_file() and visualizer_path.stat().st_size > 0, (
+            "Untracked web/loopmind_visualizer.html must remain intact when present"
+        )
     assert "loopmind_visualizer.html" not in readme_text, (
         "README.md should not reference untracked web/loopmind_visualizer.html"
+    )
+    assert "loopmind_circuit_3d.html" not in readme_text, (
+        "README.md should not reference untracked web/loopmind_circuit_3d.html"
+    )
+
+    # 4) Public SVG diagrams contain zero stale internal cloud-ops notes or inaccurate micro-architecture claims
+    pipe_text = (_REPO_ROOT / "assets" / "loopmind_pipeline.svg").read_text(encoding="utf-8")
+    for forbidden_svg_str in ("RTX PRO 6000", "Running on", "0 罐头"):
+        assert forbidden_svg_str not in pipe_text, (
+            f"Stale internal cloud-ops or informal text {forbidden_svg_str!r} found in loopmind_pipeline.svg"
+        )
+
+    micro_text = (_REPO_ROOT / "assets" / "loopmind_detailed_blocks.svg").read_text(encoding="utf-8")
+    assert "depth_queries" in micro_text and "F.grouped_mm" in micro_text
+    assert "全轮次共用" not in micro_text, (
+        "loopmind_detailed_blocks.svg must not falsely claim AttnRes query_vec is shared across all loops"
     )
 
 

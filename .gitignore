@@ -11,6 +11,9 @@ dist/
 !/data/DATASET_MAP.json
 /logs/
 /exports/
+/assets/loopmind_detailed_blocks.png
+/web/loopmind_visualizer.html
+/web/loopmind_circuit_3d.html
 *.db
 *.sqlite
 *.sqlite3
