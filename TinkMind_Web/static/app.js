@@ -369,6 +369,74 @@
     { pop: () => el.vialPopover, btn: () => el.btnVialTrigger },
   ];
 
+  function syncComposerPopoverBounds(popEl) {
+    if (!popEl || !popEl.style || !popEl.classList || popEl.classList.contains("hidden")) return;
+    const host = popEl.parentElement;
+    if (!host || typeof host.getBoundingClientRect !== "function") return;
+    const rect = host.getBoundingClientRect();
+    if (!rect || !Number.isFinite(rect.top) || !Number.isFinite(rect.bottom) || rect.height <= 0) return;
+
+    const isEmpty = Boolean(el.main && el.main.classList && el.main.classList.contains("is-empty"));
+    const vv = typeof window !== "undefined" ? window.visualViewport : null;
+    const vvTop =
+      vv && typeof vv.offsetTop === "number" && Number.isFinite(vv.offsetTop)
+        ? Math.max(0, vv.offsetTop)
+        : 0;
+    const vvH =
+      vv && typeof vv.height === "number" && Number.isFinite(vv.height) && vv.height > 0
+        ? vv.height
+        : 0;
+    const rawWinH =
+      typeof window !== "undefined" && typeof window.innerHeight === "number" && Number.isFinite(window.innerHeight)
+        ? window.innerHeight
+        : 0;
+    const visBottom =
+      vvH > 0 && rawWinH > 0 ? Math.min(rawWinH, vvTop + vvH) : (vvH > 0 ? vvTop + vvH : rawWinH);
+    const topbarEl =
+      el.main && typeof el.main.querySelector === "function" ? el.main.querySelector(".topbar") : null;
+    const topbarRect =
+      topbarEl && typeof topbarEl.getBoundingClientRect === "function" ? topbarEl.getBoundingClientRect() : null;
+    const topbarClearance =
+      topbarRect && Number.isFinite(topbarRect.bottom) && topbarRect.bottom > 0
+        ? Math.ceil(topbarRect.bottom) + 6
+        : 12;
+    const topClearance = Math.max(topbarClearance, Math.ceil(vvTop) + 8);
+    const availAbove = Math.floor(rect.top - 10 - topClearance);
+    const availBelow = visBottom > 0 ? Math.floor(visBottom - rect.bottom - 18) : 0;
+
+    popEl.style.maxHeight = "";
+    popEl.classList.remove("is-pop-up");
+
+    if (isEmpty && visBottom > 0) {
+      const naturalH = Number(popEl.scrollHeight || 0);
+      const isEffort = popEl === el.effortPopover;
+      const minDownH = isEffort ? Math.min(naturalH || 210, 176) : naturalH;
+      const fitsBelow = availBelow >= minDownH && availBelow >= 72;
+      const preferBelow = fitsBelow || availBelow >= availAbove;
+      if (preferBelow) {
+        popEl.style.maxHeight = Math.max(0, availBelow) + "px";
+        return;
+      }
+      popEl.classList.add("is-pop-up");
+    }
+
+    if (availAbove > 0) {
+      popEl.style.maxHeight = availAbove + "px";
+    } else if (visBottom > 0) {
+      const fallbackAbove = Math.max(0, Math.floor(rect.top - 10 - Math.ceil(vvTop) - 4));
+      popEl.style.maxHeight = fallbackAbove + "px";
+    }
+  }
+
+  function syncOpenPopoverBounds() {
+    popoverRegistry.forEach(({ pop }) => {
+      const p = pop();
+      if (p && p.classList && !p.classList.contains("hidden")) {
+        syncComposerPopoverBounds(p);
+      }
+    });
+  }
+
   function closeAllPopovers(exceptPop) {
     popoverRegistry.forEach(({ pop, btn }) => {
       const p = pop();
@@ -376,6 +444,8 @@
       if (!p) return;
       if (p !== exceptPop) {
         p.classList.add("hidden");
+        p.classList.remove("is-pop-up");
+        if (p.style) p.style.maxHeight = "";
         if (b) b.setAttribute("aria-expanded", "false");
       }
     });
@@ -387,6 +457,12 @@
     closeAllPopovers(willOpen ? popEl : null);
     popEl.classList.toggle("hidden", !willOpen);
     if (btnEl) btnEl.setAttribute("aria-expanded", willOpen ? "true" : "false");
+    if (willOpen) {
+      syncComposerPopoverBounds(popEl);
+    } else {
+      popEl.classList.remove("is-pop-up");
+      if (popEl.style) popEl.style.maxHeight = "";
+    }
   }
 
   // ==================== Theme, Models & Preferences ====================
@@ -1620,10 +1696,12 @@
     syncComposerLayoutMetrics();
     syncScrollBottomButton();
     renderTurnNavigator(getActiveSession());
+    syncOpenPopoverBounds();
   }
 
   function openPreviewDrawer(lang, code) {
     if (!el.previewDrawer || !el.previewIframe) return;
+    closeAllPopovers(null);
     state.previewLang = lang || "html";
     state.previewCode = code || "";
     state.previewSource = state.previewCode;
@@ -5573,13 +5651,22 @@
           if (matches.length > 0) {
             state.slashSelectedIdx = 0;
             renderQuickPopover(matches);
-            if (el.quickPopover) el.quickPopover.classList.remove("hidden");
+            if (el.quickPopover) {
+              closeAllPopovers(el.quickPopover);
+              el.quickPopover.classList.remove("hidden");
+              syncComposerPopoverBounds(el.quickPopover);
+            }
           } else if (el.quickPopover) {
             el.quickPopover.classList.add("hidden");
+            el.quickPopover.classList.remove("is-pop-up");
+            if (el.quickPopover.style) el.quickPopover.style.maxHeight = "";
           }
         } else if (el.quickPopover && !el.quickPopover.classList.contains("hidden")) {
           el.quickPopover.classList.add("hidden");
+          el.quickPopover.classList.remove("is-pop-up");
+          if (el.quickPopover.style) el.quickPopover.style.maxHeight = "";
         }
+        syncOpenPopoverBounds();
       });
 
       el.chatInput.addEventListener("keydown", (e) => {
@@ -5935,6 +6022,7 @@
           applyPreviewDrawerWidth();
         }
         syncAfterPreviewResize();
+        syncOpenPopoverBounds();
       };
       if (typeof window.matchMedia === "function") {
         try {
@@ -5955,6 +6043,10 @@
             refreshHealth();
           }
         });
+      }
+      if (window.visualViewport && typeof window.visualViewport.addEventListener === "function") {
+        window.visualViewport.addEventListener("resize", syncOpenPopoverBounds);
+        window.visualViewport.addEventListener("scroll", syncOpenPopoverBounds);
       }
     }
   }

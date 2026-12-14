@@ -279,7 +279,8 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      flex-wrap: wrap;
+      gap: 6px 8px;
       padding-bottom: 10px;
       border-bottom: 1px solid var(--border);
     }
@@ -289,6 +290,7 @@
       font-size: 15px;
       font-weight: 600;
       color: var(--text-primary);
+      white-space: nowrap;
     }
 
     .panel-meta {
@@ -638,7 +640,10 @@
     .provider-title {
       display: flex;
       align-items: center;
+      flex-wrap: wrap;
       gap: 6px;
+      min-width: 0;
+      overflow-wrap: anywhere;
       font-size: 13px;
       font-weight: 600;
       color: var(--text-primary);
@@ -684,6 +689,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      flex-wrap: wrap;
       gap: 8px;
     }
 
@@ -729,6 +735,9 @@
     .modal-card {
       width: 100%;
       max-width: 520px;
+      max-height: calc(100vh - 32px);
+      max-height: calc(100dvh - 32px);
+      overflow-y: auto;
       background: var(--bg-surface);
       border: 1px solid var(--border);
       border-radius: 12px;
@@ -827,6 +836,11 @@
       }
       .provider-actions {
         justify-content: flex-end;
+      }
+      .field-input,
+      .field-select,
+      .field-textarea {
+        font-size: 16px;
       }
     }
   </style>
