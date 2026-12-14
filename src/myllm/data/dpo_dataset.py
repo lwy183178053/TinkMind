@@ -474,11 +474,27 @@ class DPODataset(Dataset):
                 if rec.get("system"):
                     ctx.append({"role": "system", "content": str(rec["system"])})
                 prompt_text = str(rec.get("question") or rec.get("prompt") or "")
-                ctx.append({"role": "user", "content": prompt_text})
+                if prompt_text.strip():
+                    ctx.append({"role": "user", "content": prompt_text})
+            chosen_raw = rec.get("chosen")
+            rejected_raw = rec.get("rejected")
+            if chosen_raw is None or rejected_raw is None:
+                return
+            chosen_str = str(chosen_raw)
+            rejected_str = str(rejected_raw)
+            if (
+                not ctx
+                or not any(m["role"] == "user" for m in ctx)
+                or ctx[-1]["role"] == "assistant"
+                or not chosen_str.strip()
+                or not rejected_str.strip()
+                or chosen_str.strip() == rejected_str.strip()
+            ):
+                return
             tok = tokenize_dpo_pair(
                 ctx,
-                chosen=str(rec["chosen"]),
-                rejected=str(rec["rejected"]),
+                chosen=chosen_str,
+                rejected=rejected_str,
                 tokenizer=tokenizer,
                 max_seq_len=self.max_seq_len,
             )

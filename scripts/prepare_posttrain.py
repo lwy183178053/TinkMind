@@ -44,6 +44,7 @@ from myllm.data.dpo_dataset import _encode_final_assistant_only, tokenize_dpo_pa
 from myllm.data.grpo_dataset import format_grpo_prompt
 from myllm.data.identity import build_tinkmind_identity_conversations
 from myllm.data.open_datasets import (
+    _contains_brand_or_bad_unicode,
     _ensure_no_readme_in_dir,
     _normalize_problem_for_dedup,
     collect_grpo_rlvr,
@@ -763,8 +764,17 @@ def build_posttrain_datasets(
     #    If 32K legacy tokenizer is unavailable, read pre-decoded slices from
     #    `fallback_raw_dir` (or existing `out_dir/raw`) BEFORE rebuilding `raw/`.
     # ------------------------------------------------------------------
+    cot_val_cap = 1000 if local_cot_cap > 0 else 0
+    gen_sft_val_cap = (
+        min(600, max(50, int(local_general_sft_cap * 0.04))) if local_general_sft_cap > 0 else 0
+    )
+    tools_val_cap = 200 if local_tools_cap > 0 else 0
+    gen_dpo_val_cap = (
+        min(200, max(20, int(local_general_dpo_cap * 0.08))) if local_general_dpo_cap > 0 else 0
+    )
+
     if legacy_tok is not None:
-        if cot_dir is not None and (cot_dir / "sft_cot_4k_train.jsonl").is_file():
+        if cot_dir is not None and (cot_dir / "sft_cot_4k_train.jsonl").is_file() and local_cot_cap > 0:
             cot_tr, st_tr = _decode_legacy_sft_jsonl(
                 cot_dir / "sft_cot_4k_train.jsonl",
                 legacy_tok,
@@ -778,7 +788,7 @@ def build_posttrain_datasets(
                 legacy_tok,
                 "local_cot_4k_real",
                 sft_dedup,
-                cap=1000,
+                cap=cot_val_cap,
                 strip_default_system=True,
             )
             for r in cot_tr + cot_va:
@@ -789,7 +799,7 @@ def build_posttrain_datasets(
             sft_val_raw.extend(cot_va)
             component_stats["local_cot_4k"] = {"train": st_tr, "val": st_va}
 
-        if processed_dir is not None and (processed_dir / "sft_train.jsonl").is_file():
+        if processed_dir is not None and (processed_dir / "sft_train.jsonl").is_file() and local_general_sft_cap > 0:
             gen_tr, st_tr = _decode_legacy_sft_jsonl(
                 processed_dir / "sft_train.jsonl",
                 legacy_tok,
@@ -803,14 +813,14 @@ def build_posttrain_datasets(
                 legacy_tok,
                 "local_general_sft",
                 sft_dedup,
-                cap=600,
+                cap=gen_sft_val_cap,
                 min_non_system_chars=200,
             )
             sft_train_raw.extend(gen_tr)
             sft_val_raw.extend(gen_va)
             component_stats["local_general_sft"] = {"train": st_tr, "val": st_va}
 
-        if processed_dir is not None and (processed_dir / "dpo_train.jsonl").is_file():
+        if processed_dir is not None and (processed_dir / "dpo_train.jsonl").is_file() and local_general_dpo_cap > 0:
             d_tr, st_tr = _decode_legacy_dpo_jsonl(
                 processed_dir / "dpo_train.jsonl",
                 legacy_tok,
@@ -823,7 +833,7 @@ def build_posttrain_datasets(
                 legacy_tok,
                 "local_general_dpo",
                 dpo_dedup,
-                cap=200,
+                cap=gen_dpo_val_cap,
             )
             dpo_train_raw.extend(d_tr)
             dpo_val_raw.extend(d_va)
@@ -844,7 +854,7 @@ def build_posttrain_datasets(
                 legacy_tok,
                 "local_generic_tools",
                 sft_dedup,
-                cap=200,
+                cap=tools_val_cap,
                 normalize_generic_tools=True,
                 allow_tool_call=True,
             )
@@ -859,12 +869,9 @@ def build_posttrain_datasets(
             dpo_tr_fb = fb_raw / "dpo_train_raw.jsonl"
             dpo_va_fb = fb_raw / "dpo_val_raw.jsonl"
             sft_caps = {
-                "local_cot_4k_real": (local_cot_cap, 1000 if local_cot_cap > 0 else 0),
-                "local_general_sft": (
-                    local_general_sft_cap,
-                    min(600, max(50, int(local_general_sft_cap * 0.04))) if local_general_sft_cap > 0 else 0,
-                ),
-                "local_generic_tools": (local_tools_cap, 200 if local_tools_cap > 0 else 0),
+                "local_cot_4k_real": (local_cot_cap, cot_val_cap),
+                "local_general_sft": (local_general_sft_cap, gen_sft_val_cap),
+                "local_generic_tools": (local_tools_cap, tools_val_cap),
             }
             sft_fb_counts: Dict[str, Dict[str, int]] = {k: {"train": 0, "val": 0} for k in sft_caps}
             for split_idx, path_fb in enumerate((sft_tr_fb, sft_va_fb)):
@@ -907,7 +914,7 @@ def build_posttrain_datasets(
                     component_stats[f"{src}_fallback"] = cnts
 
             dpo_fb_counts = {"train": 0, "val": 0}
-            for split_idx, (path_fb, cap_d) in enumerate(((dpo_tr_fb, local_general_dpo_cap), (dpo_va_fb, 200))):
+            for split_idx, (path_fb, cap_d) in enumerate(((dpo_tr_fb, local_general_dpo_cap), (dpo_va_fb, gen_dpo_val_cap))):
                 split_key = "train" if split_idx == 0 else "val"
                 for obj in _iter_jsonl(path_fb):
                     if dpo_fb_counts[split_key] >= cap_d:
@@ -1274,25 +1281,69 @@ def build_posttrain_datasets(
         op_tr, op_va, op_dropped = 0, 0, 0
         for obj in _iter_jsonl(op_path):
             raw_p = obj.get("prompt")
+            ctx: List[Dict[str, str]] = []
+            valid_ctx = True
             if isinstance(raw_p, list) and raw_p:
-                ctx = [
-                    {"role": str(m.get("role", "user")).strip(), "content": str(m.get("content", ""))}
-                    for m in raw_p
-                    if isinstance(m, dict) and str(m.get("content", "")).strip()
-                ]
+                for m in raw_p:
+                    if not isinstance(m, dict):
+                        valid_ctx = False
+                        break
+                    raw_role = str(m.get("role") or m.get("from") or "user").strip().lower()
+                    content = str(
+                        m.get("content")
+                        if m.get("content") is not None
+                        else (m.get("text") if m.get("text") is not None else (m.get("value") or ""))
+                    ).strip()
+                    if not content:
+                        continue
+                    if raw_role in ("tool", "observation"):
+                        role = "user"
+                        if "<tool_response>" not in content:
+                            content = f"<tool_response>\n{content}\n</tool_response>"
+                    elif raw_role in ("human", "prompter", "user"):
+                        role = "user"
+                    elif raw_role in ("gpt", "bot", "model", "assistant"):
+                        role = "assistant"
+                    elif raw_role in ("system", "developer"):
+                        role = "system"
+                    else:
+                        valid_ctx = False
+                        break
+                    ctx.append({"role": role, "content": content})
             elif isinstance(raw_p, str) and raw_p.strip():
                 ctx = [{"role": "user", "content": raw_p.strip()}]
             else:
-                op_dropped += 1
-                continue
+                valid_ctx = False
+
             chosen = str(obj.get("chosen") or "").strip()
             rejected = str(obj.get("rejected") or "").strip()
-            if not ctx or not chosen or not rejected or chosen == rejected or _has_banned_canned_think(chosen):
+            if (
+                not valid_ctx
+                or not ctx
+                or not any(m["role"] == "user" for m in ctx)
+                or ctx[-1]["role"] == "assistant"
+                or not chosen
+                or not rejected
+                or chosen == rejected
+            ):
                 op_dropped += 1
                 continue
-            ok_th_c, _ = validate_think_block(chosen, allow_tool_call=True)
+            if (
+                any(phrase in chosen or phrase in rejected for phrase in BANNED_CANNED_THINK_PHRASES)
+                or any(phrase in m["content"] for m in ctx for phrase in BANNED_CANNED_THINK_PHRASES)
+                or _contains_brand_or_bad_unicode(rejected)
+            ):
+                op_dropped += 1
+                continue
+            has_code = (
+                bool(obj.get("is_code"))
+                or ("```" in chosen)
+                or any("```" in m["content"] for m in ctx)
+            )
+            ok_th_c, _ = validate_think_block(chosen, allow_tool_call=True, is_code=has_code)
             if not ok_th_c or not is_clean_messages(
                 ctx + [{"role": "assistant", "content": chosen}],
+                is_code=has_code,
                 allow_tool_call=True,
                 check_refusal=True,
             ):
@@ -1300,9 +1351,12 @@ def build_posttrain_datasets(
                 continue
             src = sanitize_source_tag(str(obj.get("source") or "onpolicy_think_dpo"))
             rec = {"source": src, "prompt": ctx, "chosen": chosen, "rejected": rejected}
+            if has_code:
+                rec["is_code"] = True
             if not _is_clean_dpo_with_prompt_text(rec):
                 op_dropped += 1
                 continue
+            rec.pop("is_code", None)
             key = _dpo_exact_key(ctx, chosen, rejected)
             if dpo_dedup.add_if_new(key) is None:
                 op_dropped += 1

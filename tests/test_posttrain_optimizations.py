@@ -15,20 +15,25 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 import audit_datasets as ad  # noqa: E402
 import prepare_posttrain as pp  # noqa: E402
-from myllm.config import DataConfig, load_config  # noqa: E402
+import push_stage_datasets_hf as stage_hf  # noqa: E402
+from myllm.config import AppConfig, DataConfig, ModelConfig, load_config  # noqa: E402
 from myllm.data.corpus_hygiene import has_refusal_slop, is_clean_posttrain_record  # noqa: E402
-from myllm.data.dpo_dataset import DPODataset  # noqa: E402
+from myllm.data.dpo_dataset import DPODataset, tokenize_dpo_pair  # noqa: E402
 from myllm.data.open_datasets import (  # noqa: E402
     _extract_infinity_instruct_zh_messages,
     _extract_smoltalk_apigen_messages,
     _extract_toolace_messages,
     _extract_xlam_irrelevance_messages,
+    _parse_toolace_call_list,
     collect_grpo_rlvr,
     collect_open_dpo,
     collect_open_sft,
 )
+from myllm.data.sft_dataset import tokenize_sft_messages  # noqa: E402
 from myllm.data.tokenizer import train_bilingual_tokenizer  # noqa: E402
+from myllm.model import MyLLMLoopMoE  # noqa: E402
 from myllm.serve.tools import parse_tool_calls  # noqa: E402
+from myllm.train import CheckpointManager  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -519,3 +524,261 @@ def test_opt4_dpo_6144_config_and_onpolicy_think_support(tmp_path: Path) -> None
         encoding="utf-8",
     )
     assert "--dpo-train-file" in help_out and "--dpo-val-file" in help_out
+
+
+# ---------------------------------------------------------------------------
+# Edge-Case & Regression Contracts (ToolACE names/NaN, RM rewards, val caps,
+# On-Policy DPO hygiene/roles, DPODataset resilience, train_dpo 1-step, HF manifest)
+# ---------------------------------------------------------------------------
+
+
+def test_opt_edge_cases_toolace_reward_valcaps_onpolicy_and_stage_manifest(tmp_path: Path) -> None:
+    import subprocess
+    import yaml
+
+    # 1. ToolACE parser: parentheses, apostrophes, commas in names + prefix collision + NaN/Inf reject + plain JSON array reply
+    assert _parse_toolace_call_list(
+        '[Vehicle Identification Number (VIN) Lookup(state_code="CA", license_plate="4ABC123")]',
+        {"Vehicle Identification Number (VIN) Lookup"},
+    ) == [{"name": "Vehicle Identification Number (VIN) Lookup", "arguments": {"state_code": "CA", "license_plate": "4ABC123"}}]
+    assert _parse_toolace_call_list(
+        "[Today's Wordle Solution()]",
+        {"Today's Wordle Solution"},
+    ) == [{"name": "Today's Wordle Solution", "arguments": {}}]
+    assert _parse_toolace_call_list(
+        '[Search for Words in Title, Text, or URL(query="Abraham Lincoln"), Countries All (min)(language="Spanish")]',
+        {"Search for Words in Title, Text, or URL", "Countries All (min)"},
+    ) == [
+        {"name": "Search for Words in Title, Text, or URL", "arguments": {"query": "Abraham Lincoln"}},
+        {"name": "Countries All (min)", "arguments": {"language": "Spanish"}},
+    ]
+    assert _parse_toolace_call_list(
+        '[Get Horoscope (English Only)(sign="Capricorn")]',
+        {"Get Horoscope", "Get Horoscope (English Only)"},
+    ) == [{"name": "Get Horoscope (English Only)", "arguments": {"sign": "Capricorn"}}]
+    assert _parse_toolace_call_list("[calc(x=NaN)]", {"calc"}) is None
+    assert _parse_toolace_call_list("[calc(x=Infinity)]", {"calc"}) is None
+    assert _parse_toolace_call_list("[f(a=1,)]", {"f"}) is None
+
+    toolace_json_arr_reply = {
+        "system": 'Here is a list of functions in JSON format that you can invoke:\n[{"name":"get_fruit","description":"Fruit","parameters":{}}]',
+        "conversations": [
+            {"from": "user", "value": "List two fruits as a JSON array."},
+            {"from": "assistant", "value": '["apple", "banana"]'},
+        ],
+    }
+    arr_msgs = _extract_toolace_messages(toolace_json_arr_reply)
+    assert arr_msgs is not None and arr_msgs[-1]["content"] == '["apple", "banana"]'
+
+    # 2. Infinity-Instruct reward edge cases: strict finite numeric check
+    q_zh = "请非常详细地介绍一下现代操作系统的虚拟内存分页管理机制、多级页表结构、TLB快表缓存原理以及页面置换算法的核心优势与权衡？"
+    a_zh = "现代操作系统的虚拟内存分页管理机制通过将进程地址空间划分为固定大小的页面，并利用多级页表按需映射到物理内存页框，同时借助TLB快表缓存热点页表项降低地址转换延迟，兼顾内存利用率与性能。"
+    base_inf = {"langdetect": "zh-cn", "conversations": [{"from": "human", "value": q_zh}, {"from": "gpt", "value": a_zh}]}
+    assert _extract_infinity_instruct_zh_messages({**base_inf, "reward": "5.2"}) is not None
+    for bad_rew in (-5.0, "-5.0", None, float("nan"), float("inf"), True, False, "invalid"):
+        assert _extract_infinity_instruct_zh_messages({**base_inf, "reward": bad_rew}) is None
+
+    # 3. prepare_posttrain: legacy_tok branch respects cap=0 on BOTH train and val (zero leakage)
+    tok_dir = tmp_path / "tok"
+    tok = train_bilingual_tokenizer(
+        ["Hello TinkMind! 你好世界 Python def return assert <think></think> <tool_call></tool_call> <tool_response></tool_response> " * 6],
+        save_dir=tok_dir,
+        vocab_size=512,
+        min_frequency=1,
+    )
+    proc_dir = tmp_path / "legacy_proc"
+    proc_dir.mkdir()
+    sft_rec = tokenize_sft_messages(
+        [
+            {"role": "user", "content": "Explain how dynamic programming avoids redundant subproblem computations in detail with clear examples and complexity."},
+            {"role": "assistant", "content": "Dynamic programming stores solutions to overlapping subproblems in a memoization table or bottom-up array so each state is solved once, turning exponential recursion into polynomial time."},
+        ],
+        tokenizer=tok,
+        max_seq_len=256,
+    )
+    dpo_rec = tokenize_dpo_pair(
+        [{"role": "user", "content": "What is the time complexity of binary search on a sorted array?"}],
+        chosen="Binary search halves the search range each step, giving O(log n) worst-case time complexity.",
+        rejected="Binary search is O(n^2).",
+        tokenizer=tok,
+        max_seq_len=256,
+    )
+    assert sft_rec is not None and dpo_rec is not None
+    (proc_dir / "sft_train.jsonl").write_text(json.dumps(sft_rec) + "\n", encoding="utf-8")
+    (proc_dir / "sft_val.jsonl").write_text(json.dumps(sft_rec) + "\n", encoding="utf-8")
+    (proc_dir / "dpo_train.jsonl").write_text(json.dumps(dpo_rec) + "\n", encoding="utf-8")
+    (proc_dir / "dpo_val.jsonl").write_text(json.dumps(dpo_rec) + "\n", encoding="utf-8")
+
+    man_zero = pp.build_posttrain_datasets(
+        tokenizer_dir=tok_dir,
+        legacy_tokenizer_dir=tok_dir,
+        processed_dir=proc_dir,
+        out_dir=tmp_path / "out_zero_caps",
+        local_cot_cap=0,
+        local_general_sft_cap=0,
+        local_tools_cap=0,
+        local_general_dpo_cap=0,
+        synth_scale=0.0,
+        tool_rlvr_count=0,
+        include_open_hf=False,
+        identity_repeat=0,
+        seed=42,
+    )
+    assert "local_general_sft" not in man_zero["sft_sources_train"]
+    assert "local_general_sft" not in man_zero["sft_sources_val"]
+    assert "local_general_dpo" not in man_zero["dpo_sources_train"]
+    assert "local_general_dpo" not in man_zero["dpo_sources_val"]
+
+    # 4. onpolicy_dpo_path: multi-turn human/gpt/tool normalization + code <think> + drop trailing assistant / canned-think rejected / brand rejected
+    op_rows = [
+        {
+            "source": "onpolicy_think_dpo",
+            "prompt": [
+                {"role": "human", "content": "Check Tokyo weather."},
+                {"role": "gpt", "content": '<tool_call>\n{"name":"web_search","arguments":{"query":"Tokyo weather"}}\n</tool_call>'},
+                {"role": "tool", "content": '{"results":[{"snippet":"Tokyo 22C sunny"}]}'},
+            ],
+            "chosen": "<think>\nThe search result indicates Tokyo is 22C and sunny right now.\n</think>\nTokyo is currently 22°C and sunny.",
+            "rejected": "Tokyo is currently snowing heavily.",
+        },
+        {
+            "source": "onpolicy_think_dpo",
+            "prompt": [{"role": "user", "content": "写一个 Python 函数 add(a, b) 返回两数之和。"}],
+            "chosen": "<think>\nDefine a clean Python function add(a, b) returning a + b.\n</think>\n```python\ndef add(a, b):\n    return a + b\n```",
+            "rejected": "```python\ndef add(a, b):\n    return a - b\n```",
+        },
+        {
+            "source": "onpolicy_think_dpo",
+            "prompt": [{"role": "user", "content": "Capital of France?"}],
+            "chosen": "<think>\nRecall European capitals carefully: France's capital is Paris.\n</think>\nThe capital of France is Paris.",
+            "rejected": "<think>\n这是基础常识，直接回复即可。\n</think>\nLyon.",
+        },
+        {
+            "source": "onpolicy_think_dpo",
+            "prompt": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}],
+            "chosen": "<think>\nTrailing assistant turn should be rejected.\n</think>\nInvalid prompt.",
+            "rejected": "Also invalid.",
+        },
+        {
+            "source": "onpolicy_think_dpo",
+            "prompt": [{"role": "user", "content": "Summarize TCP handshake."}],
+            "chosen": "<think>\nDescribe SYN, SYN-ACK, and ACK steps clearly.\n</think>\nTCP establishes a connection via SYN, SYN-ACK, and ACK.",
+            "rejected": "DeepSeek says TCP uses one packet \ufffd.",
+        },
+    ]
+    op_path = tmp_path / "op_edge.jsonl"
+    op_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in op_rows) + "\n", encoding="utf-8")
+    out_op_edge = tmp_path / "out_op_edge"
+    man_op = pp.build_posttrain_datasets(
+        tokenizer_dir=tok_dir,
+        out_dir=out_op_edge,
+        dpo_max_seq_len=6144,
+        synth_scale=0.0,
+        tool_rlvr_count=0,
+        include_open_hf=False,
+        identity_repeat=0,
+        onpolicy_dpo_path=op_path,
+        seed=42,
+    )
+    assert man_op["components"]["onpolicy_think_dpo"]["train"] + man_op["components"]["onpolicy_think_dpo"]["val"] == 2
+    assert man_op["components"]["onpolicy_think_dpo"]["dropped"] == 3
+    for fn in ("dpo_train_raw.jsonl", "dpo_val_raw.jsonl"):
+        rp = out_op_edge / "raw" / fn
+        if rp.exists() and rp.stat().st_size > 0:
+            assert ad.audit_raw_canned_think(rp)["ok"]
+
+    # 5. DPODataset raw-text resilience + real 1-step CPU `train_dpo.py --dpo-train-file --dpo-val-file` run
+    raw_dpo_edge = tmp_path / "raw_dpo_edge.jsonl"
+    raw_dpo_edge.write_text(
+        "\n".join([
+            json.dumps({"prompt": "What is 2 + 2?", "chosen": "<think>\nAdd 2 and 2 to get 4.\n</think>\n4", "rejected": "5"}),
+            json.dumps({"prompt": "What is 3 + 3?", "chosen": "<think>\nAdd 3 and 3 to get 6.\n</think>\n6", "rejected": "7"}),
+            json.dumps({"prompt": "Identical?", "chosen": "same", "rejected": "same"}),
+            json.dumps({"prompt": "Missing chosen?", "rejected": "oops"}),
+            json.dumps({"prompt": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Bad"}], "chosen": "A", "rejected": "B"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    ds_edge = DPODataset(raw_dpo_edge, max_seq_len=128, tokenizer=tok)
+    assert len(ds_edge) == 2
+
+    cfg = AppConfig(
+        model=ModelConfig(
+            model_name="TinkMind-Tiny",
+            vocab_size=tok.vocab_size,
+            d_model=64,
+            n_q_heads=4,
+            n_kv_heads=2,
+            head_dim=16,
+            max_seq_len=256,
+            n_prelude=1,
+            n_core_layers=1,
+            n_coda=1,
+            n_loops=2,
+            d_ff_dense=128,
+            n_routed_experts=4,
+            top_k=2,
+            d_ff_expert=64,
+            d_ff_shared_expert=64,
+            engram_buckets=64,
+            engram_dim=16,
+            grad_checkpoint=True,
+            coda_grad_checkpoint=True,
+            use_chunked_ce=True,
+            ce_chunk_size=32,
+        )
+    )
+    cfg.data.tokenizer_dir = str(tok_dir)
+    cfg.data.processed_dir = str(tmp_path / "unused_proc")
+    cfg.data.dpo_max_seq_len = 128
+    cfg.train.device = "cpu"
+    cfg.train.dtype = "float32"
+    cfg.train.checkpoints_dir = str(tmp_path / "ckpts")
+    cfg.train.logs_dir = str(tmp_path / "logs")
+    cfg.train.dpo_micro_batch_size = 2
+    cfg.train.dpo_grad_accum_steps = 1
+    cfg.train.dpo_total_steps = 2
+    cfg.train.dpo_warmup_steps = 1
+    cfg.train.dpo_eval_interval = 1
+    cfg.train.dpo_save_interval = 10
+    ckpt = CheckpointManager(cfg.train.checkpoints_dir, stage=3).save_checkpoint(
+        model=MyLLMLoopMoE(cfg.model), optimizer=None, scheduler=None, global_step=1, config=cfg, is_final=True
+    )
+    cfg_path = tmp_path / "tiny_dpo.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg.to_dict()), encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(_SCRIPTS_DIR / "train_dpo.py"),
+            "--config", str(cfg_path),
+            "--stage3-checkpoint", str(ckpt),
+            "--dpo-train-file", str(raw_dpo_edge),
+            "--dpo-val-file", str(raw_dpo_edge),
+            "--max-steps", "1",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, f"train_dpo failed: {proc.stderr}"
+    assert '"global_step": 1' in proc.stdout
+
+    # 6. push_stage_datasets_hf stage manifest propagates dpo_max_seq_len=6144 (never stale 4096)
+    pt_stage_dir = tmp_path / "pt_stage"
+    (pt_stage_dir / "raw").mkdir(parents=True)
+    grpo_row = {"prompt": [{"role": "user", "content": "2+2?"}], "domain": "math", "difficulty": "easy", "verifier": {"type": "math_exact", "answer": "4"}}
+    for fn in ("sft_train.jsonl", "sft_val.jsonl"):
+        (pt_stage_dir / fn).write_text(json.dumps(sft_rec) + "\n", encoding="utf-8")
+    for fn in ("dpo_train.jsonl", "dpo_val.jsonl"):
+        (pt_stage_dir / fn).write_text(json.dumps(dpo_rec) + "\n", encoding="utf-8")
+    for fn in ("grpo_train.jsonl", "grpo_val.jsonl"):
+        (pt_stage_dir / fn).write_text(json.dumps(grpo_row) + "\n", encoding="utf-8")
+    for fn in ("sft_train_raw.jsonl", "sft_val_raw.jsonl", "dpo_train_raw.jsonl", "dpo_val_raw.jsonl"):
+        (pt_stage_dir / "raw" / fn).write_text('{"source":"test"}\n', encoding="utf-8")
+    (pt_stage_dir / "manifest.json").write_text(
+        json.dumps({"sft_max_seq_len": 16384, "dpo_max_seq_len": 6144}),
+        encoding="utf-8",
+    )
+    _, stage_manifest = stage_hf.build_posttrain_upload_plan(pt_stage_dir)
+    assert stage_manifest["stages"]["stage4_dpo"]["max_seq_len"] == 6144
+    assert stage_manifest["stages"]["stage2_sft"]["max_seq_len"] == 16384

@@ -22,6 +22,7 @@ import ast
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -663,8 +664,11 @@ def _normalize_tool_schema_list(raw_tools: Any) -> Optional[List[Dict[str, Any]]
     return norm or None
 
 
-def _build_generic_tool_system_prompt(tools: Sequence[Dict[str, Any]]) -> str:
-    schema_json = json.dumps(list(tools), ensure_ascii=False, separators=(",", ":"))
+def _build_generic_tool_system_prompt(tools: Sequence[Dict[str, Any]]) -> Optional[str]:
+    try:
+        schema_json = json.dumps(list(tools), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        return None
     return (
         "You are a helpful assistant with access to external tools. "
         'When a tool is required, emit one or more <tool_call>{"name":"...","arguments":{...}}</tool_call> blocks. '
@@ -689,7 +693,10 @@ def _format_tool_call_blocks(calls: Sequence[Dict[str, Any]]) -> Optional[str]:
                 return None
         if not isinstance(args, dict):
             return None
-        payload = json.dumps({"name": name, "arguments": args}, ensure_ascii=False)
+        try:
+            payload = json.dumps({"name": name, "arguments": args}, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError):
+            return None
         blocks.append(f"<tool_call>\n{payload}\n</tool_call>")
     return "\n".join(blocks) if blocks else None
 
@@ -712,9 +719,12 @@ def _extract_smoltalk_apigen_messages(row: Dict[str, Any]) -> Optional[List[Dict
     tools = _normalize_tool_schema_list(m_tools.group(1))
     if not tools:
         return None
+    sys_prompt = _build_generic_tool_system_prompt(tools)
+    if not sys_prompt:
+        return None
     allowed_names = {t["name"] for t in tools}
 
-    out: List[Dict[str, str]] = [{"role": "system", "content": _build_generic_tool_system_prompt(tools)}]
+    out: List[Dict[str, str]] = [{"role": "system", "content": sys_prompt}]
     for turn in raw_msgs[1:]:
         if not isinstance(turn, dict):
             return None
@@ -794,45 +804,100 @@ def _split_top_level(s: str, sep: str = ",") -> Optional[List[str]]:
     return parts
 
 
+def _find_matching_paren(s: str, open_idx: int) -> int:
+    """Return index of matching `)` for `s[open_idx] == '('`, respecting quotes/escapes/nesting, or -1."""
+    if open_idx < 0 or open_idx >= len(s) or s[open_idx] != "(":
+        return -1
+    stack: List[str] = ["("]
+    in_quote: Optional[str] = None
+    escape = False
+    for i in range(open_idx + 1, len(s)):
+        ch = s[i]
+        if in_quote is not None:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch in "([{":
+            stack.append(ch)
+        elif ch in ")]}":
+            if not stack:
+                return -1
+            top = stack[-1]
+            if (top == "(" and ch != ")") or (top == "[" and ch != "]") or (top == "{" and ch != "}"):
+                return -1
+            stack.pop()
+            if not stack:
+                return i
+    return -1
+
+
 def _parse_toolace_value(raw_val: str) -> Tuple[bool, Any]:
     s = raw_val.strip()
     if not s:
         return False, None
     try:
-        return True, json.loads(s)
+        val = json.loads(s)
+        json.dumps(val, ensure_ascii=False, allow_nan=False)
+        return True, val
     except Exception:
         pass
     try:
         val = ast.literal_eval(s)
-        json.dumps(val, ensure_ascii=False)
+        json.dumps(val, ensure_ascii=False, allow_nan=False)
         return True, val
     except Exception:
         return False, None
 
 
 def _parse_toolace_call_list(raw_text: str, allowed_names: set[str]) -> Optional[List[Dict[str, Any]]]:
-    """Parse canonical ToolACE `[Func Name(k=v, ...), Func2()]` calls with strict delimiter balance."""
+    """Parse canonical ToolACE `[Func Name(k=v, ...), Func2()]` calls with strict delimiter balance.
+
+    Matches declared `allowed_names` longest-prefix-first so RapidAPI/ToolACE function names
+    containing parentheses, apostrophes, or commas parse cleanly while exotic non-canonical
+    variants (e.g. `func=>[k|v]`) and unknown tools are rejected.
+    """
     s = str(raw_text or "").strip()
     if not (s.startswith("[") and s.endswith("]")):
         return None
     inner = s[1:-1].strip()
-    if not inner:
+    if not inner or not allowed_names:
         return None
-    call_chunks = _split_top_level(inner, sep=",")
-    if not call_chunks:
-        return None
+
+    sorted_names = sorted((n for n in allowed_names if n), key=len, reverse=True)
     calls: List[Dict[str, Any]] = []
-    for chunk in call_chunks:
-        chunk = chunk.strip()
-        if not chunk or not chunk.endswith(")"):
+    pos = 0
+    n = len(inner)
+    while pos < n:
+        while pos < n and inner[pos].isspace():
+            pos += 1
+        if pos >= n:
             return None
-        open_idx = chunk.find("(")
-        if open_idx <= 0:
+
+        matched_name: Optional[str] = None
+        open_idx = -1
+        for cand in sorted_names:
+            if inner.startswith(cand, pos):
+                after = pos + len(cand)
+                while after < n and inner[after].isspace():
+                    after += 1
+                if after < n and inner[after] == "(":
+                    matched_name = cand
+                    open_idx = after
+                    break
+        if matched_name is None or open_idx < 0:
             return None
-        name = chunk[:open_idx].strip()
-        if name not in allowed_names:
+
+        close_idx = _find_matching_paren(inner, open_idx)
+        if close_idx < 0:
             return None
-        arg_str = chunk[open_idx + 1 : -1].strip()
+
+        arg_str = inner[open_idx + 1 : close_idx].strip()
         args: Dict[str, Any] = {}
         if arg_str:
             kv_parts = _split_top_level(arg_str, sep=",")
@@ -850,8 +915,37 @@ def _parse_toolace_call_list(raw_text: str, allowed_names: set[str]) -> Optional
                 if not ok_v:
                     return None
                 args[k] = val
-        calls.append({"name": name, "arguments": args})
+
+        calls.append({"name": matched_name, "arguments": args})
+        pos = close_idx + 1
+        while pos < n and inner[pos].isspace():
+            pos += 1
+        if pos == n:
+            break
+        if inner[pos] != ",":
+            return None
+        pos += 1
+        while pos < n and inner[pos].isspace():
+            pos += 1
+        if pos >= n:
+            return None
     return calls or None
+
+
+def _is_plain_json_array_reply(stripped: str, allowed_names: set[str]) -> bool:
+    """Return True if `stripped` is a non-empty valid JSON array answer (not a ToolACE call list)."""
+    if stripped == "[]":
+        return False
+    try:
+        parsed = json.loads(stripped)
+    except Exception:
+        return False
+    if not isinstance(parsed, list) or not parsed:
+        return False
+    for elem in parsed:
+        if isinstance(elem, dict) and str(elem.get("name") or "").strip() in allowed_names:
+            return False
+    return True
 
 
 def _extract_toolace_messages(row: Dict[str, Any]) -> Optional[List[Dict[str, str]]]:
@@ -870,13 +964,16 @@ def _extract_toolace_messages(row: Dict[str, Any]) -> Optional[List[Dict[str, st
     tools = _normalize_tool_schema_list(raw_tools)
     if not tools:
         return None
+    sys_prompt = _build_generic_tool_system_prompt(tools)
+    if not sys_prompt:
+        return None
     allowed_names = {t["name"] for t in tools}
 
     convs = row.get("conversations")
     if not isinstance(convs, list) or len(convs) < 2:
         return None
 
-    out: List[Dict[str, str]] = [{"role": "system", "content": _build_generic_tool_system_prompt(tools)}]
+    out: List[Dict[str, str]] = [{"role": "system", "content": sys_prompt}]
     for turn in convs:
         if not isinstance(turn, dict):
             return None
@@ -894,13 +991,18 @@ def _extract_toolace_messages(row: Dict[str, Any]) -> Optional[List[Dict[str, st
             stripped = val.strip()
             if stripped.startswith("[") and stripped.endswith("]"):
                 parsed_calls = _parse_toolace_call_list(stripped, allowed_names)
-                if not parsed_calls:
-                    # Drop exotic/custom ToolACE syntax variants (e.g. `func=>[k|v]`) cleanly
+                if parsed_calls:
+                    formatted = _format_tool_call_blocks(parsed_calls)
+                    if not formatted or len(parse_tool_calls(formatted)) != len(parsed_calls):
+                        return None
+                    out.append({"role": "assistant", "content": formatted})
+                elif _is_plain_json_array_reply(stripped, allowed_names):
+                    if "<tool_call>" in stripped or "</tool_call>" in stripped:
+                        return None
+                    out.append({"role": "assistant", "content": val})
+                else:
+                    # Drop exotic/custom ToolACE syntax variants (e.g. `func=>[k|v]`) and bare `[]` cleanly
                     return None
-                formatted = _format_tool_call_blocks(parsed_calls)
-                if not formatted or len(parse_tool_calls(formatted)) != len(parsed_calls):
-                    return None
-                out.append({"role": "assistant", "content": formatted})
             else:
                 if "<tool_call>" in stripped or "</tool_call>" in stripped:
                     return None
@@ -926,6 +1028,9 @@ def _extract_xlam_irrelevance_messages(row: Dict[str, Any]) -> Optional[List[Dic
     tools = _normalize_tool_schema_list(row.get("tools"))
     if not tools:
         return None
+    sys_prompt = _build_generic_tool_system_prompt(tools)
+    if not sys_prompt:
+        return None
     tool_names = [t["name"] for t in tools[:5]]
     tools_str = ", ".join(tool_names)
     if len(tools) > 5:
@@ -933,7 +1038,7 @@ def _extract_xlam_irrelevance_messages(row: Dict[str, Any]) -> Optional[List[Dic
     h_idx = int(hashlib.blake2b(query.encode("utf-8", errors="ignore"), digest_size=4).hexdigest(), 16)
     reply = _XLAM_IRRELEVANCE_TEMPLATES[h_idx % len(_XLAM_IRRELEVANCE_TEMPLATES)].format(tools=tools_str)
     return [
-        {"role": "system", "content": _build_generic_tool_system_prompt(tools)},
+        {"role": "system", "content": sys_prompt},
         {"role": "user", "content": query},
         {"role": "assistant", "content": reply},
     ]
@@ -948,9 +1053,16 @@ def _extract_infinity_instruct_zh_messages(
     ld = str(row.get("langdetect") or "").strip().lower()
     if ld and "zh" not in ld:
         return None
-    rew = row.get("reward")
-    if isinstance(rew, (int, float)) and float(rew) < min_reward:
-        return None
+    if "reward" in row:
+        rew = row.get("reward")
+        if rew is None or isinstance(rew, bool):
+            return None
+        try:
+            rew_f = float(rew)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(rew_f) or rew_f < min_reward:
+            return None
     raw_convs = row.get("conversations") if isinstance(row.get("conversations"), list) else row.get("messages")
     msgs = _normalize_conv_list(raw_convs, drop_system=True)
     if not msgs or len(msgs) < 2:
@@ -3107,8 +3219,6 @@ def collect_grpo_rlvr(
                     for (rec, _), vok in zip(subset, v_flags):
                         if vok:
                             pool.append(rec)
-                            if len(pool) >= target:
-                                break
                         else:
                             st["dropped_verify_fail"] += 1
             else:

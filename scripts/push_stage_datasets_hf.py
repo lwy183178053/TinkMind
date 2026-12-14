@@ -112,6 +112,16 @@ def build_posttrain_upload_plan(
 
     validate_no_readme_in_paths([item["remote_path"] for item in plan], repo_id=repo_id)
 
+    pt_manifest_data: Dict[str, Any] = {}
+    pt_manifest_path = posttrain_dir / "manifest.json"
+    if pt_manifest_path.is_file():
+        try:
+            pt_manifest_data = json.loads(pt_manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            pt_manifest_data = {}
+    sft_max_len = int(pt_manifest_data.get("sft_max_seq_len", 16384))
+    dpo_max_len = int(pt_manifest_data.get("dpo_max_seq_len", 6144))
+
     manifest = {
         "schema_version": 2,
         "model": "TinkMind-1.3B",
@@ -124,9 +134,9 @@ def build_posttrain_upload_plan(
             "stage1a": {"hf_path": "buckets/bucket_000..004", "seq_len": 4096, "tokens": "10B"},
             "stage1b": {"hf_path": "buckets/bucket_005..008", "seq_len": 4096, "tokens": "8B"},
             "stage1c": {"hf_path": "buckets/bucket_64k_000..001", "seq_len": 65536, "tokens": "4B"},
-            "stage2_sft": {"hf_path": "posttrain/sft_{train,val}.jsonl", "max_seq_len": 16384, "bad_align": 0},
+            "stage2_sft": {"hf_path": "posttrain/sft_{train,val}.jsonl", "max_seq_len": sft_max_len, "bad_align": 0},
             "stage3_grpo": {"hf_path": "posttrain/grpo_{train,val}.jsonl", "verifiers": ["math_exact", "python_unittest", "tool_call", "tool_response_faithful", "no_tool_call"]},
-            "stage4_dpo": {"hf_path": "posttrain/dpo_{train,val}.jsonl", "max_seq_len": 4096, "bad_align": 0},
+            "stage4_dpo": {"hf_path": "posttrain/dpo_{train,val}.jsonl", "max_seq_len": dpo_max_len, "bad_align": 0},
         },
         "files": [
             {
