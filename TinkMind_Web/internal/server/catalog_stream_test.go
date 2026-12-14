@@ -330,8 +330,7 @@ func TestMultiRoundSSERoundMetadataAndNarrationExclusion(t *testing.T) {
 	cfg.DataDir = t.TempDir()
 	staticDir := filepath.Join("..", "..", "static")
 	r := NewRouter(cfg, os.DirFS(staticDir), sandbox.Options{
-		EnablePySandbox: cfg.EnablePySandbox,
-		HTTPClient:      mockSearchClient,
+		HTTPClient: mockSearchClient,
 	})
 	srv := httptest.NewServer(r)
 	defer srv.Close()
@@ -488,8 +487,7 @@ func TestMultiRoundSSERoundMetadataAndNarrationExclusion(t *testing.T) {
 	myLLMCfg.AdminToken = "admin-myllm-tok"
 	myLLMCfg.DataDir = t.TempDir()
 	rMyLLM := NewRouter(myLLMCfg, os.DirFS(staticDir), sandbox.Options{
-		EnablePySandbox: myLLMCfg.EnablePySandbox,
-		HTTPClient:      mockSearchClient,
+		HTTPClient: mockSearchClient,
 	})
 	setPyReq := httptest.NewRequest(http.MethodPost, myLLMCfg.ConsolePath+"/api/settings", strings.NewReader(`{"search_engine":"tavily","search_api_key":"tvly-py","search_base_url":"https://api.tavily.com/search"}`))
 	setPyReq.Header.Set("Content-Type", "application/json")

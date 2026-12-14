@@ -17,7 +17,7 @@ import (
 
 const (
 	DefaultContextLength = 131072
-	DefaultSystemPrompt  = "你是 TinkMind，严谨、诚实且善于使用工具的智能助手。确定常识与编程直接回答；遇到实时信息、时间日期或复杂计算先调用工具再作答。"
+	DefaultSystemPrompt  = "你是 TinkMind，严谨、诚实且善于使用工具的智能助手。确定常识与编程直接回答；遇到实时信息、时间日期、精确计数或复杂计算先调用工具再作答。"
 	DefaultSearchEngine  = "builtin"
 	DefaultMaxToolRounds = 20
 	MaxToolRoundsSoftCap = 50

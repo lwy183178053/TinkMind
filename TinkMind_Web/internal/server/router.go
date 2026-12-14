@@ -188,8 +188,8 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 
 	toolsPayload := func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
-			"tools":      sandbox.BuiltinMeta(cfg.EnablePySandbox),
-			"schemas":    sandbox.BuiltinSchemas(cfg.EnablePySandbox),
+			"tools":      sandbox.BuiltinMeta(),
+			"schemas":    sandbox.BuiltinSchemas(),
 			"max_rounds": proxySvc.ResolveMaxToolRounds(),
 		})
 	}

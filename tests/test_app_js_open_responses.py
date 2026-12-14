@@ -169,31 +169,24 @@ def test_app_js_local_tools_and_summary() -> None:
         """
         const assert = require("assert");
 
-        // 1. execLocalCalculator: arithmetic, functions, limits, zero eval / identifier rejection
-        assert.strictEqual(hooks.execLocalCalculator({ expression: "(128*64)+sqrt(256)" }).result, 8208);
-        assert.strictEqual(hooks.execLocalCalculator({ expression: "2 ** 3 ** 2" }).result, 512);
-        assert.strictEqual(hooks.execLocalCalculator({ expression: "17 // 5 + 17 % 5" }).result, 5);
-        assert.strictEqual(hooks.execLocalCalculator({ expression: "（3 × 4） ÷ 2" }).result, 6);
-        assert.strictEqual(hooks.execLocalCalculator({ expression: "factorial(5)" }).result, 120);
-        assert.strictEqual(hooks.execLocalCalculator({ expression: "log10(1000) + log2(16)" }).result, 7);
-        assert.strictEqual(hooks.execLocalCalculator({ expression: "round(3.14159, 2)" }).result, 3.14);
-        assert.strictEqual(hooks.execLocalCalculator({ expression: "min(10,3,7) + max(2,9)" }).result, 12);
+        // 1. Client tool schema: exact 3 tools (web_search + get_current_time + code_sandbox), zero legacy calculator/python_eval
+        const toolsPayload = hooks.buildClientToolsPayload();
+        const toolKeys = toolsPayload.map((t) => (t.type === "function" ? t.name : t.type));
+        assert.strictEqual(JSON.stringify(toolKeys), JSON.stringify(["web_search", "get_current_time", "code_sandbox"]));
 
-        // Bounds, depth, length, and dangerous identifier rejection
-        assert.ok(hooks.execLocalCalculator({ expression: "" }).error);
-        assert.ok(hooks.execLocalCalculator({ expression: "1+".repeat(130) + "1" }).error);
-        assert.ok(hooks.execLocalCalculator({ expression: "(".repeat(70) + "1" + ")".repeat(70) }).error);
-        assert.ok(hooks.execLocalCalculator({ expression: "2 ** 1001" }).error);
-        assert.ok(hooks.execLocalCalculator({ expression: "10 ^ 1001" }).error);
-        assert.ok(hooks.execLocalCalculator({ expression: "10 ^ 1000" }).error);
-        assert.ok(hooks.execLocalCalculator({ expression: "factorial(171)" }).error);
-        assert.ok(hooks.execLocalCalculator({ expression: "process.exit(1)" }).error);
-        assert.ok(hooks.execLocalCalculator({ expression: "globalThis" }).error);
-        assert.ok(hooks.execLocalCalculator({ expression: "__proto__" }).error);
-        assert.ok(hooks.execLocalCalculator({ expression: "constructor" }).error);
-        assert.ok(hooks.execLocalCalculator({ expression: "require('fs')" }).error);
+        // 2. execLocalCodeSandbox validation & security templates
+        assert.ok((await hooks.execLocalCodeSandbox({ code: "" })).error);
+        assert.ok((await hooks.execLocalCodeSandbox({ code: "x".repeat(20000) })).error);
+        const workerSrc = hooks.buildSandboxWorkerSource('"666666666".length');
+        for (const blocked of ["fetch", "XMLHttpRequest", "WebSocket", "importScripts", "postMessage", "indexedDB", "caches"]) {
+          assert.ok(workerSrc.includes("'" + blocked + "'"), "worker must strip " + blocked);
+        }
+        const iframeHtml = hooks.buildSandboxIframeHtml("run_1", workerSrc, 3000);
+        assert.ok(iframeHtml.includes("connect-src 'none'"), "iframe CSP must block all network");
+        assert.ok(iframeHtml.includes("worker-src blob:"), "iframe CSP must restrict worker to blob:");
+        assert.ok(!iframeHtml.includes("allow-same-origin"), "iframe must never include allow-same-origin");
 
-        // 2. execLocalGetCurrentTime: local & IANA timezones
+        // 3. execLocalGetCurrentTime: local & IANA timezones
         const tLocal = hooks.execLocalGetCurrentTime({});
         assert.ok(tLocal.timezone && tLocal.datetime && tLocal.date && tLocal.time && tLocal.weekday);
         assert.strictEqual(typeof tLocal.unix_timestamp, "number");
@@ -204,21 +197,26 @@ def test_app_js_local_tools_and_summary() -> None:
         const tBad = hooks.execLocalGetCurrentTime({ timezone: "Mars/Olympus_Mons" });
         assert.ok(tBad.error);
 
-        // 3. buildMergedToolsList deduplication
+        // 4. executeClientTool async dispatch & error containment (unknown tool never throws)
+        const timeExec = await hooks.executeClientTool("get_current_time", '{"timezone":"UTC"}');
+        assert.strictEqual(timeExec.ok, true);
+        assert.strictEqual(timeExec.result.timezone, "UTC");
+        const unkExec = await hooks.executeClientTool("calculator", '{"expression":"1+1"}');
+        assert.strictEqual(unkExec.ok, false);
+        assert.ok(unkExec.result.error.includes("未知本地工具"));
+
+        // 5. buildMergedToolsList deduplication: exact 3 tools
         const merged = hooks.buildMergedToolsList([
           { name: "web_search", label: "联网搜索", description: "search", enabled: true },
-          { name: "calculator", label: "服务端计算", description: "dup", enabled: true },
           { name: "get_current_time", label: "服务端时间", description: "dup", enabled: true },
-          { name: "python_eval", label: "Python 沙箱", description: "py", enabled: true },
         ]);
         const byName = Object.fromEntries(merged.map((t) => [t.name, t]));
-        assert.strictEqual(merged.length, 4);
-        assert.strictEqual(byName.calculator.scope, "浏览器本地执行");
+        assert.strictEqual(merged.length, 3);
+        assert.strictEqual(byName.code_sandbox.scope, "浏览器本地隔离执行");
         assert.strictEqual(byName.get_current_time.scope, "浏览器本地执行");
         assert.strictEqual(byName.web_search.scope, "服务端执行");
-        assert.strictEqual(byName.python_eval.scope, "服务端执行");
 
-        // 4. buildLocalExtractiveSummary fallback
+        // 6. buildLocalExtractiveSummary fallback
         const sum = hooks.buildLocalExtractiveSummary([
           { role: "system", content: "secret system prompt" },
           { role: "user", content: "第一轮问题" },
@@ -233,7 +231,7 @@ def test_app_js_local_tools_and_summary() -> None:
         """
     )
     assert out["ok"] is True
-    assert out["mergedCount"] == 4
+    assert out["mergedCount"] == 3
 
 
 def test_app_js_responses_turn_processor_and_client_loop() -> None:
@@ -372,18 +370,18 @@ def test_app_js_responses_turn_processor_and_client_loop() -> None:
               return sseResponse([
                 ["response.created", { type: "response.created", response: { id: "r_step1" } }],
                 ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "rs_step1", type: "reasoning" } }],
-                ["response.reasoning_text.delta", { type: "response.reasoning_text.delta", item_id: "rs_step1", output_index: 0, delta: "调用计算器" }],
-                ["response.output_item.added", { type: "response.output_item.added", output_index: 1, item: { id: "fc_step1", type: "function_call", call_id: "call_calc_99", name: "calculator" } }],
-                ["response.function_call_arguments.done", { type: "response.function_call_arguments.done", item_id: "fc_step1", output_index: 1, arguments: "{\\"expression\\":\\"6*7\\"}" }],
+                ["response.reasoning_text.delta", { type: "response.reasoning_text.delta", item_id: "rs_step1", output_index: 0, delta: "查询当前时间" }],
+                ["response.output_item.added", { type: "response.output_item.added", output_index: 1, item: { id: "fc_step1", type: "function_call", call_id: "call_time_99", name: "get_current_time" } }],
+                ["response.function_call_arguments.done", { type: "response.function_call_arguments.done", item_id: "fc_step1", output_index: 1, arguments: "{\\"timezone\\":\\"UTC\\"}" }],
                 ["response.completed", {
                   type: "response.completed",
                   response: {
                     id: "r_step1",
                     status: "completed",
                     output: [
-                      { id: "rs_step1", type: "reasoning", encrypted_content: "enc_keep_me", content: [{ type: "reasoning_text", text: "调用计算器" }] },
+                      { id: "rs_step1", type: "reasoning", encrypted_content: "enc_keep_me", content: [{ type: "reasoning_text", text: "查询当前时间" }] },
                       { id: "ws_step1", type: "web_search_call", status: "completed", action: { type: "search", query: "q" }, results: [] },
-                      { id: "fc_step1", type: "function_call", call_id: "call_calc_99", name: "calculator", arguments: "{\\"expression\\":\\"6*7\\"}" },
+                      { id: "fc_step1", type: "function_call", call_id: "call_time_99", name: "get_current_time", arguments: "{\\"timezone\\":\\"UTC\\"}" },
                     ],
                   },
                 }],
@@ -391,14 +389,14 @@ def test_app_js_responses_turn_processor_and_client_loop() -> None:
             }
             return sseResponse([
               ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "msg_step2", type: "message", role: "assistant" } }],
-              ["response.output_text.delta", { type: "response.output_text.delta", item_id: "msg_step2", output_index: 0, delta: "答案是 42。" }],
+              ["response.output_text.delta", { type: "response.output_text.delta", item_id: "msg_step2", output_index: 0, delta: "当前是 UTC 时间。" }],
               ["response.completed", {
                 type: "response.completed",
                 response: {
                   id: "r_step2",
                   status: "completed",
                   output: [{ id: "msg_step2", type: "message" }],
-                  output_text: "答案是 42。",
+                  output_text: "当前是 UTC 时间。",
                   usage: { output_tokens: 8 },
                 },
               }],
@@ -407,7 +405,7 @@ def test_app_js_responses_turn_processor_and_client_loop() -> None:
           return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({}) };
         });
 
-        elements["chat-input"].value = "计算 6*7";
+        elements["chat-input"].value = "现在 UTC 几点";
         elements["btn-send"].listeners.click[0]();
         for (let i = 0; i < 100 && (hooks.state.activeStreams.size > 0 || capturedResponsesBodies.length < 2); i++) {
           await new Promise((r) => setTimeout(r, 10));
@@ -417,10 +415,10 @@ def test_app_js_responses_turn_processor_and_client_loop() -> None:
         const secondInput = capturedResponsesBodies[1].input;
         assert.ok(secondInput.some((it) => it.type === "reasoning" && it.encrypted_content === "enc_keep_me"));
         assert.ok(secondInput.some((it) => it.type === "web_search_call" && it.id === "ws_step1"));
-        assert.ok(secondInput.some((it) => it.type === "function_call" && it.call_id === "call_calc_99"));
-        const fco = secondInput.find((it) => it.type === "function_call_output" && it.call_id === "call_calc_99");
+        assert.ok(secondInput.some((it) => it.type === "function_call" && it.call_id === "call_time_99"));
+        const fco = secondInput.find((it) => it.type === "function_call_output" && it.call_id === "call_time_99");
         assert.ok(fco);
-        assert.strictEqual(JSON.parse(fco.output).result, 42);
+        assert.strictEqual(JSON.parse(fco.output).timezone, "UTC");
 
         console.log(JSON.stringify({ ok: true, turns: capturedResponsesBodies.length }));
         """
@@ -543,7 +541,7 @@ def test_app_js_duration_formatting_across_ui() -> None:
             { type: "think", text: "推导完成", closed: true },
             { type: "tool", name: "get_current_time", status: "ok", duration_ms: 4, arguments: {}, result: {} },
             { type: "tool", name: "web_search", status: "ok", duration_ms: 5566, arguments: { query: "q" }, result: {} },
-            { type: "tool", name: "python_eval", status: "ok", duration_ms: 3900000, arguments: {}, result: {} },
+            { type: "tool", name: "code_sandbox", status: "ok", duration_ms: 3900000, arguments: {}, result: {} },
           ],
           meta: { latency_ms: 5566 },
         };

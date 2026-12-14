@@ -37,7 +37,6 @@ type HealthResponse struct {
 	Mode                   string             `json:"mode"`
 	OnlineNodes            int                `json:"online_nodes"`
 	ModelAdminEnabled      bool               `json:"model_admin_enabled"`
-	PySandboxEnabled       bool               `json:"py_sandbox_enabled"`
 	PresetProfileKey       string             `json:"preset_profile_key,omitempty"`
 	ReasoningEffortPresets map[string]float64 `json:"reasoning_effort_presets"`
 }
@@ -331,7 +330,6 @@ func (s *Service) CheckHealth(ctx context.Context) HealthResponse {
 		Mode:                   "sandbox_demo",
 		OnlineNodes:            len(onlineNodes),
 		ModelAdminEnabled:      s.cfg.EnableModelAdmin,
-		PySandboxEnabled:       s.cfg.EnablePySandbox,
 		ReasoningEffortPresets: defaultPresets(),
 	}
 

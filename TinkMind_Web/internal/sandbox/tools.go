@@ -11,9 +11,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -44,24 +41,19 @@ type SearchConfig struct {
 }
 
 type Options struct {
-	EnablePySandbox bool
-	PythonBin       string
-	HTTPClient      *http.Client
-	SearchConfigFn  func() SearchConfig
+	HTTPClient     *http.Client
+	SearchConfigFn func() SearchConfig
 }
 
-func BuiltinMeta(enablePy bool) []ToolMeta {
-	items := []ToolMeta{
+func BuiltinMeta() []ToolMeta {
+	return []ToolMeta{
 		{Name: "web_search", Label: "联网搜索", Description: "实时联网检索新闻、百科与公开事实（含 SSRF 隔离）", Enabled: true},
 		{Name: "get_current_time", Label: "当前时间", Description: "获取精确日期、时间、星期与 IANA 时区", Enabled: true},
-		{Name: "calculator", Label: "科学计算", Description: "纯 Go 安全数学 AST 沙箱计算（零 eval）", Enabled: true},
-		{Name: "python_eval", Label: "Python 沙箱", Description: "受限 AST 白名单纯运算沙箱（默认关闭，仅本地显式开启）", Enabled: enablePy},
 	}
-	return items
 }
 
-func BuiltinSchemas(enablePy bool) []ToolSchema {
-	schemas := []ToolSchema{
+func BuiltinSchemas() []ToolSchema {
+	return []ToolSchema{
 		{
 			Name:        "web_search",
 			Description: "实时联网搜索。遇不确定事实、最新资讯、天气或需查证信息时调用。",
@@ -85,32 +77,7 @@ func BuiltinSchemas(enablePy bool) []ToolSchema {
 				"required": []string{},
 			},
 		},
-		{
-			Name:        "calculator",
-			Description: "精确数学与科学计算（支持四则、幂次、sqrt/sin/cos/log/factorial 等）。",
-			Parameters: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"expression": map[string]any{"type": "string", "description": "数学表达式，如 (128*64)+sqrt(256)"},
-				},
-				"required": []string{"expression"},
-			},
-		},
 	}
-	if enablePy {
-		schemas = append(schemas, ToolSchema{
-			Name:        "python_eval",
-			Description: "在受限 AST 白名单与隔离临时目录中执行短 Python 数值/字符串脚本。",
-			Parameters: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"code": map[string]any{"type": "string", "description": "受限 Python 代码"},
-				},
-				"required": []string{"code"},
-			},
-		})
-	}
-	return schemas
 }
 
 type ExecResult struct {
@@ -128,12 +95,6 @@ func ExecuteTool(ctx context.Context, opts Options, name string, args map[string
 	}
 	var out map[string]any
 	switch strings.TrimSpace(name) {
-	case "calculator":
-		expr := strArg(args, "expression")
-		if expr == "" {
-			expr = strArg(args, "expr")
-		}
-		out = EvalCalculator(expr)
 	case "get_current_time":
 		out = ToolCurrentTime(strArg(args, "timezone"))
 	case "web_search":
@@ -147,12 +108,6 @@ func ExecuteTool(ctx context.Context, opts Options, name string, args map[string
 			scfg = opts.SearchConfigFn()
 		}
 		out = ToolWebSearchWithConfig(ctx, client, strArg(args, "query"), topK, scfg)
-	case "python_eval":
-		if !opts.EnablePySandbox {
-			out = map[string]any{"error": "python_eval sandbox is disabled (set TINKMIND_ENABLE_PY_SANDBOX=true to opt in)"}
-		} else {
-			out = ToolPythonEval(ctx, opts.PythonBin, strArg(args, "code"))
-		}
 	default:
 		out = map[string]any{"error": fmt.Sprintf("未知工具: %s", name)}
 	}
@@ -875,153 +830,4 @@ func ToolWebSearchWithConfig(ctx context.Context, client *http.Client, query str
 		"results": []SearchHit{},
 		"message": msg,
 	}
-}
-
-// ==================== Tool: python_eval (Opt-In Local Only) ====================
-
-var (
-	rePyForbiddenTokens = regexp.MustCompile(`(?i)\b(import|from|open|exec|eval|compile|__import__|globals|locals|vars|dir|getattr|setattr|delattr|breakpoint|input|exit|quit)\b`)
-	rePyDunder          = regexp.MustCompile(`__[a-zA-Z0-9_]*__`)
-	rePyPrivAttr        = regexp.MustCompile(`\.[_][a-zA-Z0-9_]*`)
-)
-
-func ValidatePythonSandboxCode(code string) error {
-	trimmed := strings.TrimSpace(code)
-	if trimmed == "" {
-		return errors.New("python code is empty")
-	}
-	if len(trimmed) > 4096 {
-		return errors.New("python code exceeds 4 KiB limit")
-	}
-	if rePyForbiddenTokens.MatchString(trimmed) {
-		return errors.New("blocked keyword or builtin in python_eval sandbox")
-	}
-	if rePyDunder.MatchString(trimmed) {
-		return errors.New("blocked dunder identifier in python_eval sandbox")
-	}
-	if rePyPrivAttr.MatchString(trimmed) {
-		return errors.New("blocked private attribute access in python_eval sandbox")
-	}
-	return nil
-}
-
-const pySandboxRunner = `
-import ast, math, json, sys, io, contextlib, tracemalloc
-
-MEM_LIMIT_BYTES = 64 * 1024 * 1024
-try:
-    import resource
-    if hasattr(resource, "RLIMIT_DATA"):
-        _, hard_data = resource.getrlimit(resource.RLIMIT_DATA)
-        cap_data = MEM_LIMIT_BYTES if hard_data == resource.RLIM_INFINITY else min(hard_data, MEM_LIMIT_BYTES)
-        resource.setrlimit(resource.RLIMIT_DATA, (cap_data, cap_data))
-    if hasattr(resource, "RLIMIT_AS"):
-        cur_vm = 0
-        try:
-            with open("/proc/self/statm", "r") as f:
-                cur_vm = int(f.read().split()[0]) * resource.getpagesize()
-        except Exception:
-            cur_vm = 0
-        _, hard_as = resource.getrlimit(resource.RLIMIT_AS)
-        target_as = cur_vm + MEM_LIMIT_BYTES if cur_vm > 0 else MEM_LIMIT_BYTES * 2
-        if hard_as != resource.RLIM_INFINITY:
-            target_as = min(hard_as, target_as)
-        resource.setrlimit(resource.RLIMIT_AS, (target_as, target_as))
-except Exception:
-    pass
-
-src = sys.stdin.read()
-tree = ast.parse(src, mode="exec")
-ALLOWED_NODES = (
-    ast.Module, ast.Expr, ast.Assign, ast.AugAssign, ast.AnnAssign,
-    ast.Name, ast.Load, ast.Store, ast.Constant,
-    ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare, ast.IfExp,
-    ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow,
-    ast.UAdd, ast.USub, ast.Not, ast.And, ast.Or,
-    ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn,
-    ast.List, ast.Tuple, ast.Dict, ast.Set, ast.Subscript, ast.Slice,
-    ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.comprehension,
-    ast.For, ast.If, ast.Break, ast.Continue, ast.Pass, ast.Call, ast.Attribute,
-)
-SAFE_BUILTINS = {
-    "abs": abs, "all": all, "any": any, "bin": bin, "bool": bool,
-    "dict": dict, "divmod": divmod, "enumerate": enumerate, "filter": filter,
-    "float": float, "hex": hex, "int": int, "len": len, "list": list,
-    "map": map, "max": max, "min": min, "oct": oct, "pow": pow,
-    "print": print, "range": range, "reversed": reversed, "round": round,
-    "set": set, "sorted": sorted, "str": str, "sum": sum, "tuple": tuple, "zip": zip,
-}
-SAFE_GLOBALS = {"__builtins__": SAFE_BUILTINS, "math": math, "pi": math.pi, "e": math.e}
-
-for node in ast.walk(tree):
-    if not isinstance(node, ALLOWED_NODES):
-        raise ValueError(f"Disallowed AST node: {type(node).__name__}")
-    if isinstance(node, ast.Name) and node.id.startswith("_"):
-        raise ValueError(f"Disallowed identifier: {node.id}")
-    if isinstance(node, ast.Attribute):
-        if node.attr.startswith("_"):
-            raise ValueError(f"Disallowed attribute: {node.attr}")
-        if isinstance(node.value, ast.Name) and node.value.id == "math":
-            continue
-        if node.attr not in ("append", "extend", "keys", "values", "items", "get", "split", "join", "strip", "upper", "lower", "replace"):
-            raise ValueError(f"Disallowed attribute: {node.attr}")
-
-buf = io.StringIO()
-tracemalloc.start()
-try:
-    with contextlib.redirect_stdout(buf):
-        exec(compile(tree, "<sandbox>", "exec"), SAFE_GLOBALS, SAFE_GLOBALS)
-    _, peak = tracemalloc.get_traced_memory()
-    if peak > MEM_LIMIT_BYTES:
-        raise MemoryError(f"python_eval memory limit exceeded ({peak} > {MEM_LIMIT_BYTES})")
-finally:
-    tracemalloc.stop()
-print(json.dumps({"stdout": buf.getvalue()[:4096]}, ensure_ascii=False))
-`
-
-func ToolPythonEval(ctx context.Context, pythonBin string, code string) map[string]any {
-	if err := ValidatePythonSandboxCode(code); err != nil {
-		return map[string]any{"error": err.Error()}
-	}
-	if strings.TrimSpace(pythonBin) == "" {
-		pythonBin = "python3"
-	}
-	tmpDir, err := os.MkdirTemp("", "tinkmind-py-*")
-	if err != nil {
-		return map[string]any{"error": err.Error()}
-	}
-	defer os.RemoveAll(tmpDir)
-
-	runnerPath := filepath.Join(tmpDir, "runner.py")
-	if err := os.WriteFile(runnerPath, []byte(pySandboxRunner), 0o600); err != nil {
-		return map[string]any{"error": err.Error()}
-	}
-
-	runCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(runCtx, pythonBin, "-I", "-S", runnerPath)
-	cmd.Dir = tmpDir
-	cmd.Env = []string{"PYTHONNOUSERSITE=1", "PYTHONDONTWRITEBYTECODE=1"}
-	cmd.Stdin = strings.NewReader(code)
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err = cmd.Run()
-	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-		return map[string]any{"error": "python_eval timed out (2s limit)"}
-	}
-	if err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = err.Error()
-		}
-		return map[string]any{"error": msg}
-	}
-	var parsed map[string]any
-	if uerr := json.Unmarshal(stdout.Bytes(), &parsed); uerr != nil {
-		return map[string]any{"stdout": strings.TrimSpace(stdout.String())}
-	}
-	return parsed
 }

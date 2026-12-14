@@ -34,8 +34,6 @@ type Config struct {
 	DataDir                string
 	ConsolePath            string
 	APIHost                string
-	EnablePySandbox        bool
-	PythonBin            string
 	RateLimitRPS         float64
 	RateLimitBurst       int
 	MaxBodyBytes         int64
@@ -71,8 +69,6 @@ func Load() Config {
 		DataDir:                envOrDefault("TINKMIND_DATA_DIR", "./data"),
 		ConsolePath:            NormalizeConsolePath(os.Getenv("TINKMIND_CONSOLE_PATH")),
 		APIHost:                NormalizeHost(os.Getenv("TINKMIND_API_HOST")),
-		EnablePySandbox:        envBool("TINKMIND_ENABLE_PY_SANDBOX", false),
-		PythonBin:            envOrDefault("TINKMIND_PYTHON_BIN", "python3"),
 		RateLimitRPS:         envFloat("TINKMIND_RATE_LIMIT_RPS", 20.0),
 		RateLimitBurst:       envInt("TINKMIND_RATE_LIMIT_BURST", 40),
 		MaxBodyBytes:         1 << 20, // 1 MiB

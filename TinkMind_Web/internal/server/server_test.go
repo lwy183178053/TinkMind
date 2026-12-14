@@ -28,8 +28,7 @@ func newTestRouter(t *testing.T, cfg config.Config) http.Handler {
 	}
 	staticDir := filepath.Join("..", "..", "static")
 	return NewRouter(cfg, os.DirFS(staticDir), sandbox.Options{
-		EnablePySandbox: cfg.EnablePySandbox,
-		HTTPClient:      sandbox.NewSafeHTTPClient(3 * time.Second),
+		HTTPClient: sandbox.NewSafeHTTPClient(3 * time.Second),
 	})
 }
 
@@ -98,7 +97,6 @@ func baseTestConfig() config.Config {
 			{ID: "TinkMind-1.3B", Name: "TinkMind-1.3B", ContextLength: config.DefaultContextLength, Description: "128K"},
 		},
 		EnableModelAdmin: false,
-		EnablePySandbox:  false,
 		RateLimitRPS:     100,
 		RateLimitBurst:   100,
 		MaxBodyBytes:     1 << 20,
@@ -295,11 +293,14 @@ func TestSandboxToolsAndExecuteEndpoints(t *testing.T) {
 	tReq := httptest.NewRequest(http.MethodGet, "/api/sandbox/tools", nil)
 	tRec := httptest.NewRecorder()
 	r.ServeHTTP(tRec, tReq)
-	if tRec.Code != http.StatusOK || !strings.Contains(tRec.Body.String(), "calculator") {
+	if tRec.Code != http.StatusOK || !strings.Contains(tRec.Body.String(), "web_search") || !strings.Contains(tRec.Body.String(), "get_current_time") {
 		t.Fatalf("unexpected /api/sandbox/tools response: %d %s", tRec.Code, tRec.Body.String())
 	}
+	if strings.Contains(tRec.Body.String(), "python_eval") || strings.Contains(tRec.Body.String(), "calculator") {
+		t.Fatalf("legacy python_eval/calculator must be pruned from /api/sandbox/tools: %s", tRec.Body.String())
+	}
 
-	execBody := `{"name":"calculator","arguments":{"expression":"(128*64)+sqrt(256)"}}`
+	execBody := `{"name":"get_current_time","arguments":{"timezone":"UTC"}}`
 	eReq := httptest.NewRequest(http.MethodPost, "/api/sandbox/execute", strings.NewReader(execBody))
 	eReq.Header.Set("Content-Type", "application/json")
 	eRec := httptest.NewRecorder()
@@ -315,29 +316,24 @@ func TestSandboxToolsAndExecuteEndpoints(t *testing.T) {
 		t.Fatalf("expected ok=true, got %v", out)
 	}
 	resMap := out["result"].(map[string]any)
-	if resMap["result"] != float64(8208) {
-		t.Fatalf("expected 8208, got %v", resMap["result"])
+	if resMap["timezone"] != "UTC" {
+		t.Fatalf("expected UTC timezone, got %v", resMap["timezone"])
 	}
 
-	// Regression: large finite calculator outputs (factorial(170), 2^1000, exp(700)) must return valid HTTP 200 JSON
-	for _, bigExpr := range []string{"factorial(170)", "2^1000", "exp(700)"} {
-		bPayload, _ := json.Marshal(map[string]any{
-			"name":      "calculator",
-			"arguments": map[string]any{"expression": bigExpr},
-		})
-		bReq := httptest.NewRequest(http.MethodPost, "/api/sandbox/execute", bytes.NewReader(bPayload))
-		bReq.Header.Set("Content-Type", "application/json")
-		bRec := httptest.NewRecorder()
-		r.ServeHTTP(bRec, bReq)
-		if bRec.Code != http.StatusOK {
-			t.Fatalf("POST /api/sandbox/execute (%s) status=%d body=%q", bigExpr, bRec.Code, bRec.Body.String())
+	// Legacy pruned tools must fail cleanly without panicking
+	for _, prunedName := range []string{"python_eval", "calculator"} {
+		pPayload, _ := json.Marshal(map[string]any{"name": prunedName, "arguments": map[string]any{}})
+		pReq := httptest.NewRequest(http.MethodPost, "/api/sandbox/execute", bytes.NewReader(pPayload))
+		pReq.Header.Set("Content-Type", "application/json")
+		pRec := httptest.NewRecorder()
+		r.ServeHTTP(pRec, pReq)
+		if pRec.Code != http.StatusOK {
+			t.Fatalf("POST /api/sandbox/execute (%s) status=%d", prunedName, pRec.Code)
 		}
-		var bOut map[string]any
-		if err := json.Unmarshal(bRec.Body.Bytes(), &bOut); err != nil {
-			t.Fatalf("POST /api/sandbox/execute (%s) invalid JSON %q: %v", bigExpr, bRec.Body.String(), err)
-		}
-		if bOut["ok"] != true {
-			t.Fatalf("POST /api/sandbox/execute (%s) expected ok=true, got %v", bigExpr, bOut)
+		var pOut map[string]any
+		_ = json.Unmarshal(pRec.Body.Bytes(), &pOut)
+		if pOut["ok"] != false {
+			t.Fatalf("pruned tool %s expected ok=false, got %v", prunedName, pOut)
 		}
 	}
 }

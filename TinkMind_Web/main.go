@@ -29,9 +29,7 @@ func main() {
 	}
 
 	sandboxOpts := sandbox.Options{
-		EnablePySandbox: cfg.EnablePySandbox,
-		PythonBin:       cfg.PythonBin,
-		HTTPClient:      sandbox.NewSafeHTTPClient(7 * time.Second),
+		HTTPClient: sandbox.NewSafeHTTPClient(7 * time.Second),
 	}
 
 	router := server.NewRouter(cfg, staticSub, sandboxOpts)
@@ -44,8 +42,8 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("TinkMind_Web listening on http://%s (model=%s, model_admin=%v, py_sandbox=%v)",
-			cfg.ListenAddr, cfg.ModelName, cfg.EnableModelAdmin, cfg.EnablePySandbox)
+		log.Printf("TinkMind_Web listening on http://%s (model=%s, model_admin=%v)",
+			cfg.ListenAddr, cfg.ModelName, cfg.EnableModelAdmin)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server error: %v", err)
 		}

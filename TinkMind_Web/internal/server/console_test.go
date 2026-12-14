@@ -487,8 +487,11 @@ func TestHiddenConsoleAuthNodesAndProviders(t *testing.T) {
 	}
 
 	toolsResp, toolsRaw := doAuthed(http.MethodGet, "/api/tools", "")
-	if toolsResp.StatusCode != http.StatusOK || !strings.Contains(string(toolsRaw), `"web_search"`) || !strings.Contains(string(toolsRaw), `"python_eval"`) {
+	if toolsResp.StatusCode != http.StatusOK || !strings.Contains(string(toolsRaw), `"web_search"`) || !strings.Contains(string(toolsRaw), `"get_current_time"`) {
 		t.Fatalf("console /api/tools got %d %s", toolsResp.StatusCode, string(toolsRaw))
+	}
+	if strings.Contains(string(toolsRaw), `"python_eval"`) || strings.Contains(string(toolsRaw), `"calculator"`) {
+		t.Fatalf("console /api/tools must not expose legacy python_eval or calculator: %s", string(toolsRaw))
 	}
 	var toolsObj struct {
 		Tools []struct {
@@ -497,45 +500,13 @@ func TestHiddenConsoleAuthNodesAndProviders(t *testing.T) {
 		} `json:"tools"`
 		MaxRounds int `json:"max_rounds"`
 	}
-	if err := json.Unmarshal(toolsRaw, &toolsObj); err != nil || toolsObj.MaxRounds <= 0 {
-		t.Fatalf("console /api/tools invalid JSON or max_rounds: err=%v raw=%s", err, string(toolsRaw))
+	if err := json.Unmarshal(toolsRaw, &toolsObj); err != nil || toolsObj.MaxRounds <= 0 || len(toolsObj.Tools) != 2 {
+		t.Fatalf("console /api/tools invalid JSON, max_rounds, or tool count: err=%v raw=%s", err, string(toolsRaw))
 	}
 	for _, tm := range toolsObj.Tools {
-		if tm.Name == "python_eval" && tm.Enabled {
-			t.Fatalf("expected python_eval disabled by default in console /api/tools, got %+v", tm)
+		if !tm.Enabled {
+			t.Fatalf("expected all remaining server tools enabled, got %+v", tm)
 		}
-	}
-
-	// Verify EnablePySandbox=true reflects enabled=true for python_eval on console /api/tools
-	pyCfg := baseTestConfig()
-	pyCfg.ConsolePath = cfg.ConsolePath
-	pyCfg.AdminToken = cfg.AdminToken
-	pyCfg.EnablePySandbox = true
-	pyRouter := newTestRouter(t, pyCfg)
-	pyReq := httptest.NewRequest(http.MethodGet, pyCfg.ConsolePath+"/api/tools", nil)
-	pyReq.Header.Set("X-Admin-Token", pyCfg.AdminToken)
-	pyRec := httptest.NewRecorder()
-	pyRouter.ServeHTTP(pyRec, pyReq)
-	if pyRec.Code != http.StatusOK {
-		t.Fatalf("py-enabled console /api/tools got %d %s", pyRec.Code, pyRec.Body.String())
-	}
-	var pyToolsObj struct {
-		Tools []struct {
-			Name    string `json:"name"`
-			Enabled bool   `json:"enabled"`
-		} `json:"tools"`
-	}
-	if err := json.Unmarshal(pyRec.Body.Bytes(), &pyToolsObj); err != nil {
-		t.Fatalf("py-enabled /api/tools JSON err=%v", err)
-	}
-	pyEnabledSeen := false
-	for _, tm := range pyToolsObj.Tools {
-		if tm.Name == "python_eval" && tm.Enabled {
-			pyEnabledSeen = true
-		}
-	}
-	if !pyEnabledSeen {
-		t.Fatalf("expected python_eval enabled=true when EnablePySandbox=true, got %+v", pyToolsObj.Tools)
 	}
 
 	// Connect worker & inspect via <ConsolePath>/api/nodes

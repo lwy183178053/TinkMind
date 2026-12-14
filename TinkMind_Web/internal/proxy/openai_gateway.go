@@ -374,7 +374,7 @@ func (s *Service) partitionResponsesTools(rawTools []any, rawToolChoice any) ([]
 	serverWebSearchActive := false
 	if wantsWebSearch && !clientToolNames["web_search"] {
 		serverWebSearchActive = true
-		for _, sch := range sandbox.BuiltinSchemas(s.cfg.EnablePySandbox) {
+		for _, sch := range sandbox.BuiltinSchemas() {
 			if sch.Name == "web_search" {
 				if !seenNames["web_search"] {
 					seenNames["web_search"] = true

@@ -22,10 +22,10 @@
   const TURN_NAV_GROUP_SIZE = 20;
   const WEEKDAYS_ZH = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
-  const MAX_CALC_EXPR_LEN = 256;
-  const MAX_CALC_AST_DEPTH = 64;
-  const MAX_CALC_EXPONENT = 1000;
-  const MAX_FACTORIAL_ARG = 170;
+  const SANDBOX_TIMEOUT_MS = 3000;
+  const SANDBOX_MAX_CODE_LEN = 16384;
+  const SANDBOX_MAX_STDOUT_CHARS = 8192;
+  const SANDBOX_MAX_RESULT_CHARS = 16384;
 
   const EFFORT_STOPS = [
     { key: "low", label: "Low" },
@@ -40,11 +40,10 @@
   const TOOL_LABELS = {
     web_search: "联网搜索",
     get_current_time: "当前时间",
-    calculator: "科学计算",
-    python_eval: "Python 沙箱",
+    code_sandbox: "代码沙箱",
   };
 
-  const LOCAL_CLIENT_TOOL_NAMES = new Set(["get_current_time", "calculator"]);
+  const LOCAL_CLIENT_TOOL_NAMES = new Set(["get_current_time", "code_sandbox"]);
 
   const CLIENT_TOOL_DEFINITIONS = [
     {
@@ -64,17 +63,19 @@
     },
     {
       type: "function",
-      name: "calculator",
-      description: "在浏览器本地安全执行精确数学与科学计算（支持四则、幂次、sqrt/sin/cos/log/factorial 等）。",
+      name: "code_sandbox",
+      description:
+        "在浏览器本地隔离沙箱中执行纯 JavaScript 计算与文本处理代码（无网络、无 DOM、3 秒超时）。适用于精确数学/科学计算、字符/字数/词频统计、正则提取、JSON/表格处理与算法验证。支持直接写表达式、return 返回结果或 console.log() 打印。",
       parameters: {
         type: "object",
         properties: {
-          expression: {
+          code: {
             type: "string",
-            description: "数学表达式，如 (128*64)+sqrt(256)",
+            description:
+              "要执行的纯 JavaScript 代码（可用 Math/BigInt/RegExp/JSON/Array/Map/Set 等，用 return 返回结果或 console.log 打印）",
           },
         },
-        required: ["expression"],
+        required: ["code"],
       },
     },
   ];
@@ -88,11 +89,11 @@
       scope: "浏览器本地执行",
     },
     {
-      name: "calculator",
-      label: "科学计算",
-      description: "浏览器本地纯 JS 数学解析器计算（零 eval）",
+      name: "code_sandbox",
+      label: "代码沙箱",
+      description: "浏览器本地隔离 iframe + Web Worker 执行受限 JS（零网络/无同源权限/3 秒超时强杀）",
       enabled: true,
-      scope: "浏览器本地执行",
+      scope: "浏览器本地隔离执行",
     },
   ];
 
@@ -1082,347 +1083,270 @@
     };
   }
 
-  function normalizeMathExpr(expr) {
-    return String(expr || "")
-      .replace(/×/g, "*")
-      .replace(/÷/g, "/")
-      .replace(/（/g, "(")
-      .replace(/）/g, ")")
-      .replace(/−/g, "-")
-      .replace(/，/g, ",")
-      .replace(/π/g, "pi")
-      .trim();
+  function buildSandboxWorkerSource(code) {
+    return [
+      '"use strict";',
+      "const __send = self.postMessage.bind(self);",
+      "const __maxOut = " + SANDBOX_MAX_STDOUT_CHARS + ";",
+      "const __maxRes = " + SANDBOX_MAX_RESULT_CHARS + ";",
+      "let __stdout = '';",
+      "let __stdoutTrunc = false;",
+      "const __safeVal = (val, depth, seen) => {",
+      "  if (val === null || val === undefined) return val;",
+      "  const t = typeof val;",
+      "  if (t === 'boolean' || t === 'string') return val;",
+      "  if (t === 'bigint') return val.toString();",
+      "  if (t === 'number') return Number.isFinite(val) ? val : String(val);",
+      "  if (t === 'symbol' || t === 'function') return String(val);",
+      "  if (val instanceof Date) return Number.isNaN(val.getTime()) ? 'Invalid Date' : val.toISOString();",
+      "  if (val instanceof RegExp) return val.toString();",
+      "  if (val instanceof Error) return { name: val.name, message: val.message };",
+      "  if (depth >= 6) return '[MaxDepth]';",
+      "  if (!seen) seen = new Set();",
+      "  if (seen.has(val)) return '[Circular]';",
+      "  seen.add(val);",
+      "  try {",
+      "    if (val instanceof Set) {",
+      "      const arr = [];",
+      "      let idx = 0;",
+      "      for (const item of val) { if (idx++ >= 200) { arr.push('...(共 ' + val.size + ' 项)'); break; } arr.push(__safeVal(item, depth + 1, seen)); }",
+      "      return arr;",
+      "    }",
+      "    if (val instanceof Map) {",
+      "      const obj = {};",
+      "      let idx = 0;",
+      "      for (const [k, v] of val) { if (idx++ >= 100) { obj['...'] = '共 ' + val.size + ' 项'; break; } obj[String(k)] = __safeVal(v, depth + 1, seen); }",
+      "      return obj;",
+      "    }",
+      "    if (Array.isArray(val) || ArrayBuffer.isView(val)) {",
+      "      const len = val.length;",
+      "      const lim = Math.min(len, 200);",
+      "      const arr = new Array(lim);",
+      "      for (let i = 0; i < lim; i++) arr[i] = __safeVal(val[i], depth + 1, seen);",
+      "      if (len > 200) arr.push('...(共 ' + len + ' 项)');",
+      "      return arr;",
+      "    }",
+      "    const keys = Object.keys(val);",
+      "    const lim = Math.min(keys.length, 100);",
+      "    const obj = {};",
+      "    for (let i = 0; i < lim; i++) obj[keys[i]] = __safeVal(val[keys[i]], depth + 1, seen);",
+      "    if (keys.length > 100) obj['...'] = '共 ' + keys.length + ' 项';",
+      "    return obj;",
+      "  } finally {",
+      "    seen.delete(val);",
+      "  }",
+      "};",
+      "const __fmtArg = (a) => {",
+      "  if (typeof a === 'string') return a;",
+      "  if (typeof a === 'bigint') return a.toString();",
+      "  if (a === null || a === undefined) return String(a);",
+      "  try { return JSON.stringify(__safeVal(a, 0)); } catch (_) { return String(a); }",
+      "};",
+      "const __log = (...args) => {",
+      "  if (__stdoutTrunc) return;",
+      "  const line = args.map(__fmtArg).join(' ');",
+      "  const next = (__stdout ? __stdout + '\\n' : '') + line;",
+      "  if (next.length > __maxOut) {",
+      "    __stdout = next.slice(0, __maxOut) + '\\n...(stdout 已截断)';",
+      "    __stdoutTrunc = true;",
+      "  } else {",
+      "    __stdout = next;",
+      "  }",
+      "};",
+      "const __console = Object.freeze({ log: __log, info: __log, warn: __log, error: __log });",
+      "const __blocked = ['fetch','XMLHttpRequest','WebSocket','EventSource','importScripts','BroadcastChannel','MessageChannel','indexedDB','caches','Worker','SharedWorker','postMessage','close','navigator','location','origin','FileReaderSync'];",
+      "for (const k of __blocked) {",
+      "  try { Object.defineProperty(self, k, { value: undefined, writable: false, configurable: false }); } catch (_) { try { self[k] = undefined; } catch (__) {} }",
+      "}",
+      "const __finalize = (ok, val, errMsg) => {",
+      "  try {",
+      "    if (!ok) { __send({ ok: false, error: errMsg || '执行错误', stdout: __stdout }); return; }",
+      "    const hasResult = val !== undefined;",
+      "    let safeRes = null;",
+      "    if (hasResult) {",
+      "      safeRes = __safeVal(val, 0);",
+      "      try {",
+      "        const encoded = JSON.stringify(safeRes);",
+      "        if (encoded && encoded.length > __maxRes) {",
+      "          safeRes = encoded.slice(0, __maxRes) + '...(结果已截断)';",
+      "        }",
+      "      } catch (_) {",
+      "        safeRes = String(val).slice(0, __maxRes);",
+      "      }",
+      "    }",
+      "    __send({ ok: true, hasResult, result: safeRes, stdout: __stdout });",
+      "  } catch (serErr) {",
+      "    __send({ ok: false, error: (serErr && serErr.message) ? serErr.message : String(serErr), stdout: __stdout });",
+      "  }",
+      "};",
+      "const __code = " + JSON.stringify(code) + ";",
+      "try {",
+      "  const __params = ['console','self','globalThis','window','postMessage','importScripts','fetch','XMLHttpRequest','WebSocket','EventSource'];",
+      "  let __fn;",
+      "  try { __fn = new Function(...__params, '\"use strict\"; return (\\n' + __code + '\\n);'); }",
+      "  catch (_) { __fn = new Function(...__params, '\"use strict\";\\n' + __code); }",
+      "  const __out = __fn(__console);",
+      "  if (__out && typeof __out.then === 'function') {",
+      "    Promise.resolve(__out).then(",
+      "      (v) => __finalize(true, v, ''),",
+      "      (e) => __finalize(false, undefined, (e && e.message) ? e.message : String(e))",
+      "    );",
+      "  } else {",
+      "    __finalize(true, __out, '');",
+      "  }",
+      "} catch (e) {",
+      "  __finalize(false, undefined, (e && e.message) ? e.message : String(e));",
+      "}",
+    ].join("\n");
   }
 
-  function tokenizeMath(s) {
-    const tokens = [];
-    let i = 0;
-    const n = s.length;
-    while (i < n) {
-      const c = s[i];
-      if (/\s/.test(c)) {
-        i++;
-        continue;
-      }
-      if ((c >= "0" && c <= "9") || c === ".") {
-        const start = i;
-        let hasDot = false;
-        while (i < n && ((s[i] >= "0" && s[i] <= "9") || s[i] === ".")) {
-          if (s[i] === ".") {
-            if (hasDot) throw new Error("invalid numeric literal");
-            hasDot = true;
-          }
-          i++;
-        }
-        if (i < n && (s[i] === "e" || s[i] === "E")) {
-          const expPos = i;
-          i++;
-          if (i < n && (s[i] === "+" || s[i] === "-")) i++;
-          const digitStart = i;
-          while (i < n && s[i] >= "0" && s[i] <= "9") i++;
-          if (i === digitStart) i = expPos;
-        }
-        const rawNum = s.slice(start, i);
-        const val = Number(rawNum);
-        if (!Number.isFinite(val)) throw new Error("invalid number: " + rawNum);
-        tokens.push({ kind: "num", num: val, text: rawNum });
-        continue;
-      }
-      if ((c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c === "_") {
-        const start = i;
-        while (
-          i < n &&
-          ((s[i] >= "a" && s[i] <= "z") ||
-            (s[i] >= "A" && s[i] <= "Z") ||
-            (s[i] >= "0" && s[i] <= "9") ||
-            s[i] === "_")
-        ) {
-          i++;
-        }
-        tokens.push({ kind: "ident", text: s.slice(start, i).toLowerCase() });
-        continue;
-      }
-      if (c === "+") {
-        tokens.push({ kind: "+", text: "+" });
-        i++;
-      } else if (c === "-") {
-        tokens.push({ kind: "-", text: "-" });
-        i++;
-      } else if (c === "*") {
-        if (i + 1 < n && s[i + 1] === "*") {
-          tokens.push({ kind: "pow", text: "**" });
-          i += 2;
-        } else {
-          tokens.push({ kind: "*", text: "*" });
-          i++;
-        }
-      } else if (c === "/") {
-        if (i + 1 < n && s[i + 1] === "/") {
-          tokens.push({ kind: "//", text: "//" });
-          i += 2;
-        } else {
-          tokens.push({ kind: "/", text: "/" });
-          i++;
-        }
-      } else if (c === "%") {
-        tokens.push({ kind: "%", text: "%" });
-        i++;
-      } else if (c === "^") {
-        tokens.push({ kind: "pow", text: "^" });
-        i++;
-      } else if (c === "(") {
-        tokens.push({ kind: "(", text: "(" });
-        i++;
-      } else if (c === ")") {
-        tokens.push({ kind: ")", text: ")" });
-        i++;
-      } else if (c === ",") {
-        tokens.push({ kind: ",", text: "," });
-        i++;
-      } else {
-        throw new Error("disallowed character in expression: " + c);
-      }
-    }
-    tokens.push({ kind: "eof", text: "" });
-    return tokens;
+  function buildSandboxIframeHtml(runId, workerSrc, timeoutMs) {
+    const closeScript = "<" + "/script>";
+    return (
+      "<!doctype html><html><head>" +
+      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\' \'unsafe-eval\' blob:; worker-src blob:; connect-src \'none\'; img-src \'none\'; media-src \'none\'; font-src \'none\'; style-src \'none\'; form-action \'none\';">' +
+      "</head><body><script>" +
+      "const runId = " + JSON.stringify(runId) + ";" +
+      "const wsrc = " + JSON.stringify(workerSrc) + ";" +
+      "const killMs = " + Math.max(100, Math.round(timeoutMs) + 80) + ";" +
+      "let w = null, url = null, done = false;" +
+      "const stopWorker = () => {" +
+      "  if (w) { try { w.terminate(); } catch (_) {} w = null; }" +
+      "  if (url) { try { URL.revokeObjectURL(url); } catch (_) {} url = null; }" +
+      "};" +
+      "const reply = (payload) => {" +
+      "  if (done) return; done = true; clearTimeout(guardTimer); stopWorker();" +
+      '  try { parent.postMessage({ runId, payload }, "*"); } catch (_) {}' +
+      "};" +
+      'window.addEventListener("message", (ev) => { if (ev.data && ev.data.type === "kill" && ev.data.runId === runId) { done = true; clearTimeout(guardTimer); stopWorker(); } });' +
+      "const guardTimer = setTimeout(() => { done = true; stopWorker(); }, killMs);" +
+      "try {" +
+      '  url = URL.createObjectURL(new Blob([wsrc], { type: "application/javascript" }));' +
+      "  w = new Worker(url);" +
+      "  w.onmessage = (e) => reply(e.data);" +
+      '  w.onerror = (e) => reply({ ok: false, error: (e && e.message) || "沙箱 Worker 执行异常" });' +
+      "} catch (err) {" +
+      '  reply({ ok: false, error: (err && err.message) ? err.message : String(err) });' +
+      "}" +
+      closeScript +
+      "</body></html>"
+    );
   }
 
-  function evalSafeMathFunc(name, args) {
-    const needOne = () => {
-      if (args.length !== 1) throw new Error(name + " expects 1 argument");
-      return args[0];
-    };
-    switch (name) {
-      case "abs":
-        return Math.abs(needOne());
-      case "sqrt": {
-        const x = needOne();
-        if (x < 0) throw new Error("sqrt of negative number");
-        return Math.sqrt(x);
-      }
-      case "floor":
-        return Math.floor(needOne());
-      case "ceil":
-        return Math.ceil(needOne());
-      case "sin":
-        return Math.sin(needOne());
-      case "cos":
-        return Math.cos(needOne());
-      case "tan":
-        return Math.tan(needOne());
-      case "asin":
-        return Math.asin(needOne());
-      case "acos":
-        return Math.acos(needOne());
-      case "atan":
-        return Math.atan(needOne());
-      case "log":
-        if (args.length === 1) {
-          if (args[0] <= 0) throw new Error("log domain error");
-          return Math.log(args[0]);
-        }
-        if (args.length === 2) {
-          if (args[0] <= 0 || args[1] <= 0 || args[1] === 1) throw new Error("log base domain error");
-          return Math.log(args[0]) / Math.log(args[1]);
-        }
-        throw new Error("log expects 1 or 2 arguments");
-      case "log10": {
-        const x = needOne();
-        if (x <= 0) throw new Error("log10 domain error");
-        return Math.log10(x);
-      }
-      case "log2": {
-        const x = needOne();
-        if (x <= 0) throw new Error("log2 domain error");
-        return Math.log2(x);
-      }
-      case "exp": {
-        const x = needOne();
-        if (Math.abs(x) > 709) throw new Error("exp argument overflow");
-        return Math.exp(x);
-      }
-      case "round":
-        if (args.length === 1) return Math.round(args[0]);
-        if (args.length === 2) {
-          const digits = Math.trunc(args[1]);
-          if (digits < -10 || digits > 12) throw new Error("round digits out of range");
-          const scale = Math.pow(10, digits);
-          return Math.round(args[0] * scale) / scale;
-        }
-        throw new Error("round expects 1 or 2 arguments");
-      case "min":
-        if (args.length === 0) throw new Error("min expects at least 1 argument");
-        return args.reduce((acc, v) => (v < acc ? v : acc), args[0]);
-      case "max":
-        if (args.length === 0) throw new Error("max expects at least 1 argument");
-        return args.reduce((acc, v) => (v > acc ? v : acc), args[0]);
-      case "pow":
-        if (args.length !== 2) throw new Error("pow expects 2 arguments");
-        if (Math.abs(args[1]) > MAX_CALC_EXPONENT) throw new Error("exponent too large (max |exp| <= 1000)");
-        return Math.pow(args[0], args[1]);
-      case "factorial": {
-        const x = needOne();
-        if (x < 0 || x > MAX_FACTORIAL_ARG || Math.floor(x) !== x) {
-          throw new Error("factorial requires integer in 0..170");
-        }
-        let res = 1;
-        for (let k = 2; k <= x; k++) res *= k;
-        return res;
-      }
-      default:
-        throw new Error("unsupported function: " + name);
+  function execLocalCodeSandbox(args, opts) {
+    const raw = args && (args.code != null ? args.code : (args.script != null ? args.script : args.expression));
+    const code = String(raw == null ? "" : raw).trim();
+    if (!code) {
+      return Promise.resolve({ error: "code 不能为空" });
     }
-  }
-
-  function execLocalCalculator(args) {
-    const raw = args && (args.expression != null ? args.expression : args.expr);
-    const expr = String(raw == null ? "" : raw).trim();
-    if (!expr || expr.length > MAX_CALC_EXPR_LEN) {
-      return { expression: expr, error: "表达式为空或过长（上限 256 字符）" };
+    if (code.length > SANDBOX_MAX_CODE_LEN) {
+      return Promise.resolve({ error: "代码过长（上限 " + SANDBOX_MAX_CODE_LEN + " 字符）" });
+    }
+    const o = opts || {};
+    const timeoutMs =
+      typeof o.timeoutMs === "number" && Number.isFinite(o.timeoutMs) && o.timeoutMs >= 50
+        ? Math.min(10000, Math.round(o.timeoutMs))
+        : SANDBOX_TIMEOUT_MS;
+    const signal = o.signal || null;
+    if (signal && signal.aborted) {
+      return Promise.resolve({ error: "已停止执行" });
     }
 
-    try {
-      const norm = normalizeMathExpr(expr);
-      const tokens = tokenizeMath(norm);
-      let pos = 0;
-      let depth = 0;
+    const canRunIframe =
+      typeof document !== "undefined" &&
+      document &&
+      document.body &&
+      typeof document.createElement === "function" &&
+      typeof window !== "undefined" &&
+      typeof window.addEventListener === "function" &&
+      typeof window.removeEventListener === "function";
+    if (!canRunIframe) {
+      return Promise.resolve({ error: "当前环境不支持浏览器隔离代码沙箱" });
+    }
 
-      const peek = () => (pos < tokens.length ? tokens[pos] : { kind: "eof", text: "" });
-      const next = () => {
-        const tok = peek();
-        if (pos < tokens.length) pos++;
-        return tok;
-      };
-      const withDepth = (fn) => {
-        depth++;
-        if (depth > MAX_CALC_AST_DEPTH) throw new Error("expression nesting too deep");
-        try {
-          return fn();
-        } finally {
-          depth--;
+    return new Promise((resolve) => {
+      const runId = "sb_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 10);
+      const iframe = document.createElement("iframe");
+      iframe.setAttribute("sandbox", "allow-scripts");
+      iframe.setAttribute("aria-hidden", "true");
+      if (iframe.style) {
+        iframe.style.display = "none";
+        iframe.style.width = "0";
+        iframe.style.height = "0";
+        iframe.style.border = "0";
+      }
+
+      let settled = false;
+      let timer = null;
+
+      const teardown = (sendKill) => {
+        window.removeEventListener("message", onMessage);
+        if (signal && typeof signal.removeEventListener === "function") {
+          signal.removeEventListener("abort", onAbort);
+        }
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (sendKill && iframe.contentWindow && typeof iframe.contentWindow.postMessage === "function") {
+          try {
+            iframe.contentWindow.postMessage({ type: "kill", runId }, "*");
+          } catch (_) {}
+        }
+        if (iframe.parentNode && typeof iframe.parentNode.removeChild === "function") {
+          iframe.parentNode.removeChild(iframe);
+        } else if (typeof iframe.remove === "function") {
+          iframe.remove();
         }
       };
 
-      const parseExpr = () =>
-        withDepth(() => {
-          let left = parseTerm();
-          while (peek().kind === "+" || peek().kind === "-") {
-            const op = next().kind;
-            const right = parseTerm();
-            left = op === "+" ? left + right : left - right;
-          }
-          return left;
-        });
+      const finish = (out, sendKill) => {
+        if (settled) return;
+        settled = true;
+        teardown(Boolean(sendKill));
+        resolve(out);
+      };
 
-      const parseTerm = () =>
-        withDepth(() => {
-          let left = parseUnary();
-          while (peek().kind === "*" || peek().kind === "/" || peek().kind === "//" || peek().kind === "%") {
-            const op = next().kind;
-            const right = parseUnary();
-            if (op === "*") {
-              left *= right;
-            } else if (op === "/") {
-              if (right === 0) throw new Error("division by zero");
-              left /= right;
-            } else if (op === "//") {
-              if (right === 0) throw new Error("division by zero");
-              left = Math.floor(left / right);
-            } else {
-              if (right === 0) throw new Error("modulo by zero");
-              left %= right;
-            }
-          }
-          return left;
-        });
+      const onAbort = () => {
+        finish({ error: "已停止执行" }, true);
+      };
 
-      const parseUnary = () =>
-        withDepth(() => {
-          const k = peek().kind;
-          if (k === "+") {
-            next();
-            return parseUnary();
-          }
-          if (k === "-") {
-            next();
-            return -parseUnary();
-          }
-          return parsePower();
-        });
-
-      const parsePower = () =>
-        withDepth(() => {
-          const base = parsePrimary();
-          if (peek().kind === "pow") {
-            next();
-            const exp = parseUnary();
-            if (Math.abs(exp) > MAX_CALC_EXPONENT) {
-              throw new Error("exponent too large (max |exp| <= 1000)");
-            }
-            return Math.pow(base, exp);
-          }
-          return base;
-        });
-
-      const parsePrimary = () =>
-        withDepth(() => {
-          const tok = next();
-          if (tok.kind === "num") return tok.num;
-          if (tok.kind === "(") {
-            const v = parseExpr();
-            if (next().kind !== ")") throw new Error("missing closing parenthesis");
-            return v;
-          }
-          if (tok.kind === "ident") {
-            if (peek().kind === "(") {
-              next();
-              const fnArgs = [];
-              if (peek().kind !== ")") {
-                while (true) {
-                  fnArgs.push(parseExpr());
-                  if (peek().kind === ",") {
-                    next();
-                    continue;
-                  }
-                  break;
-                }
-              }
-              if (next().kind !== ")") throw new Error("missing closing parenthesis in function call");
-              return evalSafeMathFunc(tok.text, fnArgs);
-            }
-            if (tok.text === "pi") return Math.PI;
-            if (tok.text === "e") return Math.E;
-            if (tok.text === "tau") return 2 * Math.PI;
-            throw new Error("unknown identifier: " + tok.text);
-          }
-          throw new Error("unexpected token in expression");
-        });
-
-      let val = parseExpr();
-      if (peek().kind !== "eof") throw new Error("unexpected trailing tokens");
-      if (!Number.isFinite(val)) {
-        return { expression: expr, error: "计算结果溢出或无定义" };
-      }
-      if (Math.abs(val) < 1e15) {
-        if (Math.abs(val - Math.round(val)) < 1e-12) {
-          return { expression: expr, result: Math.round(val) };
+      const onMessage = (ev) => {
+        if (!ev || ev.source !== iframe.contentWindow) return;
+        if (!ev.data || ev.data.runId !== runId) return;
+        const p = ev.data.payload || {};
+        if (!p.ok) {
+          const errOut = { error: p.error || "代码执行失败" };
+          if (p.stdout) errOut.stdout = String(p.stdout);
+          finish(errOut, false);
+          return;
         }
-        const rounded = Math.round(val * 1e10) / 1e10;
-        if (Math.abs(rounded) < 1e15 && Math.abs(rounded - Math.round(rounded)) === 0) {
-          return { expression: expr, result: Math.round(rounded) };
+        const okOut = {};
+        if (p.hasResult) okOut.result = p.result;
+        if (p.stdout) okOut.stdout = String(p.stdout);
+        if (!p.hasResult && !p.stdout) {
+          okOut.result = null;
+          okOut.stdout = "";
+          okOut.note = "代码已执行但无输出，请使用 return 返回结果或 console.log() 打印";
         }
-        val = rounded;
+        finish(okOut, false);
+      };
+
+      window.addEventListener("message", onMessage);
+      if (signal && typeof signal.addEventListener === "function") {
+        signal.addEventListener("abort", onAbort, { once: true });
       }
-      if (!Number.isFinite(val)) {
-        return { expression: expr, error: "计算结果溢出或无定义" };
-      }
-      return { expression: expr, result: val };
-    } catch (err) {
-      return { expression: expr, error: err && err.message ? err.message : String(err) };
-    }
+      timer = setTimeout(() => {
+        finish({ error: "沙箱执行超时（上限 " + Math.round(timeoutMs / 100) / 10 + " 秒）" }, true);
+      }, timeoutMs);
+
+      const workerSrc = buildSandboxWorkerSource(code);
+      iframe.srcdoc = buildSandboxIframeHtml(runId, workerSrc, timeoutMs);
+      document.body.appendChild(iframe);
+    });
   }
 
-  function executeClientTool(name, rawArgs) {
+  async function executeClientTool(name, rawArgs, abortSignal) {
     const startMs = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
     const cleanName = String(name || "").trim();
     let normArgs = {};
@@ -1446,8 +1370,8 @@
     try {
       if (cleanName === "get_current_time") {
         out = execLocalGetCurrentTime(normArgs);
-      } else if (cleanName === "calculator") {
-        out = execLocalCalculator(normArgs);
+      } else if (cleanName === "code_sandbox") {
+        out = await execLocalCodeSandbox(normArgs, { signal: abortSignal });
       } else {
         out = { error: "未知本地工具: " + cleanName };
       }
@@ -4931,8 +4855,8 @@
     return items;
   }
 
-  function formatOfflineLocalToolMessage(assistantMsg, toolName, args, resultObj) {
-    const execRes = executeClientTool(toolName, args);
+  async function formatOfflineLocalToolMessage(assistantMsg, toolName, args, resultObj, abortSignal) {
+    const execRes = await executeClientTool(toolName, args, abortSignal);
     assistantMsg.trace.push({
       type: "tool",
       round: 0,
@@ -4945,8 +4869,10 @@
       duration_ms: execRes.duration_ms,
     });
     if (execRes.ok) {
-      if (toolName === "calculator") {
-        assistantMsg.content = "`" + execRes.result.expression + "` = **" + execRes.result.result + "**";
+      if (toolName === "code_sandbox") {
+        const resVal = execRes.result.result !== undefined ? JSON.stringify(execRes.result.result) : "";
+        const outTxt = execRes.result.stdout ? String(execRes.result.stdout) : "";
+        assistantMsg.content = outTxt && resVal ? outTxt + "\n\n结果：`" + resVal + "`" : (outTxt || ("结果：`" + resVal + "`"));
       } else {
         assistantMsg.content = "当前时间：**" + execRes.result.datetime + "**（" + execRes.result.timezone + " · " + execRes.result.weekday + "）";
       }
@@ -5115,13 +5041,13 @@
     return { schedule, flush, cancel };
   }
 
-  function tryOfflineSlashFallback(text, assistantMsg) {
+  async function tryOfflineSlashFallback(text, assistantMsg, abortSignal) {
     if (text.startsWith("/calc ")) {
-      formatOfflineLocalToolMessage(assistantMsg, "calculator", { expression: text.slice(6).trim() });
+      await formatOfflineLocalToolMessage(assistantMsg, "code_sandbox", { code: text.slice(6).trim() }, null, abortSignal);
       return true;
     }
     if (text === "/time" || text.startsWith("/time ")) {
-      formatOfflineLocalToolMessage(assistantMsg, "get_current_time", { timezone: text.slice(5).trim() });
+      await formatOfflineLocalToolMessage(assistantMsg, "get_current_time", { timezone: text.slice(5).trim() }, null, abortSignal);
       return true;
     }
     return false;
@@ -5220,7 +5146,7 @@
 
         if (!res.ok) {
           if (res.status === 503) {
-            if (tryOfflineSlashFallback(promptText, assistantMsg)) break;
+            if (await tryOfflineSlashFallback(promptText, assistantMsg, abortController.signal)) break;
             assistantMsg.error = true;
             assistantMsg.content = "当前暂无可用模型，请稍后重试。";
             break;
@@ -5265,8 +5191,9 @@
         });
 
         for (let c = 0; c < clientCalls.length; c++) {
+          if (abortController.signal.aborted) break;
           const fc = clientCalls[c];
-          const execRes = executeClientTool(fc.name, fc.arguments);
+          const execRes = await executeClientTool(fc.name, fc.arguments, abortController.signal);
           const traceStep = processor.findToolStep(fc.id, fc.call_id, fc.name);
           if (traceStep) {
             traceStep.source = "local";
@@ -5302,7 +5229,7 @@
       }
     } catch (err) {
       if (err && err.name !== "AbortError") {
-        if (!tryOfflineSlashFallback(promptText, assistantMsg)) {
+        if (!(await tryOfflineSlashFallback(promptText, assistantMsg, abortController.signal))) {
           assistantMsg.error = true;
           const msg = err.message || String(err);
           assistantMsg.content += (assistantMsg.content ? "\n\n" : "") + "**连接中断**：" + msg;
@@ -6071,7 +5998,9 @@
       stripThinkAndToolTags,
       getMessageCopyText,
       createResponsesTurnProcessor,
-      execLocalCalculator,
+      execLocalCodeSandbox,
+      buildSandboxWorkerSource,
+      buildSandboxIframeHtml,
       execLocalGetCurrentTime,
       executeClientTool,
       buildLocalExtractiveSummary,

@@ -185,7 +185,55 @@ class _MockUpstreamHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
-        if "PREVIEW_HTML" in last_user_text:
+        has_sb_output = False
+        sb_output_payload: Dict[str, Any] = {}
+        if isinstance(inp, list):
+            for item in inp:
+                if isinstance(item, dict) and item.get("type") == "function_call_output" and item.get("call_id") == "call_sb_sixes":
+                    has_sb_output = True
+                    try:
+                        sb_output_payload = json.loads(str(item.get("output") or "{}"))
+                    except Exception:
+                        sb_output_payload = {}
+
+        if "SANDBOX_COUNT_SIXES" in last_user_text and not has_sb_output:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+
+            def emit_fc(ev: str, payload: Dict[str, Any]) -> None:
+                frame = f"event: {ev}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+                self.wfile.write(frame)
+                self.wfile.flush()
+
+            code_str = 'const s = "666666666"; console.log("counted"); return { count: [...s].filter(c => c === "6").length, len: s.length };'
+            args_json = json.dumps({"code": code_str}, ensure_ascii=False)
+            emit_fc("response.created", {"type": "response.created", "response": {"id": f"resp_{seq}"}})
+            emit_fc("response.output_item.added", {"type": "response.output_item.added", "output_index": 0, "item": {"id": f"rs_{seq}", "type": "reasoning"}})
+            emit_fc("response.reasoning_text.delta", {"type": "response.reasoning_text.delta", "item_id": f"rs_{seq}", "delta": "用代码沙箱精确数一下 6 的个数"})
+            emit_fc("response.output_item.done", {"type": "response.output_item.done", "output_index": 0, "item": {"id": f"rs_{seq}", "type": "reasoning", "content": [{"type": "reasoning_text", "text": "用代码沙箱精确数一下 6 的个数"}]}})
+            emit_fc("response.output_item.added", {"type": "response.output_item.added", "output_index": 1, "item": {"id": f"fc_{seq}", "type": "function_call", "call_id": "call_sb_sixes", "name": "code_sandbox"}})
+            emit_fc("response.function_call_arguments.done", {"type": "response.function_call_arguments.done", "item_id": f"fc_{seq}", "output_index": 1, "arguments": args_json})
+            emit_fc("response.output_item.done", {"type": "response.output_item.done", "output_index": 1, "item": {"id": f"fc_{seq}", "type": "function_call", "call_id": "call_sb_sixes", "name": "code_sandbox", "arguments": args_json}})
+            emit_fc("response.completed", {
+                "type": "response.completed",
+                "response": {
+                    "id": f"resp_{seq}",
+                    "status": "completed",
+                    "output": [
+                        {"id": f"rs_{seq}", "type": "reasoning", "content": [{"type": "reasoning_text", "text": "用代码沙箱精确数一下 6 的个数"}]},
+                        {"id": f"fc_{seq}", "type": "function_call", "call_id": "call_sb_sixes", "name": "code_sandbox", "arguments": args_json},
+                    ],
+                    "usage": {"input_tokens": 12, "output_tokens": 10, "total_tokens": 22},
+                },
+            })
+            return
+
+        if "SANDBOX_COUNT_SIXES" in last_user_text and has_sb_output:
+            res_obj = sb_output_payload.get("result") or {}
+            reply_text = f"沙箱实测完成：一共 {res_obj.get('count')} 个 6（总长度 {res_obj.get('len')}，stdout={sb_output_payload.get('stdout')}）。"
+        elif "PREVIEW_HTML" in last_user_text:
             reply_text = (
                 f"回复 #{seq}：以下是可预览代码：\n\n"
                 "```html\n<div id=\"pv-box\">Preview OK</div>\n```"
@@ -944,6 +992,63 @@ def test_web_ui_chromium_layout_turn_nav_actions_and_themes() -> None:
                     page.click("#btn-theme-toggle")
                     page.wait_for_timeout(200)
 
+                # 9c. Real Chromium isolated browser JS sandbox (code_sandbox): functionality, isolation, timeout kill, and chat E2E
+                page.set_viewport_size({"width": 1280, "height": 840})
+                page.wait_for_timeout(120)
+                sb_checks = page.evaluate(
+                    """async () => {
+                      const h = window.__tinkmindTestHooks;
+                      localStorage.setItem("tm_sandbox_canary", "SUPER_SECRET_CANARY");
+                      document.cookie = "tm_sb_canary=COOKIE_SECRET; path=/";
+                      const c1 = await h.execLocalCodeSandbox({ code: '"666666666".length' });
+                      const c2 = await h.execLocalCodeSandbox({ code: '[..."strawberry"].filter(c => c === "r").length' });
+                      const c3 = await h.execLocalCodeSandbox({ code: 'const big = 2n ** 64n; console.log("ok", 42); return { big, calc: (128 * 64) + Math.sqrt(256) };' });
+                      const iso = await h.execLocalCodeSandbox({
+                        code: `
+                          const g = Function("return this")();
+                          return {
+                            fetchT: typeof fetch,
+                            gFetchT: typeof g.fetch,
+                            xhrT: typeof XMLHttpRequest,
+                            wsT: typeof WebSocket,
+                            docT: typeof document,
+                            winT: typeof window,
+                            lsT: typeof localStorage,
+                            postT: typeof g.postMessage,
+                            importT: typeof g.importScripts
+                          };
+                        `
+                      });
+                      const killed = await h.execLocalCodeSandbox({ code: 'while (true) {}' }, { timeoutMs: 300 });
+                      const afterKill = await h.execLocalCodeSandbox({ code: '2 + 3' });
+                      return { c1, c2, c3, iso, killed, afterKill };
+                    }"""
+                )
+                assert sb_checks["c1"].get("result") == 9, f"count 6s failed: {sb_checks['c1']}"
+                assert sb_checks["c2"].get("result") == 3, f"strawberry r count failed: {sb_checks['c2']}"
+                assert sb_checks["c3"].get("stdout") == "ok 42", f"stdout failed: {sb_checks['c3']}"
+                assert sb_checks["c3"].get("result") == {"big": "18446744073709551616", "calc": 8208}, f"bigint/math failed: {sb_checks['c3']}"
+                assert all(v == "undefined" for v in (sb_checks["iso"].get("result") or {}).values()), f"sandbox isolation leak: {sb_checks['iso']}"
+                assert "超时" in str(sb_checks["killed"].get("error") or ""), f"infinite loop not killed: {sb_checks['killed']}"
+                assert sb_checks["afterKill"].get("result") == 5, f"UI/sandbox unresponsive after kill: {sb_checks['afterKill']}"
+
+                # End-to-end chat turn invoking code_sandbox through Open Responses SSE loop
+                page.click("#btn-new-chat")
+                page.wait_for_timeout(120)
+                page.fill("#chat-input", "SANDBOX_COUNT_SIXES 666666666")
+                page.click("#btn-send")
+                page.wait_for_function(
+                    """() => {
+                      const rows = document.querySelectorAll('#chat-messages .msg-row.assistant');
+                      if (!rows.length) return false;
+                      const last = rows[rows.length - 1];
+                      const visibleTxt = last.innerText || '';
+                      const fullTxt = last.textContent || '';
+                      return visibleTxt.includes('一共 9 个 6') && fullTxt.includes('代码沙箱');
+                    }""",
+                    timeout=10000,
+                )
+
                 # 10. Admin console: default light theme on fresh context + Built-in Tools tab + error/auth edge cases
                 console_ctx = browser.new_context(viewport={"width": 1280, "height": 840})
                 console_page = console_ctx.new_page()
@@ -977,8 +1082,10 @@ def test_web_ui_chromium_layout_turn_nav_actions_and_themes() -> None:
                 console_page.wait_for_selector("#panel-tools:not(.hidden)", timeout=5000)
                 console_page.wait_for_selector("#tools-list .tool-row", timeout=5000)
                 tools_text = console_page.locator("#panel-tools").inner_text()
-                for expected_tool in ("web_search", "get_current_time", "calculator", "python_eval", "联网搜索", "当前时间", "科学计算", "未启用", "上限"):
+                for expected_tool in ("web_search", "get_current_time", "code_sandbox", "联网搜索", "当前时间", "代码沙箱", "上限"):
                     assert expected_tool in tools_text, f"console tools panel missing {expected_tool!r}: {tools_text}"
+                for forbidden_tool in ("python_eval", "calculator", "未启用"):
+                    assert forbidden_tool not in tools_text, f"console tools panel must not contain legacy {forbidden_tool!r}: {tools_text}"
 
                 # 10b. Transient 500 on /api/tools shows explicit error state and recovers on tab re-click
                 ignore_tools_fault = True
@@ -996,7 +1103,7 @@ def test_web_ui_chromium_layout_turn_nav_actions_and_themes() -> None:
                 console_page.unroute("**/api/tools")
                 console_page.click("#tab-tools")
                 console_page.wait_for_selector("#tools-list .tool-row", timeout=5000)
-                assert console_page.locator("#tools-list .tool-row").count() == 4
+                assert console_page.locator("#tools-list .tool-row").count() == 3
 
                 # 10c. Session expiry (401) on /api/tools redirects back to auth gate with clear message
                 console_page.route(

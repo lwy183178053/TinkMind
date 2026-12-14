@@ -350,8 +350,7 @@ func TestRelayOpenResponsesWebSearchAndClientTools(t *testing.T) {
 	}
 	staticDir := filepath.Join("..", "..", "static")
 	r := NewRouter(cfg, os.DirFS(staticDir), sandbox.Options{
-		EnablePySandbox: cfg.EnablePySandbox,
-		HTTPClient:      mockSearchClient,
+		HTTPClient: mockSearchClient,
 	})
 	srv := httptest.NewServer(r)
 	defer srv.Close()

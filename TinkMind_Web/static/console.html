@@ -1061,8 +1061,7 @@
       const TOOL_ICONS = {
         web_search: "⌕",
         get_current_time: "◷",
-        calculator: "∑",
-        python_eval: "λ",
+        code_sandbox: "λ",
       };
       const LOCAL_TOOL_META = [
         {
@@ -1073,11 +1072,11 @@
           scope: "浏览器本地执行",
         },
         {
-          name: "calculator",
-          label: "科学计算",
-          description: "浏览器本地纯 JS 数学解析器计算（零 eval，API 端同步支持 Go AST 沙箱）",
+          name: "code_sandbox",
+          label: "代码沙箱",
+          description: "浏览器本地隔离 iframe + Web Worker 执行受限 JS（精确计数/科学计算/文本与 JSON 处理，零网络/3 秒超时强杀）",
           enabled: true,
-          scope: "浏览器本地执行",
+          scope: "浏览器本地隔离执行",
         },
       ];
       const basePath = window.location.pathname.replace(/\/+$/, "");

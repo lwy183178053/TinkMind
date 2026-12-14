@@ -2,77 +2,14 @@ package sandbox
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
-	"math"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
 	"strings"
 	"testing"
 	"time"
 )
-
-func TestCalculatorAST(t *testing.T) {
-	cases := []struct {
-		expr    string
-		want    any
-		wantErr bool
-	}{
-		{"(128*64)+sqrt(256)", int64(8208), false},
-		{"2 ^ 10", int64(1024), false},
-		{"2 ** 3 ** 2", int64(512), false},
-		{"17 // 5 + 17 % 5", int64(5), false},
-		{"（3 × 4） ÷ 2", int64(6), false},
-		{"factorial(5)", int64(120), false},
-		{"factorial(0)", int64(1), false},
-		{"min(10, 3, 7) + max(2, 9)", int64(12), false},
-		{"pow(2, 5) - abs(-12)", int64(20), false},
-		{"round(3.14159, 2)", 3.14, false},
-		{"log10(1000) + log2(16)", int64(7), false},
-		{"sin(0) + cos(0)", int64(1), false},
-		{"", nil, true},
-		{"2 ** 1001", nil, true},
-		{"factorial(171)", nil, true},
-		{"1 / 0", nil, true},
-		{"__import__('os').system('id')", nil, true},
-		{strings.Repeat("1+", 130) + "1", nil, true},
-	}
-
-	for _, tc := range cases {
-		res := EvalCalculator(tc.expr)
-		_, hasErr := res["error"]
-		if tc.wantErr {
-			if !hasErr {
-				t.Fatalf("expr %q expected error, got %v", tc.expr, res)
-			}
-			continue
-		}
-		if hasErr {
-			t.Fatalf("expr %q unexpected error: %v", tc.expr, res["error"])
-		}
-		if res["result"] != tc.want {
-			t.Fatalf("expr %q got %v (%T), want %v (%T)", tc.expr, res["result"], res["result"], tc.want, tc.want)
-		}
-	}
-
-	// Large finite results (>= 1e15) must not overflow to +Inf and must marshal cleanly to JSON
-	for _, bigExpr := range []string{"factorial(170)", "2^1000", "exp(700)"} {
-		res := EvalCalculator(bigExpr)
-		if _, hasErr := res["error"]; hasErr {
-			t.Fatalf("expr %q unexpected error: %v", bigExpr, res["error"])
-		}
-		v, ok := res["result"].(float64)
-		if !ok || math.IsInf(v, 0) || math.IsNaN(v) {
-			t.Fatalf("expr %q expected finite float64, got %v (%T)", bigExpr, res["result"], res["result"])
-		}
-		if _, err := json.Marshal(res); err != nil {
-			t.Fatalf("expr %q JSON marshal failed: %v", bigExpr, err)
-		}
-	}
-}
 
 func TestCurrentTime(t *testing.T) {
 	res := ToolCurrentTime("")
@@ -93,31 +30,32 @@ func TestCurrentTime(t *testing.T) {
 }
 
 func TestBuiltinToolsPruned(t *testing.T) {
-	meta := BuiltinMeta(false)
+	meta := BuiltinMeta()
 	seenMeta := make(map[string]bool, len(meta))
+	pruned := map[string]bool{"json_format": true, "text_stats": true, "calculator": true, "python_eval": true}
 	for _, m := range meta {
 		seenMeta[m.Name] = m.Enabled
-		if m.Name == "json_format" || m.Name == "text_stats" {
+		if pruned[m.Name] {
 			t.Fatalf("pruned tool %q must not appear in BuiltinMeta", m.Name)
 		}
 	}
-	for _, req := range []string{"web_search", "get_current_time", "calculator"} {
+	for _, req := range []string{"web_search", "get_current_time"} {
 		if !seenMeta[req] {
 			t.Fatalf("BuiltinMeta missing enabled tool %q", req)
 		}
 	}
 
-	schemas := BuiltinSchemas(false)
-	if len(schemas) != 3 {
-		t.Fatalf("expected 3 schemas when EnablePySandbox=false, got %d (%+v)", len(schemas), schemas)
+	schemas := BuiltinSchemas()
+	if len(schemas) != 2 {
+		t.Fatalf("expected 2 server schemas (web_search, get_current_time), got %d (%+v)", len(schemas), schemas)
 	}
 	for _, s := range schemas {
-		if s.Name == "json_format" || s.Name == "text_stats" {
+		if pruned[s.Name] {
 			t.Fatalf("pruned tool %q must not appear in BuiltinSchemas", s.Name)
 		}
 	}
 
-	for _, removed := range []string{"json_format", "text_stats"} {
+	for _, removed := range []string{"json_format", "text_stats", "calculator", "python_eval"} {
 		res := ExecuteTool(context.Background(), Options{}, removed, map[string]any{"text": "hi"})
 		if res.OK {
 			t.Fatalf("removed tool %q must fail ExecuteTool", removed)
@@ -189,70 +127,6 @@ func TestSSRFControlAndRedirects(t *testing.T) {
 	pubReq, _ := http.NewRequest(http.MethodGet, "https://example.com/next", nil)
 	if rerr := SafeCheckRedirect(pubReq, []*http.Request{{}, {}, {}}); !errors.Is(rerr, ErrTooManyRedirects) {
 		t.Fatalf("expected ErrTooManyRedirects on 4th hop, got %v", rerr)
-	}
-}
-
-func TestPythonSandboxDisabledAndASTGuard(t *testing.T) {
-	res := ExecuteTool(context.Background(), Options{EnablePySandbox: false}, "python_eval", map[string]any{"code": "print(1+1)"})
-	if res.OK {
-		t.Fatalf("python_eval should fail when disabled by default")
-	}
-
-	badSnippets := []string{
-		"import os",
-		"from sys import exit",
-		"open('/etc/passwd')",
-		"eval('1+1')",
-		"exec('x=1')",
-		"x = ().__class__",
-		"x._private()",
-	}
-	for _, code := range badSnippets {
-		if err := ValidatePythonSandboxCode(code); err == nil {
-			t.Fatalf("expected ValidatePythonSandboxCode to reject %q", code)
-		}
-	}
-	if err := ValidatePythonSandboxCode("print(sum([i*i for i in range(10)]))"); err != nil {
-		t.Fatalf("safe python code rejected: %v", err)
-	}
-}
-
-func resolveTestPythonBin(t *testing.T) string {
-	t.Helper()
-	for _, cand := range []string{
-		`D:\ProgramData\anaconda3\envs\mybase\python.exe`,
-		"python3",
-		"python",
-	} {
-		if strings.Contains(cand, `\`) || strings.Contains(cand, "/") {
-			if _, err := os.Stat(cand); err == nil {
-				return cand
-			}
-			continue
-		}
-		if p, err := exec.LookPath(cand); err == nil {
-			return p
-		}
-	}
-	t.Skip("python interpreter not available on PATH")
-	return ""
-}
-
-func TestPythonSandboxMemoryLimit(t *testing.T) {
-	pyBin := resolveTestPythonBin(t)
-	opts := Options{EnablePySandbox: true, PythonBin: pyBin}
-
-	okRes := ExecuteTool(context.Background(), opts, "python_eval", map[string]any{"code": "print(1 + 2)"})
-	if !okRes.OK {
-		t.Fatalf("expected python_eval print(1 + 2) to succeed, got %v", okRes.Result)
-	}
-	if stdout, _ := okRes.Result["stdout"].(string); strings.TrimSpace(stdout) != "3" {
-		t.Fatalf("expected stdout '3', got %q", stdout)
-	}
-
-	memRes := ExecuteTool(context.Background(), opts, "python_eval", map[string]any{"code": "x = [0] * (50 * 1024 * 1024)\nprint(len(x))"})
-	if memRes.OK {
-		t.Fatalf("expected large allocation to fail 64 MiB memory limit, got %v", memRes.Result)
 	}
 }
 
