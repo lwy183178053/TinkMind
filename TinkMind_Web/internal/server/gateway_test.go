@@ -126,9 +126,10 @@ func TestRelayOpenResponsesGateway(t *testing.T) {
 	r := newTestRouter(t, cfg)
 	srv := httptest.NewServer(r)
 	defer srv.Close()
+	webClient := newTestWebClient(t, srv.URL)
 
 	// 1. Offline /v1/models fallback & /v1/responses -> 503
-	mOff, err := http.Get(srv.URL + "/v1/models")
+	mOff, err := webClient.Get(srv.URL + "/v1/models")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +140,7 @@ func TestRelayOpenResponsesGateway(t *testing.T) {
 		t.Fatalf("unexpected offline /v1/models: %d %+v", mOff.StatusCode, offModels)
 	}
 
-	c503, err := http.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"TinkMind-1.3B","input":"hi"}`))
+	c503, err := webClient.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"TinkMind-1.3B","input":"hi"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +265,7 @@ func TestRelayOpenResponsesGateway(t *testing.T) {
 	}()
 
 	// Live /v1/models
-	mLive, err := http.Get(srv.URL + "/v1/models")
+	mLive, err := webClient.Get(srv.URL + "/v1/models")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +276,7 @@ func TestRelayOpenResponsesGateway(t *testing.T) {
 	}
 
 	// Non-streaming JSON + function_call + tinkmind
-	syncResp, err := http.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"TinkMind-1.3B","input":"2+2","tools":[{"type":"function","name":"calculator","parameters":{"type":"object"}}],"stream":false}`))
+	syncResp, err := webClient.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"TinkMind-1.3B","input":"2+2","tools":[{"type":"function","name":"calculator","parameters":{"type":"object"}}],"stream":false}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +293,7 @@ func TestRelayOpenResponsesGateway(t *testing.T) {
 	}
 
 	// Streaming SSE + normalized reasoning_text.delta + usage + tinkmind
-	sseResp, err := http.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"TinkMind-1.3B","input":"hi","stream":true}`))
+	sseResp, err := webClient.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"TinkMind-1.3B","input":"hi","stream":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +316,7 @@ func TestRelayOpenResponsesGateway(t *testing.T) {
 	}
 
 	// Streaming SSE mid-stream responses_err -> response.failed
-	errResp, err := http.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"TinkMind-1.3B","input":"fail","stream":true}`))
+	errResp, err := webClient.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"TinkMind-1.3B","input":"fail","stream":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,6 +355,7 @@ func TestRelayOpenResponsesWebSearchAndClientTools(t *testing.T) {
 	})
 	srv := httptest.NewServer(r)
 	defer srv.Close()
+	webClient := newTestWebClient(t, srv.URL)
 
 	// Configure tavily via hidden console so mockSearchClient intercepts https://api.tavily.com/search
 	setReq, _ := http.NewRequest(http.MethodPost, srv.URL+cfg.ConsolePath+"/api/settings", strings.NewReader(`{"search_engine":"tavily","search_api_key":"tvly-test","search_base_url":"https://api.tavily.com/search"}`))
@@ -478,7 +480,7 @@ func TestRelayOpenResponsesWebSearchAndClientTools(t *testing.T) {
 		"reasoning":{"effort":"high"},
 		"stream":true
 	}`
-	aResp, err := http.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(reqPayload))
+	aResp, err := webClient.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(reqPayload))
 	if err != nil {
 		t.Fatal(err)
 	}

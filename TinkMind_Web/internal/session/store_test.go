@@ -73,4 +73,26 @@ func TestStoreLRUEvictionTTLAndSizeCap(t *testing.T) {
 	if store.Delete("ownerA", "s_del") {
 		t.Fatalf("expected second Delete to return false")
 	}
+
+	// ThinkElapsedMs persistence check
+	saved, err := store.Upsert("ownerA", Session{
+		ID:    "s_think",
+		Title: "ThinkDur",
+		Messages: []Message{
+			{Role: "assistant", Content: "ok", ThinkElapsedMs: 5566},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.Messages) != 1 || saved.Messages[0].ThinkElapsedMs != 5566 {
+		t.Fatalf("expected ThinkElapsedMs=5566 preserved, got %+v", saved.Messages)
+	}
+	fetched, err := store.Get("ownerA", "s_think")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fetched.Messages) != 1 || fetched.Messages[0].ThinkElapsedMs != 5566 {
+		t.Fatalf("expected fetched ThinkElapsedMs=5566, got %+v", fetched.Messages)
+	}
 }

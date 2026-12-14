@@ -1,11 +1,15 @@
 package server
 
 import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"path"
 	"strings"
@@ -13,6 +17,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"tinkmind_web/internal/apikeys"
 	"tinkmind_web/internal/config"
 	"tinkmind_web/internal/providers"
 	"tinkmind_web/internal/proxy"
@@ -35,6 +40,43 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 	store := session.NewStore(cfg.SessionMaxCount, cfg.SessionTTL, cfg.SessionMaxBytes)
 	relayHub := relay.NewHub(cfg.WorkerToken, cfg.WorkerHeartbeatTimeout)
 	providerStore, _ := providers.NewStore(cfg.DataDir)
+	apiKeyStore, apiKeyErr := apikeys.NewStore(cfg.DataDir)
+	if apiKeyErr != nil {
+		log.Printf("failed to initialize api key store: %v", apiKeyErr)
+		apiKeyStore = nil
+	}
+
+	var sessionSecret []byte
+	if cfg.AdminToken != "" {
+		sum := sha256.Sum256([]byte("tinkmind-sid-v1:" + cfg.AdminToken))
+		sessionSecret = sum[:]
+	} else {
+		sessionSecret = make([]byte, 32)
+		if _, err := rand.Read(sessionSecret); err != nil {
+			sum := sha256.Sum256([]byte("tinkmind-sid-ephemeral:" + session.NewAnonymousID()))
+			sessionSecret = sum[:]
+		}
+	}
+	sessionTTL := cfg.SessionTTL
+	if sessionTTL <= 0 {
+		sessionTTL = 24 * time.Hour
+	}
+
+	isSecureRequest := func(c *gin.Context) bool {
+		return c.Request.TLS != nil || strings.EqualFold(firstCommaToken(c.GetHeader("X-Forwarded-Proto")), "https")
+	}
+	issueWebSessionCookie := func(c *gin.Context, ownerID string) {
+		signed := SignWebSessionCookie(ownerID, sessionSecret, sessionTTL, time.Now())
+		http.SetCookie(c.Writer, &http.Cookie{
+			Name:     WebSessionCookieName,
+			Value:    signed,
+			Path:     "/",
+			MaxAge:   int(sessionTTL.Seconds()),
+			HttpOnly: true,
+			Secure:   isSecureRequest(c),
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
 	if sandboxOpts.SearchConfigFn == nil && providerStore != nil {
 		sandboxOpts.SearchConfigFn = func() sandbox.SearchConfig {
 			st := providerStore.GetSettings()
@@ -49,7 +91,12 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 	rl := NewRateLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst)
 
 	// ==================== Outbound Worker WebSocket Relay ====================
+	apiHost := config.NormalizeHost(cfg.APIHost)
 	r.GET("/ws/worker", func(c *gin.Context) {
+		if apiHost != "" && !isDedicatedAPIHost(c, apiHost) {
+			abortAPIHostRequired(c, apiHost)
+			return
+		}
 		relayHub.HandleWorkerWS(c.Writer, c.Request)
 	})
 
@@ -74,6 +121,11 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 	}
 
 	r.GET("/", func(c *gin.Context) {
+		if ck, err := c.Cookie(WebSessionCookieName); err != nil {
+			issueWebSessionCookie(c, session.NewAnonymousID())
+		} else if _, ok := VerifyWebSessionCookie(ck, sessionSecret, time.Now()); !ok {
+			issueWebSessionCookie(c, session.NewAnonymousID())
+		}
 		serveEmbedded(c, "index.html", "text/html; charset=utf-8", true)
 	})
 	r.GET("/styles.css", func(c *gin.Context) {
@@ -148,11 +200,17 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 	})
 
 	// ==================== API & Sandbox Routes ====================
+	consolePath := config.NormalizeConsolePath(cfg.ConsolePath)
+	safeAPILogger := SafeAPILoggerMiddleware(consolePath)
+
 	api := r.Group("/")
 	api.Use(rl.Middleware())
 	api.Use(MaxBodyMiddleware(cfg.MaxBodyBytes))
 
-	api.GET("/api/health", func(c *gin.Context) {
+	publicAPI := api.Group("/")
+	publicAPI.Use(safeAPILogger)
+
+	publicAPI.GET("/api/health", func(c *gin.Context) {
 		h := proxySvc.CheckHealth(c.Request.Context())
 		c.JSON(http.StatusOK, h)
 	})
@@ -164,10 +222,10 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 			"max_rounds": proxySvc.ResolveMaxToolRounds(),
 		})
 	}
-	api.GET("/api/tools", toolsPayload)
-	api.GET("/api/sandbox/tools", toolsPayload)
+	publicAPI.GET("/api/tools", toolsPayload)
+	publicAPI.GET("/api/sandbox/tools", toolsPayload)
 
-	api.POST("/api/sandbox/execute", func(c *gin.Context) {
+	publicAPI.POST("/api/sandbox/execute", func(c *gin.Context) {
 		raw, err := readBoundedBody(c)
 		if err != nil {
 			handleBodyReadErr(c, err)
@@ -184,26 +242,28 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 
 	// ==================== Anonymous Short-Term Sessions ====================
 	resolveOwner := func(c *gin.Context, createIfMissing bool) string {
-		owner := strings.TrimSpace(c.GetHeader("X-TinkMind-Session"))
-		if owner == "" {
-			if ck, err := c.Cookie("tinkmind_sid"); err == nil {
-				owner = strings.TrimSpace(ck)
+		if hdrOwner := strings.TrimSpace(c.GetHeader("X-TinkMind-Session")); hdrOwner != "" {
+			return hdrOwner
+		}
+		if ck, err := c.Cookie(WebSessionCookieName); err == nil {
+			if owner, ok := VerifyWebSessionCookie(ck, sessionSecret, time.Now()); ok {
+				return owner
 			}
 		}
-		if owner == "" && createIfMissing {
-			owner = session.NewAnonymousID()
-			c.SetSameSite(http.SameSiteLaxMode)
-			c.SetCookie("tinkmind_sid", owner, int(cfg.SessionTTL.Seconds()), "/", "", false, true)
+		if createIfMissing {
+			owner := session.NewAnonymousID()
+			issueWebSessionCookie(c, owner)
+			return owner
 		}
-		return owner
+		return ""
 	}
 
-	api.GET("/api/sessions", func(c *gin.Context) {
+	publicAPI.GET("/api/sessions", func(c *gin.Context) {
 		owner := resolveOwner(c, true)
 		c.JSON(http.StatusOK, gin.H{"sessions": store.List(owner)})
 	})
 
-	api.POST("/api/sessions", func(c *gin.Context) {
+	publicAPI.POST("/api/sessions", func(c *gin.Context) {
 		owner := resolveOwner(c, true)
 		raw, err := readBoundedBody(c)
 		if err != nil {
@@ -227,7 +287,7 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 		c.JSON(http.StatusOK, gin.H{"session": saved})
 	})
 
-	api.GET("/api/sessions/:id", func(c *gin.Context) {
+	publicAPI.GET("/api/sessions/:id", func(c *gin.Context) {
 		owner := resolveOwner(c, false)
 		sess, err := store.Get(owner, c.Param("id"))
 		if err != nil {
@@ -237,7 +297,7 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 		c.JSON(http.StatusOK, gin.H{"session": sess})
 	})
 
-	api.DELETE("/api/sessions/:id", func(c *gin.Context) {
+	publicAPI.DELETE("/api/sessions/:id", func(c *gin.Context) {
 		owner := resolveOwner(c, false)
 		deleted := store.Delete(owner, c.Param("id"))
 		c.JSON(http.StatusOK, gin.H{"deleted": deleted})
@@ -257,26 +317,51 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 		proxySvc.ForwardHTTP(c.Writer, c.Request, raw)
 	}
 
-	api.GET("/api/system/vram", proxyHandler)
-	api.POST("/api/infer/context", proxyHandler)
-	api.POST("/api/infer/generate", proxyHandler)
-	api.POST("/api/infer/generate/stream", proxyHandler)
+	publicAPI.GET("/api/system/vram", proxyHandler)
+	publicAPI.POST("/api/infer/context", proxyHandler)
+	publicAPI.POST("/api/infer/generate", proxyHandler)
+	publicAPI.POST("/api/infer/generate/stream", proxyHandler)
 
 	// Sole unified chat/inference/agent protocol: Open Responses
-	api.GET("/v1/models", func(c *gin.Context) {
+	openAI := api.Group("/")
+	openAI.Use(safeAPILogger)
+	openAI.Use(OpenAICORSMiddleware(apiHost))
+	optionsNoContent := func(c *gin.Context) {
+		c.Status(http.StatusNoContent)
+	}
+	openAI.OPTIONS("/v1/models", optionsNoContent)
+	openAI.OPTIONS("/models", optionsNoContent)
+	openAI.OPTIONS("/v1/models/:model", optionsNoContent)
+	openAI.OPTIONS("/models/:model", optionsNoContent)
+	openAI.OPTIONS("/v1/responses", optionsNoContent)
+	openAI.OPTIONS("/responses", optionsNoContent)
+
+	openAIAuthed := openAI.Group("/")
+	openAIAuthed.Use(OpenAIKeyAuthMiddleware(apiKeyStore, sessionSecret, apiHost))
+
+	modelsHandler := func(c *gin.Context) {
 		proxySvc.HandleOpenAIModels(c.Writer, c.Request)
-	})
-	api.POST("/v1/responses", func(c *gin.Context) {
+	}
+	modelRetrieveHandler := func(c *gin.Context) {
+		proxySvc.HandleOpenAIModelRetrieve(c.Writer, c.Request, c.Param("model"))
+	}
+	responsesHandler := func(c *gin.Context) {
 		raw, err := readBoundedBody(c)
 		if err != nil {
 			handleBodyReadErr(c, err)
 			return
 		}
 		proxySvc.HandleOpenResponses(c.Writer, c.Request, raw)
-	})
+	}
+	openAIAuthed.GET("/v1/models", modelsHandler)
+	openAIAuthed.GET("/models", modelsHandler)
+	openAIAuthed.GET("/v1/models/:model", modelRetrieveHandler)
+	openAIAuthed.GET("/models/:model", modelRetrieveHandler)
+	openAIAuthed.POST("/v1/responses", responsesHandler)
+	openAIAuthed.POST("/responses", responsesHandler)
 
 	// Gated Model-Admin endpoints (default 403 unless TINKMIND_ENABLE_MODEL_ADMIN=true or valid X-Admin-Token)
-	admin := api.Group("/")
+	admin := publicAPI.Group("/")
 	admin.Use(ModelAdminGateMiddleware(cfg))
 	admin.GET("/api/model/status", proxyHandler)
 	admin.GET("/api/checkpoints", proxyHandler)
@@ -284,7 +369,7 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 	admin.POST("/api/model/unload", proxyHandler)
 
 	// Hidden High-Entropy Management Console (mounted ONLY when TINKMIND_CONSOLE_PATH is valid)
-	if consolePath := config.NormalizeConsolePath(cfg.ConsolePath); consolePath != "" {
+	if consolePath != "" {
 		consoleGroup := api.Group(consolePath)
 		serveConsoleHTML := func(c *gin.Context) {
 			serveEmbedded(c, "console.html", "text/html; charset=utf-8", true)
@@ -457,6 +542,51 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 				"top_k": 3,
 			})
 			c.JSON(http.StatusOK, res)
+		})
+
+		consoleAuthed.GET("/keys", func(c *gin.Context) {
+			if apiKeyStore == nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"detail": "api key store unavailable", "error": "store_unavailable"})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"keys": apiKeyStore.List()})
+		})
+		consoleAuthed.POST("/keys", func(c *gin.Context) {
+			if apiKeyStore == nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"detail": "api key store unavailable", "error": "store_unavailable"})
+				return
+			}
+			raw, err := readBoundedBody(c)
+			if err != nil {
+				handleBodyReadErr(c, err)
+				return
+			}
+			var body struct {
+				Name string `json:"name"`
+			}
+			if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 {
+				if !bindJSONBytes(trimmed, &body) {
+					c.JSON(http.StatusBadRequest, gin.H{"detail": "invalid api key JSON", "error": "invalid_request"})
+					return
+				}
+			}
+			created, cerr := apiKeyStore.Create(body.Name)
+			if cerr != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"detail": cerr.Error(), "error": "create_failed"})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"key": created})
+		})
+		consoleAuthed.DELETE("/keys/:id", func(c *gin.Context) {
+			if apiKeyStore == nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"detail": "api key store unavailable", "error": "store_unavailable"})
+				return
+			}
+			if !apiKeyStore.Delete(c.Param("id")) {
+				c.JSON(http.StatusNotFound, gin.H{"detail": "api key not found", "error": "not_found"})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"deleted": true})
 		})
 	}
 

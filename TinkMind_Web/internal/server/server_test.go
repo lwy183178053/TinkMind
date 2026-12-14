@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -30,6 +31,61 @@ func newTestRouter(t *testing.T, cfg config.Config) http.Handler {
 		EnablePySandbox: cfg.EnablePySandbox,
 		HTTPClient:      sandbox.NewSafeHTTPClient(3 * time.Second),
 	})
+}
+
+func newTestWebSessionCookie(t *testing.T, r http.Handler) *http.Cookie {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / for test web session got %d", rec.Code)
+	}
+	for _, ck := range rec.Result().Cookies() {
+		if ck.Name == WebSessionCookieName && ck.Value != "" {
+			return ck
+		}
+	}
+	t.Fatalf("GET / did not issue %s cookie", WebSessionCookieName)
+	return nil
+}
+
+func attachTestWebSession(req *http.Request, ck *http.Cookie) *http.Request {
+	req.AddCookie(ck)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	return req
+}
+
+type sameOriginRoundTripper struct {
+	base http.RoundTripper
+}
+
+func (rt sameOriginRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	if clone.Header.Get("Sec-Fetch-Site") == "" {
+		clone.Header.Set("Sec-Fetch-Site", "same-origin")
+	}
+	return rt.base.RoundTrip(clone)
+}
+
+func newTestWebClient(t *testing.T, srvURL string) *http.Client {
+	t.Helper()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{
+		Jar:       jar,
+		Transport: sameOriginRoundTripper{base: http.DefaultTransport},
+	}
+	resp, err := client.Get(srvURL + "/")
+	if err != nil {
+		t.Fatalf("GET %s/ for test web client: %v", srvURL, err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s/ got %d", srvURL, resp.StatusCode)
+	}
+	return client
 }
 
 func baseTestConfig() config.Config {
@@ -360,8 +416,9 @@ func TestRemovedLegacyRoutesReturn404(t *testing.T) {
 
 func TestOpenResponsesUnconnected503AndValidation400(t *testing.T) {
 	r := newTestRouter(t, baseTestConfig())
+	sid := newTestWebSessionCookie(t, r)
 
-	req400 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"TinkMind-1.3B","input":""}`))
+	req400 := attachTestWebSession(httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"TinkMind-1.3B","input":""}`)), sid)
 	req400.Header.Set("Content-Type", "application/json")
 	rec400 := httptest.NewRecorder()
 	r.ServeHTTP(rec400, req400)
@@ -369,7 +426,7 @@ func TestOpenResponsesUnconnected503AndValidation400(t *testing.T) {
 		t.Fatalf("empty input got %d %s, want 400", rec400.Code, rec400.Body.String())
 	}
 
-	req503 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"TinkMind-1.3B","input":"hello","stream":true}`))
+	req503 := attachTestWebSession(httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"TinkMind-1.3B","input":"hello","stream":true}`)), sid)
 	req503.Header.Set("Content-Type", "application/json")
 	rec503 := httptest.NewRecorder()
 	r.ServeHTTP(rec503, req503)
@@ -400,6 +457,7 @@ func TestOpenResponsesMyLLMProxyMode(t *testing.T) {
 	cfg := baseTestConfig()
 	cfg.BackendURL = mockPy.URL
 	r := newTestRouter(t, cfg)
+	sid := newTestWebSessionCookie(t, r)
 
 	// Verify /api/health reports myllm
 	hRec := httptest.NewRecorder()
@@ -408,7 +466,7 @@ func TestOpenResponsesMyLLMProxyMode(t *testing.T) {
 		t.Fatalf("expected mode=myllm, got %s", hRec.Body.String())
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"TinkMind-1.3B","input":"hi","stream":true}`))
+	req := attachTestWebSession(httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"TinkMind-1.3B","input":"hi","stream":true}`)), sid)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
@@ -445,13 +503,14 @@ func TestOpenResponsesOpenAIClientToolPassthroughMode(t *testing.T) {
 	cfg.OpenAIBaseURL = mockOAI.URL
 	cfg.OpenAIAPIKey = "test-key"
 	r := newTestRouter(t, cfg)
+	sid := newTestWebSessionCookie(t, r)
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{
+	req := attachTestWebSession(httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{
 		"model":"custom-model-128k",
 		"input":"6*7=?",
 		"tools":[{"type":"function","name":"calculator","description":"calc","parameters":{"type":"object"}}],
 		"stream":true
-	}`))
+	}`)), sid)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)

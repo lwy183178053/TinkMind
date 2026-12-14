@@ -33,6 +33,7 @@ type openResponsesReq struct {
 	Temperature        *float64       `json:"temperature,omitempty"`
 	TopP               *float64       `json:"top_p,omitempty"`
 	MaxOutputTokens    *int           `json:"max_output_tokens,omitempty"`
+	MaxTokens          *int           `json:"max_tokens,omitempty"`
 	Stop               any            `json:"stop,omitempty"`
 	Seed               *int           `json:"seed,omitempty"`
 	RepetitionPenalty  *float64       `json:"repetition_penalty,omitempty"`
@@ -158,7 +159,13 @@ func (s *Service) HandleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(relayModels) == 0 && len(providerModels) == 0 && s.cfg.BackendURL != "" {
-		s.ForwardHTTP(w, r, nil)
+		fwdReq := r
+		if r.URL != nil && r.URL.Path == "/models" {
+			fwdReq = r.Clone(r.Context())
+			fwdReq.URL.Path = "/v1/models"
+			fwdReq.URL.RawPath = ""
+		}
+		s.ForwardHTTP(w, fwdReq, nil)
 		return
 	}
 
@@ -166,15 +173,7 @@ func (s *Service) HandleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().Unix()
 	data := make([]map[string]any, 0, len(usable))
 	for _, um := range usable {
-		data = append(data, map[string]any{
-			"id":             um.Spec.ID,
-			"object":         "model",
-			"created":        now,
-			"owned_by":       "tinkmind",
-			"context_length": um.Spec.ContextLength,
-			"workers":        um.Workers,
-			"source":         um.Spec.Source,
-		})
+		data = append(data, modelObjectMap(um, now))
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
@@ -182,6 +181,108 @@ func (s *Service) HandleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 		"object": "list",
 		"data":   data,
 	})
+}
+
+func modelObjectMap(um UsableModel, created int64) map[string]any {
+	return map[string]any{
+		"id":             um.Spec.ID,
+		"object":         "model",
+		"created":        created,
+		"owned_by":       "tinkmind",
+		"context_length": um.Spec.ContextLength,
+		"workers":        um.Workers,
+		"source":         um.Spec.Source,
+	}
+}
+
+func (s *Service) probeBackendModelsList(ctx context.Context) ([]map[string]any, bool) {
+	if s.cfg.BackendURL == "" {
+		return nil, false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.cfg.BackendURL+"/v1/models", nil)
+	if err != nil {
+		return nil, false
+	}
+	resp, err := s.probeClient.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false
+	}
+	var payload struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&payload); err != nil {
+		return nil, false
+	}
+	return payload.Data, true
+}
+
+// HandleOpenAIModelRetrieve handles GET /v1/models/:model and GET /models/:model.
+func (s *Service) HandleOpenAIModelRetrieve(w http.ResponseWriter, r *http.Request, modelID string) {
+	target := strings.TrimSpace(modelID)
+	if target == "" {
+		writeOpenAIParamError(w, http.StatusNotFound, "The model '' does not exist", "invalid_request_error", "model", "model_not_found")
+		return
+	}
+
+	var relayModels []relay.ModelAggregate
+	if s.relayHub != nil {
+		relayModels = s.relayHub.ListModels()
+	}
+	var providerModels []providers.ProviderModelSpec
+	if s.providerStore != nil {
+		providerModels = s.providerStore.ListModels()
+	}
+
+	now := time.Now().Unix()
+	if len(relayModels) == 0 && len(providerModels) == 0 && s.cfg.BackendURL != "" {
+		if list, ok := s.probeBackendModelsList(r.Context()); ok {
+			for _, item := range list {
+				id := strings.TrimSpace(asString(item["id"]))
+				if id != "" && strings.EqualFold(id, target) {
+					out := cloneMap(item)
+					out["id"] = id
+					out["object"] = "model"
+					if out["created"] == nil {
+						out["created"] = now
+					}
+					if strings.TrimSpace(asString(out["owned_by"])) == "" {
+						out["owned_by"] = "tinkmind"
+					}
+					if _, hasCtx := asInt(out["context_length"]); !hasCtx {
+						out["context_length"] = s.defaultCtxLen()
+					}
+					if _, hasWorkers := asInt(out["workers"]); !hasWorkers {
+						out["workers"] = 1
+					}
+					if strings.TrimSpace(asString(out["source"])) == "" {
+						out["source"] = "myllm"
+					}
+					w.Header().Set("Content-Type", "application/json; charset=utf-8")
+					w.WriteHeader(http.StatusOK)
+					_ = json.NewEncoder(w).Encode(out)
+					return
+				}
+			}
+			writeOpenAIParamError(w, http.StatusNotFound, fmt.Sprintf("The model '%s' does not exist", target), "invalid_request_error", "model", "model_not_found")
+			return
+		}
+	}
+
+	usable := s.resolveUsableModels(r.Context(), relayModels, providerModels, nil)
+	for _, um := range usable {
+		if strings.EqualFold(um.Spec.ID, target) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(modelObjectMap(um, now))
+			return
+		}
+	}
+
+	writeOpenAIParamError(w, http.StatusNotFound, fmt.Sprintf("The model '%s' does not exist", target), "invalid_request_error", "model", "model_not_found")
 }
 
 func validateResponsesInput(input any) bool {
@@ -669,6 +770,10 @@ func (s *Service) HandleOpenResponses(w http.ResponseWriter, r *http.Request, ra
 	if len(rawBody) == 0 || json.Unmarshal(rawBody, &req) != nil || !validateResponsesInput(req.Input) {
 		writeOpenAIParamError(w, http.StatusBadRequest, "invalid request: input must be a non-empty string or array", "invalid_request_error", "input", "invalid_request")
 		return
+	}
+	if req.MaxOutputTokens == nil && req.MaxTokens != nil && *req.MaxTokens > 0 {
+		v := *req.MaxTokens
+		req.MaxOutputTokens = &v
 	}
 
 	target, err := s.resolveResponsesTarget(r.Context(), req.Model)

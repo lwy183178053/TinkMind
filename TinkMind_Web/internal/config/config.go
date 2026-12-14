@@ -33,6 +33,7 @@ type Config struct {
 	WorkerHeartbeatTimeout time.Duration
 	DataDir                string
 	ConsolePath            string
+	APIHost                string
 	EnablePySandbox        bool
 	PythonBin            string
 	RateLimitRPS         float64
@@ -69,6 +70,7 @@ func Load() Config {
 		WorkerHeartbeatTimeout: time.Duration(envInt("TINKMIND_WORKER_HEARTBEAT_TIMEOUT_SEC", 45)) * time.Second,
 		DataDir:                envOrDefault("TINKMIND_DATA_DIR", "./data"),
 		ConsolePath:            NormalizeConsolePath(os.Getenv("TINKMIND_CONSOLE_PATH")),
+		APIHost:                NormalizeHost(os.Getenv("TINKMIND_API_HOST")),
 		EnablePySandbox:        envBool("TINKMIND_ENABLE_PY_SANDBOX", false),
 		PythonBin:            envOrDefault("TINKMIND_PYTHON_BIN", "python3"),
 		RateLimitRPS:         envFloat("TINKMIND_RATE_LIMIT_RPS", 20.0),
@@ -109,6 +111,20 @@ func NormalizeConsolePath(raw string) string {
 		}
 	}
 	return p
+}
+
+func NormalizeHost(raw string) string {
+	h := strings.TrimSpace(raw)
+	if h == "" {
+		return ""
+	}
+	low := strings.ToLower(h)
+	low = strings.TrimPrefix(low, "https://")
+	low = strings.TrimPrefix(low, "http://")
+	if idx := strings.IndexByte(low, '/'); idx >= 0 {
+		low = low[:idx]
+	}
+	return strings.TrimSpace(low)
 }
 
 func loadModelsRegistry(defaultModel, openAIModel, openAIBaseURL string) []ModelSpec {

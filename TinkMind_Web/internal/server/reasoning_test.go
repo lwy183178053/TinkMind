@@ -20,6 +20,7 @@ func TestRelayResponsesDefaultsEnableThinkingTrue(t *testing.T) {
 	r := newTestRouter(t, cfg)
 	srv := httptest.NewServer(r)
 	defer srv.Close()
+	webClient := newTestWebClient(t, srv.URL)
 
 	conn := dialTestRelayWorker(t, srv.URL, cfg.WorkerToken, relay.WorkerFrame{
 		Type:   "register",
@@ -49,7 +50,7 @@ func TestRelayResponsesDefaultsEnableThinkingTrue(t *testing.T) {
 	}()
 
 	// Omit enable_thinking from JSON payload
-	resp, err := http.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"TinkMind-1.3B","input":"hi","stream":true}`))
+	resp, err := webClient.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"TinkMind-1.3B","input":"hi","stream":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,6 +97,7 @@ func TestOpenResponsesUpstreamReasoningAndFallbackRetry(t *testing.T) {
 	r := newTestRouter(t, cfg)
 	srv := httptest.NewServer(r)
 	defer srv.Close()
+	webClient := newTestWebClient(t, srv.URL)
 
 	addReq, _ := http.NewRequest(http.MethodPost, srv.URL+cfg.ConsolePath+"/api/providers", strings.NewReader(`{"name":"EffortProv","base_url":"`+mockExt.URL+`/v1","api_key":"sk-effort123456","model_id":"ext-effort","context_length":131072}`))
 	addReq.Header.Set("Content-Type", "application/json")
@@ -111,7 +113,7 @@ func TestOpenResponsesUpstreamReasoningAndFallbackRetry(t *testing.T) {
 
 	// 1. Verify low / medium / high reasoning.effort values are forwarded
 	for _, eff := range []string{"low", "medium", "high"} {
-		resp, err := http.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"ext-effort","input":"hi","reasoning":{"effort":"`+eff+`"},"stream":true}`))
+		resp, err := webClient.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"ext-effort","input":"hi","reasoning":{"effort":"`+eff+`"},"stream":true}`))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -128,7 +130,7 @@ func TestOpenResponsesUpstreamReasoningAndFallbackRetry(t *testing.T) {
 	// 2. Upstream rejects reasoning with 400 -> transparent single retry without reasoning returns 200 SSE cleanly
 	seenEfforts = nil
 	rejectUnsupported = true
-	resp, err := http.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"ext-effort","input":"retry me","reasoning":{"effort":"high"},"stream":true}`))
+	resp, err := webClient.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"ext-effort","input":"retry me","reasoning":{"effort":"high"},"stream":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,6 +208,7 @@ func TestEarlyExitThresholdResolutionAndExternalIsolation(t *testing.T) {
 	r := newTestRouter(t, cfg)
 	srv := httptest.NewServer(r)
 	defer srv.Close()
+	webClient := newTestWebClient(t, srv.URL)
 
 	// Register external provider
 	addReq, _ := http.NewRequest(http.MethodPost, srv.URL+cfg.ConsolePath+"/api/providers", strings.NewReader(`{"name":"ExtProv","base_url":"`+mockExt.URL+`/v1","api_key":"sk-resolve123456","model_id":"ext-oai","context_length":131072}`))
@@ -259,7 +262,7 @@ func TestEarlyExitThresholdResolutionAndExternalIsolation(t *testing.T) {
 
 	for _, tc := range cases {
 		// Relay stream
-		resp, err := http.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"TinkMind-1.3B","input":"hi","reasoning":{"effort":"`+tc.effort+`"},"stream":true}`))
+		resp, err := webClient.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"TinkMind-1.3B","input":"hi","reasoning":{"effort":"`+tc.effort+`"},"stream":true}`))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -267,7 +270,7 @@ func TestEarlyExitThresholdResolutionAndExternalIsolation(t *testing.T) {
 		resp.Body.Close()
 
 		// Relay non-stream
-		oaiResp, err := http.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"TinkMind-1.3B","input":"hi","reasoning":{"effort":"`+tc.effort+`"},"stream":false}`))
+		oaiResp, err := webClient.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"TinkMind-1.3B","input":"hi","reasoning":{"effort":"`+tc.effort+`"},"stream":false}`))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -275,14 +278,14 @@ func TestEarlyExitThresholdResolutionAndExternalIsolation(t *testing.T) {
 		oaiResp.Body.Close()
 
 		// External provider stream & sync (including internal fields that MUST be stripped)
-		extStreamResp, err := http.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"ext-oai","input":"hi","reasoning":{"effort":"`+tc.effort+`"},"enable_thinking":true,"early_exit_threshold":0.92,"repetition_penalty":1.1,"top_k":20,"no_repeat_ngram_size":3,"frequency_penalty":0.4,"stream":true}`))
+		extStreamResp, err := webClient.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"ext-oai","input":"hi","reasoning":{"effort":"`+tc.effort+`"},"enable_thinking":true,"early_exit_threshold":0.92,"repetition_penalty":1.1,"top_k":20,"no_repeat_ngram_size":3,"frequency_penalty":0.4,"stream":true}`))
 		if err != nil {
 			t.Fatal(err)
 		}
 		_, _ = io.ReadAll(extStreamResp.Body)
 		extStreamResp.Body.Close()
 
-		extSyncResp, err := http.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"ext-oai","input":"hi","reasoning":{"effort":"`+tc.effort+`"},"enable_thinking":false,"early_exit_threshold":0.78,"repetition_penalty":1.1,"top_k":20,"no_repeat_ngram_size":3,"frequency_penalty":0.4,"stream":false}`))
+		extSyncResp, err := webClient.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"ext-oai","input":"hi","reasoning":{"effort":"`+tc.effort+`"},"enable_thinking":false,"early_exit_threshold":0.78,"repetition_penalty":1.1,"top_k":20,"no_repeat_ngram_size":3,"frequency_penalty":0.4,"stream":false}`))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -291,7 +294,7 @@ func TestEarlyExitThresholdResolutionAndExternalIsolation(t *testing.T) {
 	}
 
 	// Explicit override on relay
-	ovResp, err := http.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"TinkMind-1.3B","input":"hi","reasoning":{"effort":"low"},"early_exit_threshold":0.66,"stream":true}`))
+	ovResp, err := webClient.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"TinkMind-1.3B","input":"hi","reasoning":{"effort":"low"},"early_exit_threshold":0.66,"stream":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,13 +361,14 @@ func TestEarlyExitThresholdResolutionAndExternalIsolation(t *testing.T) {
 	myLLMCfg := baseTestConfig()
 	myLLMCfg.BackendURL = mockPy.URL
 	rMyLLM := newTestRouter(t, myLLMCfg)
+	sidMyLLM := newTestWebSessionCookie(t, rMyLLM)
 	for _, body := range []string{
 		`{"input":"hi","reasoning":{"effort":"low"},"stream":true}`,
 		`{"input":"hi","reasoning":{"effort":"medium"},"stream":true}`,
 		`{"input":"hi","reasoning":{"effort":"high"},"stream":true}`,
 		`{"input":"hi","reasoning":{"effort":"high"},"early_exit_threshold":0.61,"stream":true}`,
 	} {
-		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+		req := attachTestWebSession(httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)), sidMyLLM)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		rMyLLM.ServeHTTP(rec, req)
@@ -406,6 +410,7 @@ func TestMyLLMNullAndEdgeReasoningEffort(t *testing.T) {
 	cfg := baseTestConfig()
 	cfg.BackendURL = mockPy.URL
 	r := newTestRouter(t, cfg)
+	sid := newTestWebSessionCookie(t, r)
 
 	cases := []struct {
 		name    string
@@ -438,7 +443,7 @@ func TestMyLLMNullAndEdgeReasoningEffort(t *testing.T) {
 	}
 
 	for i, tc := range cases {
-		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(tc.body))
+		req := attachTestWebSession(httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(tc.body)), sid)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)

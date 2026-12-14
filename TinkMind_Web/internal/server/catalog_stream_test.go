@@ -25,6 +25,7 @@ func TestUnifiedHealthAndModelsOmitPhantomDefaultsAndTrackHeartbeat(t *testing.T
 	r := newTestRouter(t, cfg)
 	srv := httptest.NewServer(r)
 	defer srv.Close()
+	webClient := newTestWebClient(t, srv.URL)
 
 	type catalogModel struct {
 		ID            string `json:"id"`
@@ -48,7 +49,7 @@ func TestUnifiedHealthAndModelsOmitPhantomDefaultsAndTrackHeartbeat(t *testing.T
 		}
 		hResp.Body.Close()
 
-		mResp, err := http.Get(srv.URL + "/v1/models")
+		mResp, err := webClient.Get(srv.URL + "/v1/models")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -334,6 +335,7 @@ func TestMultiRoundSSERoundMetadataAndNarrationExclusion(t *testing.T) {
 	})
 	srv := httptest.NewServer(r)
 	defer srv.Close()
+	webClient := newTestWebClient(t, srv.URL)
 
 	setReq, _ := http.NewRequest(http.MethodPost, srv.URL+cfg.ConsolePath+"/api/settings", strings.NewReader(`{"search_engine":"tavily","search_api_key":"tvly-cat","search_base_url":"https://api.tavily.com/search"}`))
 	setReq.Header.Set("Content-Type", "application/json")
@@ -353,7 +355,7 @@ func TestMultiRoundSSERoundMetadataAndNarrationExclusion(t *testing.T) {
 	}
 	addResp.Body.Close()
 
-	extResp, err := http.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"ext-nar","input":"查一下42","tools":[{"type":"web_search"}],"stream":true}`))
+	extResp, err := webClient.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"ext-nar","input":"查一下42","tools":[{"type":"web_search"}],"stream":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,7 +441,7 @@ func TestMultiRoundSSERoundMetadataAndNarrationExclusion(t *testing.T) {
 		}
 	}()
 
-	relResp, err := http.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"TinkMind-1.3B","input":"查一下42","tools":[{"type":"web_search"}],"stream":true}`))
+	relResp, err := webClient.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"TinkMind-1.3B","input":"查一下42","tools":[{"type":"web_search"}],"stream":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -495,7 +497,8 @@ func TestMultiRoundSSERoundMetadataAndNarrationExclusion(t *testing.T) {
 	setPyRec := httptest.NewRecorder()
 	rMyLLM.ServeHTTP(setPyRec, setPyReq)
 
-	myReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"TinkMind-1.3B","input":"查一下42","tools":[{"type":"web_search"}],"stream":true}`))
+	sidMyLLM := newTestWebSessionCookie(t, rMyLLM)
+	myReq := attachTestWebSession(httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"TinkMind-1.3B","input":"查一下42","tools":[{"type":"web_search"}],"stream":true}`)), sidMyLLM)
 	myReq.Header.Set("Content-Type", "application/json")
 	myRec := httptest.NewRecorder()
 	rMyLLM.ServeHTTP(myRec, myReq)

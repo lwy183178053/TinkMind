@@ -178,7 +178,7 @@ func TestStaticUIMinimalistFlatGuards(t *testing.T) {
 	}
 
 	// console.html guards
-	for _, reqCon := range []string{"/api/auth", "算力节点", "外部 OpenAI 模型", "tinkmind_theme_v1"} {
+	for _, reqCon := range []string{"/api/auth", "/api/keys", "算力节点", "外部 OpenAI 模型", "API 密钥", "tinkmind_theme_v1", "apiKeySecretMap"} {
 		if !strings.Contains(consoleHTML, reqCon) {
 			t.Fatalf("console.html missing %q", reqCon)
 		}
@@ -207,7 +207,7 @@ func TestConsoleSidebarTabsAndSingleActivePanel(t *testing.T) {
 		t.Fatalf("console.html missing role=\"tablist\" sidebar navigation")
 	}
 
-	tabs := []string{"nodes", "providers", "prompt", "agent"}
+	tabs := []string{"nodes", "providers", "keys", "prompt", "agent"}
 	for _, tab := range tabs {
 		wantTabAttrs := []string{
 			`id="tab-` + tab + `"`,
@@ -241,7 +241,7 @@ func TestConsoleSidebarTabsAndSingleActivePanel(t *testing.T) {
 	if !strings.Contains(html, `id="panel-nodes" class="panel" role="tabpanel"`) {
 		t.Fatalf("console.html panel-nodes must be initially visible without .hidden")
 	}
-	for _, inactive := range []string{"providers", "prompt", "agent"} {
+	for _, inactive := range []string{"providers", "keys", "prompt", "agent"} {
 		if !strings.Contains(html, `id="tab-`+inactive+`" class="console-nav-btn" role="tab" aria-selected="false"`) {
 			t.Fatalf("console.html tab-%s must be inactive with aria-selected=\"false\"", inactive)
 		}
@@ -250,7 +250,7 @@ func TestConsoleSidebarTabsAndSingleActivePanel(t *testing.T) {
 		}
 	}
 
-	// Verify K unit context input, tab persistence, and flat zero-gradient/zero-CDN/zero-64k guards
+	// Verify K unit context input, API keys panel/DOM hygiene, tab persistence, and flat zero-gradient/zero-CDN/zero-64k guards
 	for _, reqMarker := range []string{
 		`id="prov-ctx-k"`,
 		`<span class="input-unit-suffix">K</span>`,
@@ -258,9 +258,26 @@ func TestConsoleSidebarTabsAndSingleActivePanel(t *testing.T) {
 		`tinkmind_console_tab_v1`,
 		`setActiveTab`,
 		`sec.classList.toggle("hidden", !isMatch)`,
+		`id="tab-keys"`,
+		`id="keys-count-nav"`,
+		`id="panel-keys"`,
+		`id="keys-list"`,
+		`id="key-form"`,
+		`id="key-name"`,
+		`id="key-status-msg"`,
+		`id="btn-key-create"`,
+		`VALID_TABS = ["nodes", "providers", "keys", "prompt", "agent"]`,
+		`apiKeySecretMap`,
+		`loadKeys()`,
+		`data-key-copy`,
+		`data-key-del`,
+		`data-prov-edit`,
+		`id="provider-edit-modal"`,
+		`id="provider-edit-form"`,
+		`openProviderEditModal`,
 	} {
 		if !strings.Contains(html, reqMarker) {
-			t.Fatalf("console.html missing required sidebar/K-unit marker %q", reqMarker)
+			t.Fatalf("console.html missing required sidebar/K-unit/keys marker %q", reqMarker)
 		}
 	}
 	for _, forbidden := range []string{"linear-gradient", "radial-gradient", "http://", "https://", "ws://", "wss://", "64k"} {
@@ -480,6 +497,12 @@ func TestHiddenConsoleAuthNodesAndProviders(t *testing.T) {
 	listResp, listRaw := doAuthed(http.MethodGet, "/api/providers", "")
 	if listResp.StatusCode != http.StatusOK || strings.Contains(string(listRaw), "sk-supersecret9876") || !strings.Contains(string(listRaw), `"api_key_masked":"sk-***9876"`) {
 		t.Fatalf("/api/providers GET got %d %s", listResp.StatusCode, string(listRaw))
+	}
+
+	// Edit existing provider in-place without resending api_key -> preserves existing secret and updates name/models/context
+	editResp, editRaw := doAuthed(http.MethodPost, "/api/providers", `{"id":"`+addOut.Provider.ID+`","name":"ExtMockEdited","base_url":"`+mockExt.URL+`/v1","model_id":"ext-model-2","models":["ext-model-2"],"context_length_k":200}`)
+	if editResp.StatusCode != http.StatusOK || !strings.Contains(string(editRaw), `"name":"ExtMockEdited"`) || !strings.Contains(string(editRaw), `"api_key_masked":"sk-***9876"`) || !strings.Contains(string(editRaw), `"context_length":204800`) {
+		t.Fatalf("/api/providers edit got %d %s", editResp.StatusCode, string(editRaw))
 	}
 
 	// Also verify X-Admin-Token header grants access

@@ -91,8 +91,9 @@ func TestOpenResponsesFallbackBoundariesAndMultiRoundWebSearch(t *testing.T) {
 			cfg.OpenAIAPIKey = "sk-test"
 			cfg.OpenAIModel = "ext-m"
 			r := newTestRouter(t, cfg)
+			sid := newTestWebSessionCookie(t, r)
 
-			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"ext-m","input":"hi","stream":false}`))
+			req := attachTestWebSession(httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"ext-m","input":"hi","stream":false}`)), sid)
 			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
 			r.ServeHTTP(rec, req)
@@ -177,6 +178,7 @@ func TestOpenResponsesFallbackBoundariesAndMultiRoundWebSearch(t *testing.T) {
 	r := NewRouter(cfg, os.DirFS(staticDir), sandbox.Options{HTTPClient: mockSearchClient})
 	srv := httptest.NewServer(r)
 	defer srv.Close()
+	webClient := newTestWebClient(t, srv.URL)
 
 	// Configure tavily + root DS provider
 	postConsole := func(subPath, body string) {
@@ -192,7 +194,7 @@ func TestOpenResponsesFallbackBoundariesAndMultiRoundWebSearch(t *testing.T) {
 	postConsole("/api/settings", `{"search_engine":"tavily","search_api_key":"tvly-test","search_base_url":"https://api.tavily.com/search"}`)
 	postConsole("/api/providers", `{"name":"DSRoot","base_url":"`+mockDS.URL+`","api_key":"sk-ds123456","model_id":"deepseek-flash","context_length":204800}`)
 
-	resp, err := http.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{
+	resp, err := webClient.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(`{
 		"model":"deepseek-flash",
 		"input":"multi round",
 		"tools":[{"type":"web_search"}],
@@ -269,7 +271,7 @@ func TestOpenResponsesFallbackBoundariesAndMultiRoundWebSearch(t *testing.T) {
 		],
 		"stream":false
 	}`
-	resp2, err := http.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(turn2Body))
+	resp2, err := webClient.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(turn2Body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,6 +303,7 @@ func TestRelayConcurrentStreamsAndDisconnectCancellationStress(t *testing.T) {
 	r := newTestRouter(t, cfg)
 	srv := httptest.NewServer(r)
 	defer srv.Close()
+	webClient := newTestWebClient(t, srv.URL)
 
 	// Worker 1 stays alive and echoes responses concurrently
 	w1 := dialTestRelayWorker(t, srv.URL, cfg.WorkerToken, relay.WorkerFrame{
@@ -376,7 +379,7 @@ func TestRelayConcurrentStreamsAndDisconnectCancellationStress(t *testing.T) {
 			}
 			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/v1/responses", strings.NewReader(`{"model":"`+model+`","input":"hi","stream":true}`))
 			req.Header.Set("Content-Type", "application/json")
-			resp, err := http.DefaultClient.Do(req)
+			resp, err := webClient.Do(req)
 			if err != nil {
 				return
 			}

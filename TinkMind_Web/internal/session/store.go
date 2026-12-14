@@ -18,13 +18,14 @@ var (
 )
 
 type Message struct {
-	Role      string          `json:"role"`
-	Content   string          `json:"content"`
-	Trace     json.RawMessage `json:"trace,omitempty"`
-	Tokens    json.RawMessage `json:"tokens,omitempty"`
-	Meta      json.RawMessage `json:"meta,omitempty"`
-	Timestamp int64           `json:"timestamp,omitempty"`
-	Error     bool            `json:"error,omitempty"`
+	Role           string          `json:"role"`
+	Content        string          `json:"content"`
+	Trace          json.RawMessage `json:"trace,omitempty"`
+	Tokens         json.RawMessage `json:"tokens,omitempty"`
+	Meta           json.RawMessage `json:"meta,omitempty"`
+	ThinkElapsedMs float64         `json:"thinkElapsedMs,omitempty"`
+	Timestamp      int64           `json:"timestamp,omitempty"`
+	Error          bool            `json:"error,omitempty"`
 }
 
 type Session struct {

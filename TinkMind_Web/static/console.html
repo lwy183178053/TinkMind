@@ -625,6 +625,60 @@
       flex-shrink: 0;
     }
 
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: rgba(0, 0, 0, 0.38);
+    }
+
+    [data-theme="dark"] .modal-backdrop {
+      background: rgba(0, 0, 0, 0.62);
+    }
+
+    .modal-card {
+      width: 100%;
+      max-width: 520px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .modal-close {
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border: 1px solid transparent;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 16px;
+      line-height: 1;
+      cursor: pointer;
+    }
+
+    .modal-close:hover {
+      border-color: var(--border);
+      color: var(--text-primary);
+    }
+
     @media (max-width: 768px) {
       .console-shell {
         flex-direction: column;
@@ -722,6 +776,10 @@
           <button type="button" id="tab-providers" class="console-nav-btn" role="tab" aria-selected="false" aria-controls="panel-providers" data-console-tab="providers">
             <span>外部模型</span>
           </button>
+          <button type="button" id="tab-keys" class="console-nav-btn" role="tab" aria-selected="false" aria-controls="panel-keys" data-console-tab="keys">
+            <span>API 密钥</span>
+            <span id="keys-count-nav" class="nav-count-badge">0</span>
+          </button>
           <button type="button" id="tab-prompt" class="console-nav-btn" role="tab" aria-selected="false" aria-controls="panel-prompt" data-console-tab="prompt">
             <span>系统提示词</span>
           </button>
@@ -770,6 +828,24 @@
               <div class="form-btns">
                 <button id="btn-prov-test" class="btn" type="button">测试</button>
                 <button id="btn-prov-add" class="btn primary" type="submit">添加</button>
+              </div>
+            </div>
+          </form>
+        </section>
+
+        <section id="panel-keys" class="panel hidden" role="tabpanel" aria-labelledby="tab-keys" data-console-section="keys" aria-label="API 密钥">
+          <div class="panel-head">
+            <h2 class="panel-title">API 密钥</h2>
+            <span id="keys-count" class="panel-meta">0 个密钥</span>
+          </div>
+          <div id="keys-list" class="provider-list"></div>
+
+          <form id="key-form" class="provider-form" autocomplete="off">
+            <input id="key-name" class="field-input" type="text" placeholder="备注名称 (可选，如 WorkBuddy)" maxlength="64" autocomplete="off" />
+            <div class="provider-footer">
+              <span id="key-status-msg" class="status-msg" aria-live="polite"></span>
+              <div class="form-btns">
+                <button id="btn-key-create" class="btn primary" type="submit">创建密钥</button>
               </div>
             </div>
           </form>
@@ -830,16 +906,63 @@
     </main>
   </div>
 
+  <!-- Minimalist Edit Provider Modal -->
+  <div id="provider-edit-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="edit-prov-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="edit-prov-title" class="panel-title">编辑外部模型</h2>
+        <button id="btn-edit-prov-close" class="modal-close" type="button" aria-label="关闭">×</button>
+      </div>
+      <form id="provider-edit-form" class="provider-form" autocomplete="off">
+        <input id="edit-prov-id" type="hidden" />
+        <div class="provider-grid">
+          <label class="field-label">
+            <span>名称</span>
+            <input id="edit-prov-name" class="field-input" type="text" placeholder="名称 (如 OpenAI)" required />
+          </label>
+          <label class="field-label">
+            <span>模型 ID (逗号分隔)</span>
+            <input id="edit-prov-model-id" class="field-input" type="text" placeholder="模型 ID (逗号分隔)" required />
+          </label>
+          <label class="field-label span-2">
+            <span>API Base URL</span>
+            <input id="edit-prov-base-url" class="field-input" type="text" placeholder="API Base URL (含 /v1)" required />
+          </label>
+          <label class="field-label">
+            <span>API Key (留空保持不变)</span>
+            <input id="edit-prov-api-key" class="field-input" type="password" placeholder="留空保持原密钥" autocomplete="off" />
+          </label>
+          <label class="field-label">
+            <span>上下文长度</span>
+            <div class="input-unit-wrap">
+              <input id="edit-prov-ctx-k" class="field-input" type="number" min="1" step="1" value="128" required />
+              <span class="input-unit-suffix">K</span>
+            </div>
+          </label>
+        </div>
+        <div class="provider-footer">
+          <span id="edit-prov-status" class="status-msg" aria-live="polite"></span>
+          <div class="form-btns">
+            <button id="btn-edit-prov-cancel" class="btn" type="button">取消</button>
+            <button id="btn-edit-prov-save" class="btn primary" type="submit">保存</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <script>
     (function () {
       "use strict";
 
       const THEME_STORAGE_KEY = "tinkmind_theme_v1";
       const TAB_STORAGE_KEY = "tinkmind_console_tab_v1";
-      const VALID_TABS = ["nodes", "providers", "prompt", "agent"];
+      const VALID_TABS = ["nodes", "providers", "keys", "prompt", "agent"];
       const DEFAULT_CTX_LEN = 131072;
       const DEFAULT_CTX_K = 128;
       const basePath = window.location.pathname.replace(/\/+$/, "");
+      const apiKeySecretMap = new Map();
+      const providerMap = new Map();
 
       let pollTimer = null;
       let currentTheme = "dark";
@@ -870,6 +993,25 @@
         btnProvTest: $("btn-prov-test"),
         btnProvAdd: $("btn-prov-add"),
         providerStatusMsg: $("provider-status-msg"),
+        providerEditModal: $("provider-edit-modal"),
+        providerEditForm: $("provider-edit-form"),
+        editProvId: $("edit-prov-id"),
+        editProvName: $("edit-prov-name"),
+        editProvModelId: $("edit-prov-model-id"),
+        editProvBaseUrl: $("edit-prov-base-url"),
+        editProvApiKey: $("edit-prov-api-key"),
+        editProvCtxK: $("edit-prov-ctx-k"),
+        editProvStatus: $("edit-prov-status"),
+        btnEditProvClose: $("btn-edit-prov-close"),
+        btnEditProvCancel: $("btn-edit-prov-cancel"),
+        btnEditProvSave: $("btn-edit-prov-save"),
+        keysCountNav: $("keys-count-nav"),
+        keysCount: $("keys-count"),
+        keysList: $("keys-list"),
+        keyForm: $("key-form"),
+        keyName: $("key-name"),
+        btnKeyCreate: $("btn-key-create"),
+        keyStatusMsg: $("key-status-msg"),
         settingsForm: $("settings-form"),
         sysPromptInput: $("sys-prompt-input"),
         sysPromptLen: $("sys-prompt-len"),
@@ -957,6 +1099,13 @@
 
       function showGate(errMsg) {
         stopPolling();
+        closeProviderEditModal();
+        apiKeySecretMap.clear();
+        providerMap.clear();
+        if (el.keysList) el.keysList.innerHTML = "";
+        if (el.keysCount) el.keysCount.textContent = "0 个密钥";
+        if (el.keysCountNav) el.keysCountNav.textContent = "0";
+        if (el.keyStatusMsg) setKeyStatus("", "");
         el.dashboardView.classList.add("hidden");
         el.gateView.classList.remove("hidden");
         el.authError.textContent = errMsg || "";
@@ -970,6 +1119,7 @@
         initActiveTab();
         loadNodes();
         loadProviders();
+        loadKeys();
         loadSettings();
         stopPolling();
         pollTimer = setInterval(loadNodes, 5000);
@@ -978,6 +1128,39 @@
       function setProviderStatus(msg, kind) {
         el.providerStatusMsg.textContent = msg || "";
         el.providerStatusMsg.className = "status-msg" + (kind ? " " + kind : "");
+      }
+
+      function setEditProvStatus(msg, kind) {
+        if (!el.editProvStatus) return;
+        el.editProvStatus.textContent = msg || "";
+        el.editProvStatus.className = "status-msg" + (kind ? " " + kind : "");
+      }
+
+      function openProviderEditModal(provider) {
+        if (!provider || !el.providerEditModal) return;
+        el.editProvId.value = String(provider.id || "");
+        el.editProvName.value = String(provider.name || "");
+        el.editProvModelId.value = Array.isArray(provider.models) ? provider.models.join(", ") : "";
+        el.editProvBaseUrl.value = String(provider.base_url || "");
+        el.editProvApiKey.value = "";
+        el.editProvApiKey.placeholder = provider.api_key_masked ? ("留空保持 " + provider.api_key_masked) : "留空保持原密钥";
+        const ctxTokens = Number(provider.context_length || DEFAULT_CTX_LEN);
+        el.editProvCtxK.value = String(Math.max(1, Math.round(ctxTokens / 1024) || DEFAULT_CTX_K));
+        setEditProvStatus("", "");
+        el.providerEditModal.classList.remove("hidden");
+        el.editProvName.focus();
+      }
+
+      function closeProviderEditModal() {
+        if (!el.providerEditModal) return;
+        el.providerEditModal.classList.add("hidden");
+        setEditProvStatus("", "");
+        if (el.editProvApiKey) el.editProvApiKey.value = "";
+      }
+
+      function setKeyStatus(msg, kind) {
+        el.keyStatusMsg.textContent = msg || "";
+        el.keyStatusMsg.className = "status-msg" + (kind ? " " + kind : "");
       }
 
       function setSettingsStatus(msg, kind) {
@@ -1123,6 +1306,10 @@
           }
           if (!res.ok) return;
           const list = Array.isArray(data && data.providers) ? data.providers : [];
+          providerMap.clear();
+          list.forEach((p) => {
+            if (p && p.id) providerMap.set(String(p.id), p);
+          });
           el.providersCount.textContent = list.length + " 个配置";
           if (list.length === 0) {
             el.providerList.innerHTML = '<div class="empty-row">暂无外部模型</div>';
@@ -1144,6 +1331,7 @@
                   "</div>" +
                   '<div class="provider-actions">' +
                     '<button class="btn" type="button" data-prov-test="' + escapeHtml(p.id) + '">测试</button>' +
+                    '<button class="btn" type="button" data-prov-edit="' + escapeHtml(p.id) + '">编辑</button>' +
                     '<button class="btn danger" type="button" data-prov-del="' + escapeHtml(p.id) + '">删除</button>' +
                   "</div>" +
                 "</div>"
@@ -1151,6 +1339,108 @@
             })
             .join("");
         } catch (_) {}
+      }
+
+      function formatKeyTime(unixSec) {
+        const sec = Number(unixSec || 0);
+        if (!Number.isFinite(sec) || sec <= 0) return "-";
+        const d = new Date(sec * 1000);
+        const pad = (n) => (n < 10 ? "0" + n : String(n));
+        return (
+          d.getFullYear() + "-" +
+          pad(d.getMonth() + 1) + "-" +
+          pad(d.getDate()) + " " +
+          pad(d.getHours()) + ":" +
+          pad(d.getMinutes())
+        );
+      }
+
+      async function copySecretText(text) {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          try {
+            await navigator.clipboard.writeText(text);
+            return true;
+          } catch (_) {}
+        }
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        ta.style.top = "-9999px";
+        document.body.appendChild(ta);
+        ta.select();
+        let ok = false;
+        try {
+          ok = document.execCommand("copy");
+        } catch (_) {
+          ok = false;
+        }
+        document.body.removeChild(ta);
+        return ok;
+      }
+
+      async function loadKeys() {
+        try {
+          const { res, data } = await apiFetch("/api/keys");
+          if (res.status === 401 || res.status === 403) {
+            showGate("会话已失效，请重新验证");
+            return;
+          }
+          if (!res.ok) return;
+          const list = Array.isArray(data && data.keys) ? data.keys : [];
+          apiKeySecretMap.clear();
+          list.forEach((k) => {
+            if (k && k.id && k.key) {
+              apiKeySecretMap.set(String(k.id), String(k.key));
+            }
+          });
+          if (el.keysCount) el.keysCount.textContent = list.length + " 个密钥";
+          if (el.keysCountNav) el.keysCountNav.textContent = String(list.length);
+          if (list.length === 0) {
+            el.keysList.innerHTML = '<div class="empty-row">暂无 API 密钥</div>';
+            return;
+          }
+          el.keysList.innerHTML = list
+            .map((k) => {
+              const id = String(k.id || "");
+              const title = k.name || "未命名密钥";
+              const createdStr = formatKeyTime(k.created_at);
+              const prefix = k.prefix || "";
+              return (
+                '<div class="provider-row">' +
+                  '<div class="provider-main">' +
+                    '<div class="provider-title">' +
+                      "<span>" + escapeHtml(title) + "</span>" +
+                      '<span class="mono-badge">' + escapeHtml(createdStr) + "</span>" +
+                    "</div>" +
+                    '<div class="provider-meta">' + escapeHtml(prefix) + "</div>" +
+                  "</div>" +
+                  '<div class="provider-actions">' +
+                    '<button class="btn" type="button" data-key-copy="' + escapeHtml(id) + '">复制</button>' +
+                    '<button class="btn danger" type="button" data-key-del="' + escapeHtml(id) + '">删除</button>' +
+                  "</div>" +
+                "</div>"
+              );
+            })
+            .join("");
+        } catch (_) {}
+      }
+
+      function formatDuration(ms) {
+        if (ms === null || ms === undefined || ms === "") return "";
+        const val = Number(ms);
+        if (!Number.isFinite(val) || val < 0) return "";
+        const roundedMs = Math.round(val);
+        if (roundedMs < 1000) return roundedMs + " ms";
+        const tenths = Math.round(val / 100);
+        if (tenths < 600) return (tenths / 10).toFixed(1) + "秒";
+        const totalSec = Math.round(val / 1000);
+        if (totalSec < 3600) {
+          return Math.floor(totalSec / 60) + "分" + (totalSec % 60) + "秒";
+        }
+        const totalMin = Math.floor(totalSec / 60);
+        return Math.floor(totalMin / 60) + "小时" + (totalMin % 60) + "分钟";
       }
 
       async function testProvider(payload) {
@@ -1166,8 +1456,8 @@
             return;
           }
           if (res.ok && data && data.ok) {
-            const ms = data.latency_ms != null ? Math.round(data.latency_ms) + " ms" : "OK";
-            setProviderStatus("连接成功 · " + ms, "ok");
+            const dur = data.latency_ms != null ? (formatDuration(data.latency_ms) || "OK") : "OK";
+            setProviderStatus("连接成功 · " + dur, "ok");
           } else {
             setProviderStatus((data && (data.error || data.detail)) || "连接失败", "err");
           }
@@ -1222,6 +1512,12 @@
         const testBtn = e.target.closest("[data-prov-test]");
         if (testBtn) {
           testProvider({ id: testBtn.dataset.provTest });
+          return;
+        }
+        const editBtn = e.target.closest("[data-prov-edit]");
+        if (editBtn) {
+          const prov = providerMap.get(String(editBtn.dataset.provEdit || ""));
+          if (prov) openProviderEditModal(prov);
           return;
         }
         const delBtn = e.target.closest("[data-prov-del]");
@@ -1310,7 +1606,150 @@
         }
       });
 
+      el.btnEditProvClose.addEventListener("click", closeProviderEditModal);
+      el.btnEditProvCancel.addEventListener("click", closeProviderEditModal);
+      el.providerEditModal.addEventListener("click", (e) => {
+        if (e.target === el.providerEditModal) closeProviderEditModal();
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && el.providerEditModal && !el.providerEditModal.classList.contains("hidden")) {
+          closeProviderEditModal();
+        }
+      });
+
+      el.providerEditForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const id = (el.editProvId.value || "").trim();
+        const name = (el.editProvName.value || "").trim();
+        const baseUrl = (el.editProvBaseUrl.value || "").trim();
+        const apiKey = (el.editProvApiKey.value || "").trim();
+        const modelRaw = (el.editProvModelId.value || "").trim();
+        const ctxK = Math.max(1, Math.round(Number(el.editProvCtxK.value || DEFAULT_CTX_K) || DEFAULT_CTX_K));
+        const ctxLen = ctxK * 1024;
+        const models = modelRaw.split(",").map((s) => s.trim()).filter(Boolean);
+        if (!id || !name || !baseUrl || models.length === 0) {
+          setEditProvStatus("请完整填写模型配置", "err");
+          return;
+        }
+        const payload = {
+          id,
+          name,
+          base_url: baseUrl,
+          model_id: models[0],
+          models,
+          context_length: ctxLen,
+          context_length_k: ctxK,
+        };
+        if (apiKey) payload.api_key = apiKey;
+        el.btnEditProvSave.disabled = true;
+        setEditProvStatus("保存中...", "");
+        try {
+          const { res, data } = await apiFetch("/api/providers", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          if (res.status === 401 || res.status === 403) {
+            showGate("会话已失效，请重新验证");
+            return;
+          }
+          if (res.ok) {
+            closeProviderEditModal();
+            setProviderStatus("已更新", "ok");
+            await loadProviders();
+          } else {
+            setEditProvStatus((data && (data.detail || data.error)) || "保存失败", "err");
+          }
+        } catch (_) {
+          setEditProvStatus("保存请求失败", "err");
+        } finally {
+          el.btnEditProvSave.disabled = false;
+        }
+      });
+
       el.sysPromptInput.addEventListener("input", syncSysPromptLen);
+
+      el.keysList.addEventListener("click", async (e) => {
+        const copyBtn = e.target.closest("[data-key-copy]");
+        if (copyBtn) {
+          const id = copyBtn.dataset.keyCopy;
+          const secret = apiKeySecretMap.get(id);
+          if (!secret) {
+            setKeyStatus("密钥不可用", "err");
+            return;
+          }
+          const ok = await copySecretText(secret);
+          if (ok) {
+            copyBtn.textContent = "已复制";
+            setKeyStatus("已复制", "ok");
+            if (copyBtn._copyTimer) clearTimeout(copyBtn._copyTimer);
+            copyBtn._copyTimer = setTimeout(() => {
+              copyBtn.textContent = "复制";
+              copyBtn._copyTimer = null;
+            }, 1500);
+          } else {
+            setKeyStatus("复制失败", "err");
+          }
+          return;
+        }
+        const delBtn = e.target.closest("[data-key-del]");
+        if (delBtn) {
+          const id = delBtn.dataset.keyDel;
+          delBtn.disabled = true;
+          try {
+            const { res, data } = await apiFetch("/api/keys/" + encodeURIComponent(id), {
+              method: "DELETE",
+            });
+            if (res.status === 401 || res.status === 403) {
+              showGate("会话已失效，请重新验证");
+              return;
+            }
+            if (res.ok) {
+              apiKeySecretMap.delete(id);
+              setKeyStatus("已删除", "ok");
+              await loadKeys();
+            } else {
+              setKeyStatus((data && (data.detail || data.error)) || "删除失败", "err");
+            }
+          } catch (_) {
+            setKeyStatus("删除请求失败", "err");
+          } finally {
+            delBtn.disabled = false;
+          }
+        }
+      });
+
+      el.keyForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const name = (el.keyName.value || "").trim();
+        el.btnKeyCreate.disabled = true;
+        setKeyStatus("创建中...", "");
+        try {
+          const { res, data } = await apiFetch("/api/keys", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name }),
+          });
+          if (res.status === 401 || res.status === 403) {
+            showGate("会话已失效，请重新验证");
+            return;
+          }
+          if (res.ok && data && data.key) {
+            if (data.key.id && data.key.key) {
+              apiKeySecretMap.set(String(data.key.id), String(data.key.key));
+            }
+            el.keyName.value = "";
+            setKeyStatus("已创建", "ok");
+            await loadKeys();
+          } else {
+            setKeyStatus((data && (data.detail || data.error)) || "创建失败", "err");
+          }
+        } catch (_) {
+          setKeyStatus("创建请求失败", "err");
+        } finally {
+          el.btnKeyCreate.disabled = false;
+        }
+      });
 
       el.settingsForm.addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -1417,7 +1856,7 @@
           const hits = data && data.result && Array.isArray(data.result.results) ? data.result.results : [];
           const src = (data && data.result && data.result.source) || "-";
           if (res.ok && hits.length > 0) {
-            setAgentStatus("成功 · " + src + " · " + hits.length + " 条 · " + Math.round(data.duration_ms || 0) + " ms", "ok");
+            setAgentStatus("成功 · " + src + " · " + hits.length + " 条 · " + (formatDuration(data.duration_ms || 0) || "0 ms"), "ok");
           } else {
             setAgentStatus((data && data.result && (data.result.error || data.result.message)) || "无结果", "err");
           }

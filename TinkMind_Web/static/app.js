@@ -11,6 +11,10 @@
   const COMPACT_TRIGGER_RATIO = 0.90;
   const RING_CIRCUMFERENCE = 43.98;
   const MAX_CLIENT_TOOL_ROUNDS = 20;
+  const NARROW_SIDEBAR_BREAKPOINT = 1200;
+  const NARROW_SIDEBAR_QUERY = "(max-width: " + NARROW_SIDEBAR_BREAKPOINT + "px)";
+  const SCROLL_BOTTOM_THRESHOLD = 48;
+  const MAX_COMPOSER_TEXTAREA_HEIGHT = 200;
 
   const MAX_CALC_EXPR_LEN = 256;
   const MAX_CALC_AST_DEPTH = 64;
@@ -100,6 +104,9 @@
     renameSessionId: null,
     searchQuery: "",
     sidebarCollapsed: false,
+    desktopSidebarCollapsed: false,
+    isNarrowViewport: false,
+    narrowSidebarOpen: false,
     enableTools: true,
     effortIdx: 1,
     selectedModelId: "TinkMind-1.3B",
@@ -124,6 +131,8 @@
     renderedCodeBlocks: [],
     thinkTimerHandle: null,
     isCompacting: false,
+    chatAutoFollow: true,
+    smoothScrollingToBottom: false,
   };
 
   const $ = (id) => (typeof document !== "undefined" && document.getElementById ? document.getElementById(id) : null);
@@ -131,6 +140,7 @@
   const el = {
     app: $("app"),
     sidebar: $("sidebar"),
+    sidebarBackdrop: $("sidebar-backdrop"),
     brandHome: $("brand-home"),
     sidebarLogoImg: $("sidebar-logo-img"),
     welcomeLogoImg: $("welcome-logo-img"),
@@ -150,6 +160,9 @@
     chatTitleBar: $("chat-title-bar"),
     chatScroll: $("chat-scroll"),
     chatMessages: $("chat-messages"),
+    composerStage: $("composer-stage"),
+    composerCard: $("composer-card"),
+    btnScrollBottom: $("btn-scroll-bottom"),
     chatInput: $("chat-input"),
     btnSend: $("btn-send"),
 
@@ -343,11 +356,111 @@
     } catch (_) {}
   }
 
-  function applySidebarState() {
-    if (el.app) el.app.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
+  function detectNarrowViewport() {
+    if (typeof window === "undefined") return false;
+    if (typeof window.matchMedia === "function") {
+      try {
+        return Boolean(window.matchMedia(NARROW_SIDEBAR_QUERY).matches);
+      } catch (_) {}
+    }
+    if (typeof window.innerWidth === "number" && Number.isFinite(window.innerWidth)) {
+      return window.innerWidth <= NARROW_SIDEBAR_BREAKPOINT;
+    }
+    return false;
+  }
+
+  function withoutSidebarTransition(fn) {
+    if (!el.app || !el.app.classList) {
+      fn();
+      return;
+    }
+    el.app.classList.add("sidebar-no-transition");
     try {
-      localStorage.setItem(STORAGE_KEY_SIDEBAR, state.sidebarCollapsed ? "1" : "0");
-    } catch (_) {}
+      fn();
+      if (typeof el.app.offsetWidth === "number") {
+        void el.app.offsetWidth;
+      }
+    } finally {
+      el.app.classList.remove("sidebar-no-transition");
+    }
+  }
+
+  function applySidebarState(persistDesktop) {
+    if (
+      state.sidebarCollapsed &&
+      el.sidebar &&
+      typeof el.sidebar.contains === "function" &&
+      typeof document !== "undefined" &&
+      document.activeElement &&
+      el.sidebar.contains(document.activeElement) &&
+      typeof document.activeElement.blur === "function"
+    ) {
+      document.activeElement.blur();
+    }
+    if (el.app) {
+      el.app.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
+      el.app.classList.toggle("sidebar-overlay", state.isNarrowViewport);
+    }
+    if (el.sidebar) {
+      if (typeof el.sidebar.setAttribute === "function") {
+        el.sidebar.setAttribute("aria-hidden", state.sidebarCollapsed ? "true" : "false");
+      }
+      if ("inert" in el.sidebar) {
+        el.sidebar.inert = state.sidebarCollapsed;
+      }
+    }
+    if (el.sidebarBackdrop && typeof el.sidebarBackdrop.setAttribute === "function") {
+      el.sidebarBackdrop.setAttribute("aria-hidden", "true");
+    }
+    if (el.btnSidebarExpand && typeof el.btnSidebarExpand.setAttribute === "function") {
+      el.btnSidebarExpand.setAttribute("aria-expanded", state.sidebarCollapsed ? "false" : "true");
+    }
+    if (persistDesktop) {
+      try {
+        localStorage.setItem(STORAGE_KEY_SIDEBAR, state.desktopSidebarCollapsed ? "1" : "0");
+      } catch (_) {}
+    }
+  }
+
+  function setSidebarCollapsed(collapsed) {
+    const next = Boolean(collapsed);
+    if (state.isNarrowViewport) {
+      state.narrowSidebarOpen = !next;
+      state.sidebarCollapsed = next;
+      closeAllPopovers(null);
+      applySidebarState(false);
+    } else {
+      state.desktopSidebarCollapsed = next;
+      state.sidebarCollapsed = next;
+      if (next) closeAllPopovers(null);
+      applySidebarState(true);
+    }
+  }
+
+  function closeNarrowSidebarIfOpen() {
+    if (state.isNarrowViewport && !state.sidebarCollapsed) {
+      setSidebarCollapsed(true);
+    }
+  }
+
+  function syncViewportSidebarMode(isInitial) {
+    const nextNarrow = detectNarrowViewport();
+    const prevNarrow = Boolean(state.isNarrowViewport);
+    state.isNarrowViewport = nextNarrow;
+
+    if (isInitial) {
+      state.narrowSidebarOpen = false;
+      state.sidebarCollapsed = nextNarrow ? true : state.desktopSidebarCollapsed;
+      withoutSidebarTransition(() => applySidebarState(false));
+      return;
+    }
+
+    if (nextNarrow !== prevNarrow) {
+      state.narrowSidebarOpen = false;
+      closeAllPopovers(null);
+      state.sidebarCollapsed = nextNarrow ? true : state.desktopSidebarCollapsed;
+      withoutSidebarTransition(() => applySidebarState(false));
+    }
   }
 
   function loadPrefs() {
@@ -356,7 +469,8 @@
       if (savedTheme === "dark" || savedTheme === "light") {
         state.theme = savedTheme;
       }
-      state.sidebarCollapsed = localStorage.getItem(STORAGE_KEY_SIDEBAR) === "1";
+      state.desktopSidebarCollapsed = localStorage.getItem(STORAGE_KEY_SIDEBAR) === "1";
+      state.sidebarCollapsed = state.desktopSidebarCollapsed;
       const rawPrefs = localStorage.getItem(STORAGE_KEY_PREFS);
       if (rawPrefs) {
         const p = JSON.parse(rawPrefs);
@@ -453,14 +567,28 @@
     try {
       const cleanMsgs = (sess.messages || [])
         .filter((m) => m && !m.pending)
-        .map((m) => ({
-          role: m.role,
-          content: String(m.content || ""),
-          trace: m.trace || undefined,
-          meta: m.meta || undefined,
-          timestamp: m.timestamp || Date.now(),
-          error: Boolean(m.error),
-        }));
+        .map((m) => {
+          const cleanTrace = Array.isArray(m.trace)
+            ? m.trace
+                .filter((t) => t && typeof t === "object")
+                .map((t) => {
+                  const cp = { ...t };
+                  delete cp._startedAt;
+                  delete cp._rawArgs;
+                  return cp;
+                })
+            : undefined;
+          const thinkMs = Number(m.thinkElapsedMs || 0);
+          return {
+            role: m.role,
+            content: String(m.content || ""),
+            trace: cleanTrace,
+            meta: m.meta || undefined,
+            thinkElapsedMs: Number.isFinite(thinkMs) && thinkMs > 0 ? Math.round(thinkMs) : undefined,
+            timestamp: m.timestamp || Date.now(),
+            error: Boolean(m.error),
+          };
+        });
       await fetch("/api/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -587,7 +715,11 @@
 
     const sess = getActiveSession();
     if (el.btnCompactNow) {
-      el.btnCompactNow.disabled = state.isCompacting || !sess || sess.messages.length < 3;
+      el.btnCompactNow.disabled =
+        state.isCompacting ||
+        !sess ||
+        sess.messages.length < 3 ||
+        state.activeStreams.has(sess.id);
     }
   }
 
@@ -642,6 +774,10 @@
     const sess = getActiveSession();
     if (!sess || sess.messages.length < 3) {
       if (!isThresholdTriggered) showToast("对话轮次不足，无需压缩");
+      return false;
+    }
+    if (state.activeStreams.has(sess.id)) {
+      if (!isThresholdTriggered) showToast("正在生成回复，请稍后再压缩");
       return false;
     }
     if (state.isCompacting) return false;
@@ -1223,7 +1359,8 @@
     if (!clean || !el.chatInput) return;
     el.chatInput.value = clean;
     el.chatInput.style.height = "auto";
-    el.chatInput.style.height = Math.min(180, el.chatInput.scrollHeight) + "px";
+    el.chatInput.style.height = Math.min(MAX_COMPOSER_TEXTAREA_HEIGHT, el.chatInput.scrollHeight) + "px";
+    syncComposerLayoutMetrics();
     updateSendButtonState();
     updateContextMeter();
     el.chatInput.focus();
@@ -1361,6 +1498,8 @@
     el.previewIframe.setAttribute("sandbox", "allow-scripts");
     el.previewIframe.srcdoc = buildSandboxedSrcdoc(state.previewLang, state.previewCode);
     el.previewDrawer.classList.remove("hidden");
+    syncComposerLayoutMetrics();
+    syncScrollBottomButton();
   }
 
   function sanitizeSafeUrl(rawUrl) {
@@ -1383,7 +1522,7 @@
     targetBlocks.push({ lang: cleanLang, code: cleanCode });
     const canPreview = isPreviewableLang(cleanLang, cleanCode);
     return (
-      '<div class="code-block">' +
+      '<div class="code-block" data-code-lang="' + escapeHtml(cleanLang) + '">' +
         '<div class="code-block-header">' +
           "<span>" + escapeHtml(cleanLang) + "</span>" +
           '<div class="code-block-actions">' +
@@ -1408,6 +1547,124 @@
     return -1;
   }
 
+  const BARE_LATEX_MATH_ENVS = new Set([
+    "equation", "equation*",
+    "align", "align*",
+    "alignat", "alignat*",
+    "gather", "gather*",
+    "aligned", "gathered",
+    "cases",
+    "matrix", "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix",
+    "CD",
+  ]);
+
+  function matchFenceOpenLine(line, allowListIndent) {
+    const bqM = line.match(/^(\s{0,3}(?:>\s*)+)(\s*)(`{3,}|~{3,})(.*)$/);
+    if (bqM) {
+      const marker = bqM[3];
+      const info = bqM[4] || "";
+      if (marker[0] === "`" && info.includes("`")) return null;
+      const bqDepth = (bqM[1].match(/>/g) || []).length;
+      return {
+        prefix: bqM[1] + bqM[2],
+        bqDepth,
+        indentLen: bqM[2].length,
+        marker,
+        info,
+        isTopLevel: false,
+      };
+    }
+    const maxIndent = allowListIndent ? 8 : 3;
+    const m = line.match(/^(\s*)(`{3,}|~{3,})(.*)$/);
+    if (!m) return null;
+    const indent = m[1];
+    if (indent.includes("\t")) {
+      if (!allowListIndent) return null;
+    } else if (indent.length > maxIndent) {
+      return null;
+    }
+    const marker = m[2];
+    const info = m[3] || "";
+    if (marker[0] === "`" && info.includes("`")) return null;
+    return {
+      prefix: indent,
+      bqDepth: 0,
+      indentLen: indent.length,
+      marker,
+      info,
+      isTopLevel: !indent.includes("\t") && indent.length <= 3,
+    };
+  }
+
+  function stripFenceLinePrefix(line, bqDepth, indentLen) {
+    let s = line;
+    for (let d = 0; d < bqDepth; d++) {
+      const m = s.match(/^\s{0,3}>\s?(.*)$/);
+      if (!m) break;
+      s = m[1];
+    }
+    if (indentLen > 0) {
+      let cut = 0;
+      while (cut < indentLen && cut < s.length && (s[cut] === " " || s[cut] === "\t")) cut++;
+      s = s.slice(cut);
+    }
+    return s;
+  }
+
+  function isFenceCloseLine(line, fenceChar, fenceLen, bqDepth, indentLen) {
+    let s = line;
+    if (bqDepth > 0) {
+      for (let d = 0; d < bqDepth; d++) {
+        const m = s.match(/^\s{0,3}>\s?(.*)$/);
+        if (!m) return false;
+        s = m[1];
+      }
+    }
+    const cm = s.match(/^(\s*)(`{3,}|~{3,})\s*$/);
+    if (!cm) return false;
+    if (cm[1].length > indentLen + 3) return false;
+    return cm[2][0] === fenceChar && cm[2].length >= fenceLen;
+  }
+
+  function findClosingLatexEnv(src, fromIdx, envName) {
+    const openTag = "\\begin{" + envName + "}";
+    const closeTag = "\\end{" + envName + "}";
+    let depth = 1;
+    let pos = fromIdx;
+    while (pos < src.length) {
+      const nextClose = src.indexOf(closeTag, pos);
+      if (nextClose === -1) return -1;
+      const nextOpen = src.indexOf(openTag, pos);
+      if (nextOpen !== -1 && nextOpen < nextClose) {
+        let bs = 0;
+        for (let k = nextOpen - 1; k >= 0 && src.charCodeAt(k) === 92; k--) bs++;
+        if (bs % 2 === 0) depth++;
+        pos = nextOpen + openTag.length;
+        continue;
+      }
+      let bs = 0;
+      for (let k = nextClose - 1; k >= 0 && src.charCodeAt(k) === 92; k--) bs++;
+      if (bs % 2 === 0) {
+        depth--;
+        if (depth === 0) return nextClose;
+      }
+      pos = nextClose + closeTag.length;
+    }
+    return -1;
+  }
+
+  function stripBlockquoteFromMath(src, openIdx, rawExpr) {
+    if (!rawExpr.includes("\n")) return rawExpr.trim();
+    const lineStart = src.lastIndexOf("\n", openIdx - 1) + 1;
+    const beforeOnLine = src.slice(lineStart, openIdx);
+    if (!/^\s{0,3}(?:>\s?)+$/.test(beforeOnLine)) return rawExpr.trim();
+    return rawExpr
+      .split("\n")
+      .map((ln) => ln.replace(/^\s{0,3}(?:>\s?)+/, ""))
+      .join("\n")
+      .trim();
+  }
+
   function protectCodeAndMath(rawText) {
     let tokPrefix = "TMTOK";
     while (rawText.includes(tokPrefix)) tokPrefix += "X";
@@ -1416,7 +1673,7 @@
     const inlineCodes = [];
     const mathSpans = [];
 
-    // 1. Protect fenced code blocks (``` or ~~~, including unclosed trailing fence mid-stream)
+    // 1. Protect fenced code blocks (``` or ~~~, including list-indented, blockquoted, and unclosed mid-stream)
     const lines = rawText.split(/\r?\n/);
     const nonFenceSegments = [];
     let textBuf = [];
@@ -1424,6 +1681,10 @@
     let fenceChar = "`";
     let fenceLen = 3;
     let fenceLang = "text";
+    let fencePrefix = "";
+    let fenceBqDepth = 0;
+    let fenceIndentLen = 0;
+    let inListCtx = false;
     let codeBuf = [];
 
     const flushTextBuf = () => {
@@ -1436,41 +1697,42 @@
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       if (!inFence) {
-        const openM = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
-        if (openM) {
-          const marker = openM[1];
-          const info = openM[2] || "";
-          // Backtick info strings cannot contain backticks in CommonMark
-          if (marker[0] === "`" && info.includes("`")) {
-            textBuf.push(line);
-            continue;
-          }
+        const open = matchFenceOpenLine(line, inListCtx);
+        if (open) {
           flushTextBuf();
           inFence = true;
-          fenceChar = marker[0];
-          fenceLen = marker.length;
-          fenceLang = (info.trim().split(/\s+/)[0] || "text").trim() || "text";
+          fenceChar = open.marker[0];
+          fenceLen = open.marker.length;
+          fenceLang = (open.info.trim().split(/\s+/)[0] || "text").trim() || "text";
+          fencePrefix = open.prefix;
+          fenceBqDepth = open.bqDepth;
+          fenceIndentLen = open.indentLen;
           codeBuf = [];
           continue;
         }
+        const trimmed = line.trim();
+        if (/^\s{0,3}(?:[-*+]|\d+[.)])\s+/.test(line) && !/^\s{0,3}(?:[-*]\s*){3,}$/.test(line)) {
+          inListCtx = true;
+        } else if (trimmed !== "" && !/^(?: {2,}|\t)/.test(line)) {
+          inListCtx = false;
+        }
         textBuf.push(line);
       } else {
-        const closeMatch = line.match(/^\s{0,3}(`{3,}|~{3,})\s*$/);
-        if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        if (isFenceCloseLine(line, fenceChar, fenceLen, fenceBqDepth, fenceIndentLen)) {
           const id = fencedBlocks.length;
           fencedBlocks.push({ lang: fenceLang, code: codeBuf.join("\n") });
-          nonFenceSegments.push(tokPrefix + "CB" + id + "END");
+          nonFenceSegments.push(fencePrefix + tokPrefix + "CB" + id + "END");
           inFence = false;
           codeBuf = [];
           continue;
         }
-        codeBuf.push(line);
+        codeBuf.push(stripFenceLinePrefix(line, fenceBqDepth, fenceIndentLen));
       }
     }
     if (inFence) {
       const id = fencedBlocks.length;
       fencedBlocks.push({ lang: fenceLang, code: codeBuf.join("\n") });
-      nonFenceSegments.push(tokPrefix + "CB" + id + "END");
+      nonFenceSegments.push(fencePrefix + tokPrefix + "CB" + id + "END");
     } else {
       flushTextBuf();
     }
@@ -1478,60 +1740,78 @@
     const codeProtectedText = nonFenceSegments.join("\n");
 
     // 2. Protect inline code spans (`...`) BEFORE math extraction
-    let afterInlineCode = "";
-    for (let i = 0; i < codeProtectedText.length; i++) {
-      const ch = codeProtectedText[i];
-      if (ch === "\\" && i + 1 < codeProtectedText.length && codeProtectedText[i + 1] === "`") {
-        afterInlineCode += "\\`";
-        i++;
-        continue;
-      }
-      if (ch === "`") {
-        let tickCount = 1;
-        while (i + tickCount < codeProtectedText.length && codeProtectedText[i + tickCount] === "`") {
-          tickCount++;
+    let afterInlineCode = codeProtectedText;
+    if (codeProtectedText.indexOf("`") !== -1) {
+      const icParts = [];
+      let plainStart = 0;
+      let noMoreSingleBacktick = false;
+      for (let i = 0; i < codeProtectedText.length; i++) {
+        const ch = codeProtectedText[i];
+        if (ch === "\\" && i + 1 < codeProtectedText.length && codeProtectedText[i + 1] === "`") {
+          i++;
+          continue;
         }
-        const closePos = findMatchingBackticks(codeProtectedText, i + tickCount, tickCount);
-        if (closePos !== -1) {
-          let inner = codeProtectedText.slice(i + tickCount, closePos);
-          if (!inner.includes("\n\n")) {
-            inner = inner.replace(/\r?\n/g, " ");
-            if (inner.length >= 2 && inner.startsWith(" ") && inner.endsWith(" ") && inner.trim().length > 0) {
-              inner = inner.slice(1, -1);
-            }
-            const id = inlineCodes.length;
-            inlineCodes.push(inner);
-            afterInlineCode += tokPrefix + "IC" + id + "END";
-            i = closePos + tickCount - 1;
-            continue;
+        if (ch === "`") {
+          let tickCount = 1;
+          while (i + tickCount < codeProtectedText.length && codeProtectedText[i + tickCount] === "`") {
+            tickCount++;
           }
+          let closePos = -1;
+          if (!(tickCount === 1 && noMoreSingleBacktick)) {
+            closePos = findMatchingBackticks(codeProtectedText, i + tickCount, tickCount);
+            if (closePos === -1 && tickCount === 1) noMoreSingleBacktick = true;
+          }
+          if (closePos !== -1) {
+            let inner = codeProtectedText.slice(i + tickCount, closePos);
+            if (!inner.includes("\n\n")) {
+              inner = inner.replace(/\r?\n/g, " ");
+              if (inner.length >= 2 && inner.startsWith(" ") && inner.endsWith(" ") && inner.trim().length > 0) {
+                inner = inner.slice(1, -1);
+              }
+              if (i > plainStart) icParts.push(codeProtectedText.slice(plainStart, i));
+              const id = inlineCodes.length;
+              inlineCodes.push(inner);
+              icParts.push(tokPrefix + "IC" + id + "END");
+              i = closePos + tickCount - 1;
+              plainStart = i + 1;
+              continue;
+            }
+          }
+          i += tickCount - 1;
         }
-        afterInlineCode += "`".repeat(tickCount);
-        i += tickCount - 1;
-        continue;
       }
-      afterInlineCode += ch;
+      if (plainStart < codeProtectedText.length) {
+        icParts.push(codeProtectedText.slice(plainStart));
+      }
+      afterInlineCode = icParts.join("");
     }
 
-    // 3. Extract math spans ($$...$$, \[...\], \(...\), and currency-guarded $...$)
+    // 3. Extract math spans ($$...$$, \[...\], \(...\), bare \begin{env}...\end{env}, and currency-guarded $...$)
     const findClosing = (src, startIdx, delim, allowNewlines) => {
-      for (let k = startIdx; k <= src.length - delim.length; k++) {
-        if (!allowNewlines && src[k] === "\n") return -1;
-        if (src[k] === "\\" && k + 1 < src.length) {
-          if (src[k + 1] === "\\") {
+      const d0 = delim.charCodeAt(0);
+      const d1 = delim.length > 1 ? delim.charCodeAt(1) : -1;
+      const isDollar = d0 === 36;
+      const isCloseParen = delim === "\\)";
+      const limit = src.length - delim.length;
+      for (let k = startIdx; k <= limit; k++) {
+        const code = src.charCodeAt(k);
+        if (!allowNewlines && code === 10) return -1;
+        if (code === 92 && k + 1 < src.length) {
+          const nextCode = src.charCodeAt(k + 1);
+          if (nextCode === 92) {
             k++;
             continue;
           }
-          if (delim.startsWith("$") && src[k + 1] === "$") {
+          if (isDollar && nextCode === 36) {
             k++;
             continue;
           }
         }
-        if (src.startsWith(delim, k)) {
-          if (delim === "$" && src[k + 1] === "$") continue;
+        if (code === d0 && (d1 === -1 || src.charCodeAt(k + 1) === d1)) {
+          if (delim === "$" && src.charCodeAt(k + 1) === 36) continue;
           return k;
         }
-        if (allowNewlines && src[k] === "\n" && src[k + 1] === "\n" && delim === "\\)") {
+        if (allowNewlines && code === 10 && src.charCodeAt(k + 1) === 10 && isCloseParen) {
           return -1;
         }
       }
@@ -1565,74 +1845,121 @@
       return -1;
     };
 
-    let afterMath = "";
-    for (let i = 0; i < afterInlineCode.length; i++) {
-      const ch = afterInlineCode[i];
-      if (ch === "\\" && i + 1 < afterInlineCode.length) {
-        const nxt = afterInlineCode[i + 1];
-        if (nxt === "\\" || nxt === "$") {
-          afterMath += ch + nxt;
-          i++;
-          continue;
-        }
-        if (nxt === "[") {
-          const closeIdx = findClosing(afterInlineCode, i + 2, "\\]", true);
-          if (closeIdx !== -1) {
-            const expr = afterInlineCode.slice(i + 2, closeIdx).trim();
-            if (expr) {
-              const id = mathSpans.length;
-              mathSpans.push({ expr, displayMode: true });
-              afterMath += tokPrefix + "MD" + id + "END";
-              i = closeIdx + 1;
-              continue;
+    let afterMath = afterInlineCode;
+    if (afterInlineCode.indexOf("$") !== -1 || afterInlineCode.indexOf("\\") !== -1) {
+      const mathParts = [];
+      let plainStart = 0;
+      let noMoreDoubleDollar = false;
+      let noMoreCloseBracket = false;
+      let noMoreCloseParen = false;
+      const noMoreEndEnv = new Set();
+      for (let i = 0; i < afterInlineCode.length; i++) {
+        const ch = afterInlineCode[i];
+        if (ch === "\\" && i + 1 < afterInlineCode.length) {
+          const nxt = afterInlineCode[i + 1];
+          if (nxt === "\\" || nxt === "$") {
+            i++;
+            continue;
+          }
+          if (nxt === "[" && !noMoreCloseBracket) {
+            const closeIdx = findClosing(afterInlineCode, i + 2, "\\]", true);
+            if (closeIdx !== -1) {
+              const expr = stripBlockquoteFromMath(afterInlineCode, i, afterInlineCode.slice(i + 2, closeIdx));
+              if (expr) {
+                if (i > plainStart) mathParts.push(afterInlineCode.slice(plainStart, i));
+                const id = mathSpans.length;
+                mathSpans.push({ expr, displayMode: true });
+                mathParts.push(tokPrefix + "MD" + id + "END");
+                i = closeIdx + 1;
+                plainStart = i + 1;
+                continue;
+              }
+            } else {
+              noMoreCloseBracket = true;
+            }
+          }
+          if (nxt === "(" && !noMoreCloseParen) {
+            const closeIdx = findClosing(afterInlineCode, i + 2, "\\)", true);
+            if (closeIdx !== -1) {
+              const expr = afterInlineCode.slice(i + 2, closeIdx).trim();
+              if (expr) {
+                if (i > plainStart) mathParts.push(afterInlineCode.slice(plainStart, i));
+                const id = mathSpans.length;
+                mathSpans.push({ expr, displayMode: false });
+                mathParts.push(tokPrefix + "MI" + id + "END");
+                i = closeIdx + 1;
+                plainStart = i + 1;
+                continue;
+              }
+            } else if (afterInlineCode.indexOf("\\)", i + 2) === -1) {
+              noMoreCloseParen = true;
+            }
+          }
+          if (nxt === "b" && afterInlineCode.startsWith("\\begin{", i)) {
+            const envM = afterInlineCode.slice(i + 7, i + 32).match(/^([a-zA-Z]+\*?)\}/);
+            if (envM && BARE_LATEX_MATH_ENVS.has(envM[1]) && !noMoreEndEnv.has(envM[1])) {
+              const envName = envM[1];
+              const openEnd = i + 7 + envName.length + 1;
+              const closeIdx = findClosingLatexEnv(afterInlineCode, openEnd, envName);
+              if (closeIdx !== -1) {
+                const fullEnd = closeIdx + 5 + envName.length + 1; // "\end{" + envName + "}"
+                const expr = stripBlockquoteFromMath(afterInlineCode, i, afterInlineCode.slice(i, fullEnd));
+                if (expr) {
+                  if (i > plainStart) mathParts.push(afterInlineCode.slice(plainStart, i));
+                  const id = mathSpans.length;
+                  mathSpans.push({ expr, displayMode: true });
+                  mathParts.push(tokPrefix + "MD" + id + "END");
+                  i = fullEnd - 1;
+                  plainStart = i + 1;
+                  continue;
+                }
+              } else {
+                noMoreEndEnv.add(envName);
+              }
             }
           }
         }
-        if (nxt === "(") {
-          const closeIdx = findClosing(afterInlineCode, i + 2, "\\)", false);
-          if (closeIdx !== -1) {
-            const expr = afterInlineCode.slice(i + 2, closeIdx).trim();
-            if (expr) {
-              const id = mathSpans.length;
-              mathSpans.push({ expr, displayMode: false });
-              afterMath += tokPrefix + "MI" + id + "END";
-              i = closeIdx + 1;
-              continue;
+
+        if (ch === "$") {
+          if (afterInlineCode[i + 1] === "$") {
+            if (!noMoreDoubleDollar) {
+              const closeIdx = findClosing(afterInlineCode, i + 2, "$$", true);
+              if (closeIdx !== -1) {
+                const expr = stripBlockquoteFromMath(afterInlineCode, i, afterInlineCode.slice(i + 2, closeIdx));
+                if (expr) {
+                  if (i > plainStart) mathParts.push(afterInlineCode.slice(plainStart, i));
+                  const id = mathSpans.length;
+                  mathSpans.push({ expr, displayMode: true });
+                  mathParts.push(tokPrefix + "MD" + id + "END");
+                  i = closeIdx + 1;
+                  plainStart = i + 1;
+                  continue;
+                }
+              } else {
+                noMoreDoubleDollar = true;
+              }
             }
+            // Unclosed $$ (e.g. streaming): keep literal
+            i++;
+            continue;
+          }
+          const closeIdx = findClosingSingleDollar(afterInlineCode, i + 1);
+          if (closeIdx !== -1) {
+            const expr = afterInlineCode.slice(i + 1, closeIdx);
+            if (i > plainStart) mathParts.push(afterInlineCode.slice(plainStart, i));
+            const id = mathSpans.length;
+            mathSpans.push({ expr, displayMode: false });
+            mathParts.push(tokPrefix + "MI" + id + "END");
+            i = closeIdx;
+            plainStart = i + 1;
+            continue;
           }
         }
       }
-
-      if (ch === "$") {
-        if (afterInlineCode[i + 1] === "$") {
-          const closeIdx = findClosing(afterInlineCode, i + 2, "$$", true);
-          if (closeIdx !== -1) {
-            const expr = afterInlineCode.slice(i + 2, closeIdx).trim();
-            if (expr) {
-              const id = mathSpans.length;
-              mathSpans.push({ expr, displayMode: true });
-              afterMath += tokPrefix + "MD" + id + "END";
-              i = closeIdx + 1;
-              continue;
-            }
-          }
-          // Unclosed $$ (e.g. streaming): keep literal
-          afterMath += "$$";
-          i++;
-          continue;
-        }
-        const closeIdx = findClosingSingleDollar(afterInlineCode, i + 1);
-        if (closeIdx !== -1) {
-          const expr = afterInlineCode.slice(i + 1, closeIdx);
-          const id = mathSpans.length;
-          mathSpans.push({ expr, displayMode: false });
-          afterMath += tokPrefix + "MI" + id + "END";
-          i = closeIdx;
-          continue;
-        }
+      if (plainStart < afterInlineCode.length) {
+        mathParts.push(afterInlineCode.slice(plainStart));
       }
-
-      afterMath += ch;
+      afterMath = mathParts.join("");
     }
 
     return {
@@ -1732,6 +2059,12 @@
           } else if (attrName === "checked" || attrName === "disabled") {
             attrParts.push(attrName + '=""');
           }
+        } else if (tag === "ol") {
+          if (attrName === "start" && /^\d+$/.test(attrVal)) {
+            attrParts.push('start="' + attrVal + '"');
+          } else if (attrName === "class" && /^[a-zA-Z0-9 _-]+$/.test(attrVal)) {
+            attrParts.push('class="' + escapeHtml(attrVal) + '"');
+          }
         } else if (tag === "div" || tag === "span" || tag === "ul" || tag === "li") {
           if (attrName === "class" && /^[a-zA-Z0-9 _-]+$/.test(attrVal)) {
             attrParts.push('class="' + escapeHtml(attrVal) + '"');
@@ -1752,7 +2085,7 @@
     const dp = typeof DOMPurify !== "undefined" ? DOMPurify : null;
     if (dp && dp.isSupported && typeof dp.sanitize === "function") {
       return dp.sanitize(rawHtml, {
-        ADD_ATTR: ["target", "rel"],
+        ADD_ATTR: ["target", "rel", "start"],
         FORBID_TAGS: ["script", "style", "iframe", "object", "embed", "form"],
         FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover", "onfocus", "onblur"],
       });
@@ -1760,16 +2093,32 @@
     return fallbackSanitizeHtml(rawHtml);
   }
 
+  const KATEX_CACHE_MAX = 2000;
+  const katexFormulaCache = new Map();
+
   function renderKatexFormula(expr, displayMode) {
     const k = typeof katex !== "undefined" ? katex : null;
     if (k && typeof k.renderToString === "function") {
+      const cacheKey = (displayMode ? "D:" : "I:") + expr;
+      const cached = katexFormulaCache.get(cacheKey);
+      if (cached !== undefined) {
+        katexFormulaCache.delete(cacheKey);
+        katexFormulaCache.set(cacheKey, cached);
+        return cached;
+      }
       try {
-        return k.renderToString(expr, {
+        const rendered = k.renderToString(expr, {
           throwOnError: false,
           displayMode: Boolean(displayMode),
           trust: false,
           strict: false,
         });
+        if (katexFormulaCache.size >= KATEX_CACHE_MAX) {
+          const oldestKey = katexFormulaCache.keys().next().value;
+          if (oldestKey !== undefined) katexFormulaCache.delete(oldestKey);
+        }
+        katexFormulaCache.set(cacheKey, rendered);
+        return rendered;
       } catch (_) {}
     }
     return displayMode
@@ -1795,10 +2144,10 @@
 
     html = sanitizeMarkdownHtml(html);
 
-    // Restore display math (unwrap enclosing <p>...</p> when sole child)
-    const mdRe = new RegExp("(?:<p>\\s*)?" + tokPrefix + "MD(\\d+)END(?:\\s*</p>)?", "g");
-    html = html.replace(mdRe, (_, idx) => {
-      const item = mathSpans[Number(idx)];
+    // Restore display math (unwrap enclosing <p>...</p> only when sole child)
+    const mdRe = new RegExp("<p>\\s*" + tokPrefix + "MD(\\d+)END\\s*</p>|" + tokPrefix + "MD(\\d+)END", "g");
+    html = html.replace(mdRe, (_, idx1, idx2) => {
+      const item = mathSpans[Number(idx1 !== undefined ? idx1 : idx2)];
       return item ? renderKatexFormula(item.expr, true) : "";
     });
 
@@ -1809,9 +2158,13 @@
       return item ? renderKatexFormula(item.expr, false) : "";
     });
 
-    // Restore fenced code blocks (unwrap enclosing <p>...</p>)
-    const cbRe = new RegExp("(?:<p>\\s*)?" + tokPrefix + "CB(\\d+)END(?:\\s*</p>)?", "g");
-    html = html.replace(cbRe, (_, idx) => {
+    // Restore fenced code blocks (unwrap enclosing <p>...</p> or <pre><code>...</code></pre> only when sole child)
+    const cbRe = new RegExp(
+      "<p>\\s*" + tokPrefix + "CB(\\d+)END\\s*</p>|<pre><code>\\s*" + tokPrefix + "CB(\\d+)END\\s*</code></pre>|" + tokPrefix + "CB(\\d+)END",
+      "g"
+    );
+    html = html.replace(cbRe, (_, idx1, idx2, idx3) => {
+      const idx = idx1 !== undefined ? idx1 : (idx2 !== undefined ? idx2 : idx3);
       const blk = fencedBlocks[Number(idx)];
       return blk ? renderCodeBlockHtml(blk.lang, blk.code, codeBlocks) : "";
     });
@@ -1826,27 +2179,596 @@
     return html;
   }
 
-  // ==================== Trace & Message Rendering ====================
-
-  function formatDurationSec(ms) {
-    if (!ms || ms < 0) return "";
-    return (ms / 1000).toFixed(1) + "s";
+  function isGfmTableDelimiterLine(line) {
+    if (!line || !line.includes("|") || !line.includes("-")) return false;
+    return /^\s*\|?\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)*\|?\s*$/.test(line);
   }
 
-  function renderTraceHtml(msg, isStreaming, hasAnswer) {
-    const trace = msg && Array.isArray(msg.trace) ? msg.trace : [];
-    if (trace.length === 0) return "";
+  function hasPipeOutsideCodeAndMath(line) {
+    if (!line || line.indexOf("|") === -1) return false;
+    for (let j = 0; j < line.length; j++) {
+      const ch = line[j];
+      if (ch === "\\" && j + 1 < line.length) {
+        const nxt = line[j + 1];
+        if (nxt === "(") {
+          const end = line.indexOf("\\)", j + 2);
+          if (end !== -1) { j = end + 1; continue; }
+        } else if (nxt === "[") {
+          const end = line.indexOf("\\]", j + 2);
+          if (end !== -1) { j = end + 1; continue; }
+        }
+        j++;
+        continue;
+      }
+      if (ch === "`") {
+        let ticks = 1;
+        while (j + ticks < line.length && line[j + ticks] === "`") ticks++;
+        const closeTick = findMatchingBackticks(line, j + ticks, ticks);
+        if (closeTick !== -1) {
+          j = closeTick + ticks - 1;
+          continue;
+        }
+        j += ticks - 1;
+        continue;
+      }
+      if (ch === "$") {
+        if (line[j + 1] === "$") {
+          let end = -1;
+          for (let k = j + 2; k < line.length - 1; k++) {
+            if (line[k] === "\\" && k + 1 < line.length) { k++; continue; }
+            if (line[k] === "$" && line[k + 1] === "$") { end = k; break; }
+          }
+          if (end !== -1) { j = end + 1; continue; }
+          return false;
+        }
+        if (j + 1 < line.length && line[j + 1] !== " " && line[j + 1] !== "\t") {
+          let end = -1;
+          for (let k = j + 1; k < line.length; k++) {
+            if (line[k] === "\\") { k++; continue; }
+            if (line[k] === "$") {
+              if (line[k + 1] === "$") break;
+              if (line[k - 1] !== " " && line[k - 1] !== "\t" && !(k + 1 < line.length && line[k + 1] >= "0" && line[k + 1] <= "9")) {
+                end = k;
+              }
+              break;
+            }
+          }
+          if (end !== -1) { j = end; continue; }
+        }
+      }
+      if (ch === "|") return true;
+    }
+    return false;
+  }
 
-    const thinkSteps = trace.filter((s) => s.type === "think" && String(s.text || "").trim());
-    const narrationSteps = trace.filter((s) => s.type === "narration" && String(s.text || "").trim());
-    const toolSteps = trace.filter((s) => s.type === "tool");
-    const isLiveThink = isStreaming && trace.some((s) => s.type === "think" && !s.closed);
-    const hasRunningTool = isStreaming && toolSteps.some((t) => t.status === "running");
+  function isGfmTableStart(lines, idx) {
+    if (idx + 1 >= lines.length) return false;
+    return hasPipeOutsideCodeAndMath(lines[idx]) && isGfmTableDelimiterLine(lines[idx + 1]);
+  }
+
+  function lineHasMathMarker(line) {
+    if (!line) return false;
+    return (
+      line.indexOf("$") !== -1 ||
+      line.indexOf("\\(") !== -1 ||
+      line.indexOf("\\[") !== -1 ||
+      line.indexOf("\\begin{") !== -1
+    );
+  }
+
+  function hasBalancedInlineDelimiters(chunk) {
+    let boldStar = 0;
+    let singleStar = 0;
+    let boldUnder = 0;
+    let strike = 0;
+    let bracketDepth = 0;
+    let openAngle = false;
+    for (let j = 0; j < chunk.length; j++) {
+      const ch = chunk[j];
+      if (ch === "\\" && j + 1 < chunk.length) {
+        const nxt = chunk[j + 1];
+        if (nxt === "(") {
+          const end = chunk.indexOf("\\)", j + 2);
+          if (end !== -1) { j = end + 1; continue; }
+          return false;
+        }
+        if (nxt === "[") {
+          const end = chunk.indexOf("\\]", j + 2);
+          if (end !== -1) { j = end + 1; continue; }
+          return false;
+        }
+        j++;
+        continue;
+      }
+      if (ch === "`") {
+        let ticks = 1;
+        while (j + ticks < chunk.length && chunk[j + ticks] === "`") ticks++;
+        const closeTick = findMatchingBackticks(chunk, j + ticks, ticks);
+        if (closeTick !== -1) {
+          j = closeTick + ticks - 1;
+          continue;
+        }
+        j += ticks - 1;
+        continue;
+      }
+      if (ch === "$") {
+        if (chunk[j + 1] === "$") {
+          let end = -1;
+          for (let k = j + 2; k < chunk.length - 1; k++) {
+            if (chunk[k] === "\\" && k + 1 < chunk.length) { k++; continue; }
+            if (chunk[k] === "$" && chunk[k + 1] === "$") { end = k; break; }
+          }
+          if (end !== -1) { j = end + 1; continue; }
+          return false;
+        }
+        if (j + 1 < chunk.length && chunk[j + 1] !== " " && chunk[j + 1] !== "\t" && chunk[j + 1] !== "\n") {
+          let end = -1;
+          for (let k = j + 1; k < chunk.length; k++) {
+            if (chunk[k] === "\n") break;
+            if (chunk[k] === "\\") { k++; continue; }
+            if (chunk[k] === "$") {
+              if (chunk[k + 1] === "$") break;
+              if (chunk[k - 1] !== " " && chunk[k - 1] !== "\t" && !(k + 1 < chunk.length && chunk[k + 1] >= "0" && chunk[k + 1] <= "9")) {
+                end = k;
+              }
+              break;
+            }
+          }
+          if (end !== -1) { j = end; continue; }
+        }
+      }
+      if (ch === "*" && chunk[j + 1] === "*") { boldStar++; j++; continue; }
+      if (ch === "*") { singleStar++; continue; }
+      if (ch === "_" && chunk[j + 1] === "_") { boldUnder++; j++; continue; }
+      if (ch === "~" && chunk[j + 1] === "~") { strike++; j++; continue; }
+      if (ch === "[") { bracketDepth++; continue; }
+      if (ch === "]" && bracketDepth > 0) { bracketDepth--; continue; }
+      if (ch === "<" && j + 1 < chunk.length && /[a-zA-Z/]/.test(chunk[j + 1])) { openAngle = true; continue; }
+      if (ch === ">" && openAngle) { openAngle = false; continue; }
+    }
+    return boldStar % 2 === 0 && singleStar % 2 === 0 && boldUnder % 2 === 0 && strike % 2 === 0 && bracketDepth === 0 && !openAngle;
+  }
+
+  function hasClosingBackticksBeforeBlank(lines, startLineIdx, startCol, targetLen) {
+    if (findMatchingBackticks(lines[startLineIdx], startCol, targetLen) !== -1) return true;
+    for (let k = startLineIdx + 1; k < lines.length; k++) {
+      if (lines[k].trim() === "") return false;
+      if (findMatchingBackticks(lines[k], 0, targetLen) !== -1) return true;
+    }
+    return false;
+  }
+
+  function hasClosingParenBeforeBlank(lines, startLineIdx, startCol) {
+    if (lines[startLineIdx].indexOf("\\)", startCol) !== -1) return true;
+    for (let k = startLineIdx + 1; k < lines.length; k++) {
+      if (lines[k].trim() === "") return false;
+      if (lines[k].indexOf("\\)") !== -1) return true;
+    }
+    return false;
+  }
+
+  function splitMarkdownStableBlockEntries(rawText) {
+    const text = String(rawText == null ? "" : rawText);
+    if (!text.trim()) return [];
+    const lines = text.split(/\r?\n/);
+
+    // Fall back to single block if reference-style link definitions appear outside fences
+    let scanFence = false;
+    let scanFenceChar = "`";
+    let scanFenceLen = 3;
+    let scanFenceBqDepth = 0;
+    let scanFenceIndentLen = 0;
+    let scanInListCtx = false;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!scanFence) {
+        const open = matchFenceOpenLine(line, scanInListCtx);
+        if (open) {
+          scanFence = true;
+          scanFenceChar = open.marker[0];
+          scanFenceLen = open.marker.length;
+          scanFenceBqDepth = open.bqDepth;
+          scanFenceIndentLen = open.indentLen;
+          continue;
+        }
+        if (/^\s{0,3}(?:[-*+]|\d+[.)])\s+/.test(line) && !/^\s{0,3}(?:[-*]\s*){3,}$/.test(line)) {
+          scanInListCtx = true;
+        } else if (line.trim() !== "" && !/^(?: {2,}|\t)/.test(line)) {
+          scanInListCtx = false;
+        }
+        if (/^\s{0,3}\[[^\]]+\]:\s*\S/.test(line)) {
+          return [{ text, tightAfter: "" }];
+        }
+      } else {
+        if (isFenceCloseLine(line, scanFenceChar, scanFenceLen, scanFenceBqDepth, scanFenceIndentLen)) {
+          scanFence = false;
+        }
+      }
+    }
+
+    const entries = [];
+    let buf = [];
+    let bufHasNonBlank = false;
+    let bufStartsOrderedOne = false;
+    let bufListKind = "";
+    let bufOlNextNum = 0;
+    let bufIsQuote = false;
+    let inTable = false;
+    let bufHasMath = false;
+    let inFence = false;
+    let fenceChar = "`";
+    let fenceLen = 3;
+    let fenceTopLevel = true;
+    let fenceBqDepth = 0;
+    let fenceIndentLen = 0;
+    let inDisplayDollar = false;
+    let inDisplayBracket = false;
+    let inLatexEnv = "";
+    let latexEnvDepth = 0;
+    let inInlineCodeTicks = 0;
+    let inInlineParen = false;
+
+    const isTopUlItem = (ln) => /^[-*+]\s+/.test(ln) && !/^(?:[-*]\s*){3,}$/.test(ln);
+    const matchTopOlItem = (ln) => ln.match(/^(\d+)[.)]\s+/);
+    const isProtectedSpan = () =>
+      inDisplayDollar || inDisplayBracket || Boolean(inLatexEnv) || inInlineCodeTicks > 0 || inInlineParen;
+    const isListOrQuoteOrTable = () => Boolean(bufListKind) || bufIsQuote || inTable;
+
+    const flushBlock = (tightAfter) => {
+      if (bufHasNonBlank) {
+        const chunk = buf.join("\n").trim();
+        if (chunk) entries.push({ text: chunk, tightAfter: tightAfter || "" });
+      }
+      buf = [];
+      bufHasNonBlank = false;
+      bufStartsOrderedOne = false;
+      bufListKind = "";
+      bufOlNextNum = 0;
+      bufIsQuote = false;
+      inTable = false;
+      bufHasMath = false;
+    };
+
+    const findNextNonBlankLine = (fromIdx) => {
+      for (let k = fromIdx; k < lines.length; k++) {
+        if (lines[k].trim() !== "") return lines[k];
+      }
+      return null;
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const trimmed = line.trim();
+
+      if (inFence) {
+        buf.push(line);
+        if (trimmed) bufHasNonBlank = true;
+        if (isFenceCloseLine(line, fenceChar, fenceLen, fenceBqDepth, fenceIndentLen)) {
+          inFence = false;
+          if (fenceTopLevel && !isListOrQuoteOrTable()) {
+            const nxt = findNextNonBlankLine(i + 1);
+            if (nxt !== null && !/^(?: {2,}|\t)/.test(nxt)) {
+              flushBlock("");
+            }
+          }
+        }
+        continue;
+      }
+
+      if (!isProtectedSpan()) {
+        const open = matchFenceOpenLine(line, Boolean(bufListKind));
+        if (open) {
+          const isTopLevelFence = open.isTopLevel && !isListOrQuoteOrTable();
+          if (bufHasNonBlank && (isTopLevelFence || inTable)) {
+            flushBlock("");
+          }
+          inFence = true;
+          fenceChar = open.marker[0];
+          fenceLen = open.marker.length;
+          fenceTopLevel = isTopLevelFence || (!open.bqDepth && open.isTopLevel && !Boolean(bufListKind) && !bufIsQuote);
+          fenceBqDepth = open.bqDepth;
+          fenceIndentLen = open.indentLen;
+          buf.push(line);
+          bufHasNonBlank = true;
+          continue;
+        }
+      }
+
+      if (trimmed === "" && !inDisplayDollar && !inDisplayBracket && !inLatexEnv) {
+        inInlineCodeTicks = 0;
+        inInlineParen = false;
+        if (!bufHasNonBlank) continue;
+        const nxt = findNextNonBlankLine(i + 1);
+        if (nxt === null) continue;
+        if (!inTable && /^(?: {2,}|\t)/.test(nxt)) {
+          buf.push(line);
+          continue;
+        }
+        if (bufStartsOrderedOne && /^\s{0,3}1[.)]\s+/.test(nxt)) {
+          buf.push(line);
+          continue;
+        }
+        flushBlock("");
+        continue;
+      }
+
+      if (!isProtectedSpan() && /^#{1,6}(?:\s|$)/.test(line)) {
+        if (bufHasNonBlank) flushBlock("");
+        buf.push(line);
+        bufHasNonBlank = true;
+        flushBlock("");
+        continue;
+      }
+
+      // Break out of a GFM table if a list item or blockquote starts directly after it
+      if (inTable && !isProtectedSpan()) {
+        if (/^\s{0,3}>/.test(line) || isTopUlItem(line) || Boolean(matchTopOlItem(line))) {
+          flushBlock("");
+        }
+      }
+
+      // Start a GFM table as its own block so header + delimiter sit at lines[0..1]
+      if (!inTable && !isProtectedSpan() && !bufListKind && !bufIsQuote && isGfmTableStart(lines, i)) {
+        if (bufHasNonBlank) flushBlock("");
+        inTable = true;
+      }
+
+      // Split consecutive top-level list items so dense formula lists update incrementally
+      if (!isProtectedSpan() && bufHasNonBlank) {
+        if (bufListKind === "ul" && isTopUlItem(line)) {
+          flushBlock("list");
+        } else if (bufListKind === "ol") {
+          const om = matchTopOlItem(line);
+          if (om) {
+            const num = Number(om[1]);
+            if (num === bufOlNextNum) {
+              flushBlock("list");
+            } else {
+              bufOlNextNum++;
+            }
+          }
+        }
+      }
+
+      if (!bufHasNonBlank && trimmed !== "") {
+        bufStartsOrderedOne = /^\s{0,3}1[.)]\s+/.test(line);
+        if (isTopUlItem(line)) {
+          bufListKind = "ul";
+        } else {
+          const om = matchTopOlItem(line);
+          if (om) {
+            bufListKind = "ol";
+            bufOlNextNum = Number(om[1]) + 1;
+          }
+        }
+        if (/^\s{0,3}>/.test(line)) {
+          bufIsQuote = true;
+        }
+      } else if (!bufIsQuote && !inTable && trimmed !== "") {
+        if (/^\s{0,3}>/.test(line)) {
+          bufIsQuote = true;
+        }
+      }
+
+      if (!bufHasMath && lineHasMathMarker(line)) {
+        bufHasMath = true;
+      }
+
+      let closedStandaloneDisplayMath = false;
+      let j = 0;
+      while (j < line.length) {
+        if (inInlineCodeTicks > 0) {
+          const closeTick = findMatchingBackticks(line, j, inInlineCodeTicks);
+          if (closeTick !== -1) {
+            j = closeTick + inInlineCodeTicks;
+            inInlineCodeTicks = 0;
+            continue;
+          }
+          break;
+        }
+        if (inInlineParen) {
+          const closeP = line.indexOf("\\)", j);
+          if (closeP !== -1) {
+            j = closeP + 2;
+            inInlineParen = false;
+            continue;
+          }
+          break;
+        }
+        if (inLatexEnv) {
+          const openTag = "\\begin{" + inLatexEnv + "}";
+          const closeTag = "\\end{" + inLatexEnv + "}";
+          const nextClose = line.indexOf(closeTag, j);
+          if (nextClose === -1) break;
+          const nextOpen = line.indexOf(openTag, j);
+          if (nextOpen !== -1 && nextOpen < nextClose) {
+            let bs = 0;
+            for (let k = nextOpen - 1; k >= 0 && line.charCodeAt(k) === 92; k--) bs++;
+            if (bs % 2 === 0) latexEnvDepth++;
+            j = nextOpen + openTag.length;
+            continue;
+          }
+          let bs = 0;
+          for (let k = nextClose - 1; k >= 0 && line.charCodeAt(k) === 92; k--) bs++;
+          if (bs % 2 === 0) {
+            latexEnvDepth--;
+            if (latexEnvDepth <= 0) {
+              inLatexEnv = "";
+              latexEnvDepth = 0;
+              closedStandaloneDisplayMath = true;
+            }
+          }
+          j = nextClose + closeTag.length;
+          continue;
+        }
+
+        const ch = line[j];
+        if (ch === "\\" && j + 1 < line.length) {
+          const nxt = line[j + 1];
+          if (!inDisplayDollar) {
+            if (nxt === "[" && !inDisplayBracket) {
+              inDisplayBracket = true;
+              j += 2;
+              continue;
+            }
+            if (nxt === "]" && inDisplayBracket) {
+              inDisplayBracket = false;
+              closedStandaloneDisplayMath = true;
+              j += 2;
+              continue;
+            }
+            if (nxt === "(" && !inDisplayBracket) {
+              const closeP = line.indexOf("\\)", j + 2);
+              if (closeP !== -1) {
+                j = closeP + 2;
+                continue;
+              }
+              if (hasClosingParenBeforeBlank(lines, i, j + 2)) {
+                inInlineParen = true;
+                break;
+              }
+              j += 2;
+              continue;
+            }
+            if (nxt === "b" && !inDisplayBracket && line.startsWith("\\begin{", j)) {
+              const envM = line.slice(j + 7, j + 32).match(/^([a-zA-Z]+\*?)\}/);
+              if (envM && BARE_LATEX_MATH_ENVS.has(envM[1])) {
+                inLatexEnv = envM[1];
+                latexEnvDepth = 1;
+                j += 7 + envM[1].length + 1;
+                continue;
+              }
+            }
+          }
+          j += 2;
+          continue;
+        }
+        if (ch === "`" && !inDisplayDollar && !inDisplayBracket) {
+          let ticks = 1;
+          while (j + ticks < line.length && line[j + ticks] === "`") ticks++;
+          const closeTick = findMatchingBackticks(line, j + ticks, ticks);
+          if (closeTick !== -1) {
+            j = closeTick + ticks;
+            continue;
+          }
+          if (hasClosingBackticksBeforeBlank(lines, i, j + ticks, ticks)) {
+            inInlineCodeTicks = ticks;
+            break;
+          }
+          j += ticks;
+          continue;
+        }
+        if (ch === "$" && j + 1 < line.length && line[j + 1] === "$" && !inDisplayBracket) {
+          if (inDisplayDollar) {
+            inDisplayDollar = false;
+            closedStandaloneDisplayMath = true;
+          } else {
+            inDisplayDollar = true;
+          }
+          j += 2;
+          continue;
+        }
+        j++;
+      }
+
+      buf.push(line);
+      if (trimmed !== "") bufHasNonBlank = true;
+
+      if (!isProtectedSpan() && !isListOrQuoteOrTable() && !/^(?: {2,}|\t)/.test(line)) {
+        const nextRaw = i + 1 < lines.length ? lines[i + 1] : null;
+        if (
+          nextRaw !== null &&
+          nextRaw.trim() !== "" &&
+          !/^(?: {2,}|\t)/.test(nextRaw) &&
+          !/^\s{0,3}(?:=+|-+)\s*$/.test(nextRaw) &&
+          !isGfmTableDelimiterLine(nextRaw)
+        ) {
+          if (
+            closedStandaloneDisplayMath &&
+            (trimmed.endsWith("$$") || trimmed.endsWith("\\]") || /\\end\{[a-zA-Z]+\*?\}$/.test(trimmed))
+          ) {
+            flushBlock("");
+          } else if (
+            (bufHasMath || lineHasMathMarker(nextRaw)) &&
+            hasBalancedInlineDelimiters(buf.join("\n"))
+          ) {
+            const nextStartsNewBlock =
+              isTopUlItem(nextRaw) ||
+              Boolean(matchTopOlItem(nextRaw)) ||
+              /^\s{0,3}>/.test(nextRaw) ||
+              /^#{1,6}(?:\s|$)/.test(nextRaw) ||
+              Boolean(matchFenceOpenLine(nextRaw, false)) ||
+              /^\s{0,3}(?:[-*_]\s*){3,}$/.test(nextRaw) ||
+              isGfmTableStart(lines, i + 1);
+            flushBlock(nextStartsNewBlock ? "" : "line");
+          }
+        }
+      }
+    }
+
+    flushBlock("");
+    return entries;
+  }
+
+  function splitMarkdownStableBlocks(rawText) {
+    return splitMarkdownStableBlockEntries(rawText).map((e) => e.text);
+  }
+
+  // ==================== Trace & Message Rendering ====================
+
+  function formatDuration(ms) {
+    if (ms === null || ms === undefined || ms === "") return "";
+    const val = Number(ms);
+    if (!Number.isFinite(val) || val < 0) return "";
+    const roundedMs = Math.round(val);
+    if (roundedMs < 1000) {
+      return roundedMs + " ms";
+    }
+    const tenths = Math.round(val / 100);
+    if (tenths < 600) {
+      return (tenths / 10).toFixed(1) + "秒";
+    }
+    const totalSec = Math.round(val / 1000);
+    if (totalSec < 3600) {
+      const mins = Math.floor(totalSec / 60);
+      const secs = totalSec % 60;
+      return mins + "分" + secs + "秒";
+    }
+    const totalMin = Math.floor(totalSec / 60);
+    const hours = Math.floor(totalMin / 60);
+    const mins = totalMin % 60;
+    return hours + "小时" + mins + "分钟";
+  }
+
+  function formatToolDurationLabel(step) {
+    if (!step) return "";
+    const isRun = step.status === "running";
+    if (isRun) {
+      if (typeof step._startedAt === "number" && step._startedAt > 0) {
+        const elapsed = Date.now() - step._startedAt;
+        if (elapsed >= 1000) return "执行中 · " + formatDuration(elapsed);
+      }
+      return "执行中";
+    }
+    if (typeof step.duration_ms === "number" && Number.isFinite(step.duration_ms) && step.duration_ms >= 0) {
+      return formatDuration(step.duration_ms);
+    }
+    return "";
+  }
+
+  function computeTraceState(msg, isStreaming, hasAnswer) {
+    const trace = msg && Array.isArray(msg.trace) ? msg.trace : [];
+    const thinkSteps = trace.filter((s) => s && s.type === "think" && String(s.text || "").trim());
+    const narrationSteps = trace.filter((s) => s && s.type === "narration" && String(s.text || "").trim());
+    const toolSteps = trace.filter((s) => s && s.type === "tool");
+    const isLiveThink = Boolean(isStreaming && trace.some((s) => s && s.type === "think" && !s.closed));
+    const hasRunningTool = Boolean(isStreaming && toolSteps.some((t) => t.status === "running"));
     const hasErr = toolSteps.some((t) => t.status === "error");
 
-    let elapsedLabel = "";
-    if (msg.thinkElapsedMs) elapsedLabel = formatDurationSec(msg.thinkElapsedMs);
-    else if (isLiveThink && msg.thinkStartedAt) elapsedLabel = formatDurationSec(Date.now() - msg.thinkStartedAt);
+    const closedMs = Number((msg && msg.thinkElapsedMs) || (msg && msg.meta && msg.meta.think_elapsed_ms)) || 0;
+    const liveMs = isLiveThink && msg && msg.thinkStartedAt ? Math.max(0, Date.now() - msg.thinkStartedAt) : 0;
+    const totalThinkMs = closedMs + liveMs;
+    const elapsedLabel = totalThinkMs > 0 ? formatDuration(totalThinkMs) : "";
 
     let title = "已思考";
     if (hasRunningTool) {
@@ -1864,22 +2786,53 @@
       title = "处理步骤";
     }
 
-    const shouldOpen = isStreaming || hasErr || !hasAnswer;
-    let inner = "";
-    trace.forEach((step) => {
+    const visibleSteps = [];
+    for (let i = 0; i < trace.length; i++) {
+      const step = trace[i];
+      if (!step) continue;
       if (step.type === "think") {
         const txt = String(step.text || "").trim();
-        if (!txt && !isStreaming) return;
-        inner += '<div class="trace-inline-think">' + escapeHtml(txt) + "</div>";
+        if (!txt && !isStreaming) continue;
+        visibleSteps.push(step);
       } else if (step.type === "narration") {
         const txt = String(step.text || "").trim();
-        if (!txt) return;
-        inner += '<div class="trace-inline-narration">' + escapeHtml(txt) + "</div>";
+        if (!txt) continue;
+        visibleSteps.push(step);
+      } else if (step.type === "tool") {
+        visibleSteps.push(step);
+      }
+    }
+
+    return {
+      trace,
+      visibleSteps,
+      isLiveThink,
+      hasRunningTool,
+      hasErr,
+      elapsedLabel,
+      title,
+      shouldOpen: Boolean(isStreaming || hasErr || !hasAnswer),
+    };
+  }
+
+  function renderTraceHtml(msg, isStreaming, hasAnswer, codeBlocks) {
+    const ts = computeTraceState(msg, isStreaming, hasAnswer);
+    if (ts.visibleSteps.length === 0) return "";
+
+    let inner = "";
+    ts.visibleSteps.forEach((step) => {
+      if (step.type === "think") {
+        const txt = String(step.text || "").trim();
+        const bodyHtml = txt ? renderMarkdown(txt, codeBlocks) : "";
+        inner += '<div class="trace-inline-think">' + bodyHtml + "</div>";
+      } else if (step.type === "narration") {
+        const txt = String(step.text || "").trim();
+        inner += '<div class="trace-inline-narration">' + renderMarkdown(txt, codeBlocks) + "</div>";
       } else if (step.type === "tool") {
         const label = TOOL_LABELS[step.name] || step.name;
         const isRun = step.status === "running";
         const cls = "trace-inline-tool " + (isRun ? "is-running" : (step.status === "error" ? "is-err" : "is-ok"));
-        const dur = !isRun && typeof step.duration_ms === "number" ? Math.round(step.duration_ms) + " ms" : (isRun ? "执行中" : "");
+        const dur = formatToolDurationLabel(step);
         let argsStr = "{}";
         try { argsStr = JSON.stringify(step.arguments || {}, null, 2); } catch (_) {}
         let resStr = "";
@@ -1907,14 +2860,14 @@
     if (!inner) return "";
     return (
       '<div class="agent-trace">' +
-        '<details class="trace-master' + (isStreaming ? " is-live" : "") + (hasErr ? " has-err" : "") + '"' + (shouldOpen ? " open" : "") + ">" +
+        '<details class="trace-master' + (isStreaming ? " is-live" : "") + (ts.hasErr ? " has-err" : "") + '"' + (ts.shouldOpen ? " open" : "") + ">" +
           '<summary class="trace-master-summary">' +
             '<span class="trace-summary-left">' +
               '<span class="trace-chevron">▸</span>' +
               '<span class="trace-status-dot"></span>' +
-              "<span>" + escapeHtml(title) + "</span>" +
+              '<span class="trace-title-text">' + escapeHtml(ts.title) + "</span>" +
             "</span>" +
-            (elapsedLabel ? '<span class="trace-meta">' + escapeHtml(elapsedLabel) + "</span>" : "") +
+            (ts.elapsedLabel ? '<span class="trace-meta">' + escapeHtml(ts.elapsedLabel) + "</span>" : "") +
           "</summary>" +
           '<div class="trace-master-body"><div class="trace-timeline">' + inner + "</div></div>" +
         "</details>" +
@@ -1946,6 +2899,851 @@
     }
   }
 
+  let renderedSessionId = null;
+  let renderedMessagesRef = null;
+  let lastStreamContextMeterAt = 0;
+  let smoothScrollRafId = null;
+  let smoothScrollStartTop = 0;
+  let smoothScrollStartTime = null;
+  let smoothScrollStartedAt = 0;
+  let smoothScrollDurationMs = 360;
+  let lastProgrammaticScrollTop = null;
+  let lastObservedScrollTop = 0;
+  let lastUserUpwardIntentAt = 0;
+  let lastComposerStageHeightPx = null;
+  let lastChatScrollbarWidthPx = null;
+  let lastChatScrollOffsetWidthPx = null;
+
+  function canUseIncrementalDom(container) {
+    return Boolean(
+      container &&
+      typeof document !== "undefined" &&
+      typeof document.createElement === "function" &&
+      typeof container.appendChild === "function" &&
+      typeof container.removeChild === "function" &&
+      container.children &&
+      typeof container.children.length === "number"
+    );
+  }
+
+  function prefersReducedMotion() {
+    try {
+      return Boolean(
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function getChatMaxScrollTop() {
+    if (!el.chatScroll) return 0;
+    const sh = Number(el.chatScroll.scrollHeight || 0);
+    const ch = Number(el.chatScroll.clientHeight || 0);
+    if (!ch || sh <= ch) return 0;
+    return Math.max(0, sh - ch);
+  }
+
+  function getChatDistanceFromBottom() {
+    if (!el.chatScroll) return 0;
+    const sh = Number(el.chatScroll.scrollHeight || 0);
+    const st = Number(el.chatScroll.scrollTop || 0);
+    const ch = Number(el.chatScroll.clientHeight || 0);
+    if (!ch || sh <= ch) return 0;
+    return Math.max(0, sh - st - ch);
+  }
+
+  function isChatNearBottom(threshold) {
+    const limit = typeof threshold === "number" ? threshold : SCROLL_BOTTOM_THRESHOLD;
+    return getChatDistanceFromBottom() <= limit;
+  }
+
+  function setChatScrollTopProgrammatic(nextTop) {
+    if (!el.chatScroll) return;
+    el.chatScroll.scrollTop = nextTop;
+    const applied = Number(el.chatScroll.scrollTop || 0);
+    lastProgrammaticScrollTop = applied;
+    lastObservedScrollTop = applied;
+  }
+
+  function syncScrollBottomButton() {
+    if (!el.btnScrollBottom) return;
+    const isEmpty = Boolean(el.main && el.main.classList && el.main.classList.contains("is-empty"));
+    const shouldShow = !isEmpty && Boolean(el.chatScroll) && !isChatNearBottom(SCROLL_BOTTOM_THRESHOLD);
+    if (
+      !shouldShow &&
+      typeof document !== "undefined" &&
+      document.activeElement === el.btnScrollBottom &&
+      typeof el.btnScrollBottom.blur === "function"
+    ) {
+      el.btnScrollBottom.blur();
+    }
+    el.btnScrollBottom.classList.toggle("is-visible", shouldShow);
+    if (typeof el.btnScrollBottom.setAttribute === "function") {
+      el.btnScrollBottom.setAttribute("aria-hidden", shouldShow ? "false" : "true");
+    }
+    el.btnScrollBottom.tabIndex = shouldShow ? 0 : -1;
+  }
+
+  function syncComposerLayoutMetrics() {
+    if (!el.main || !el.main.style || typeof el.main.style.setProperty !== "function") return;
+    const isEmpty = Boolean(el.main.classList && el.main.classList.contains("is-empty"));
+    if (isEmpty) {
+      if (lastChatScrollbarWidthPx !== 0) {
+        lastChatScrollbarWidthPx = 0;
+        el.main.style.setProperty("--chat-scrollbar-width", "0px");
+      }
+      lastChatScrollOffsetWidthPx = null;
+      return;
+    }
+
+    const wasAtBottom = state.chatAutoFollow && !state.smoothScrollingToBottom && isChatNearBottom(SCROLL_BOTTOM_THRESHOLD);
+    let stageHeightChanged = false;
+    if (el.composerStage) {
+      const stageH = Math.ceil(Number(el.composerStage.offsetHeight || 0));
+      if (stageH > 0 && stageH !== lastComposerStageHeightPx) {
+        lastComposerStageHeightPx = stageH;
+        el.main.style.setProperty("--composer-stage-height", stageH + "px");
+        stageHeightChanged = true;
+      }
+    }
+
+    if (el.chatScroll) {
+      const ow = Number(el.chatScroll.offsetWidth || 0);
+      const cw = Number(el.chatScroll.clientWidth || 0);
+      const sbw = ow > 0 && cw > 0 ? Math.max(0, Math.round(ow - cw)) : 0;
+      const containerWidthChanged = ow > 0 && lastChatScrollOffsetWidthPx != null && ow !== lastChatScrollOffsetWidthPx;
+      if (ow > 0) {
+        lastChatScrollOffsetWidthPx = ow;
+      }
+      if (sbw !== lastChatScrollbarWidthPx) {
+        lastChatScrollbarWidthPx = sbw;
+        el.main.style.setProperty("--chat-scrollbar-width", sbw + "px");
+      }
+      if (
+        (stageHeightChanged && wasAtBottom) ||
+        (containerWidthChanged && state.chatAutoFollow && !state.smoothScrollingToBottom)
+      ) {
+        setChatScrollTopProgrammatic(el.chatScroll.scrollHeight);
+      }
+    }
+  }
+
+  function cancelSmoothScrollToBottom() {
+    state.smoothScrollingToBottom = false;
+    if (smoothScrollRafId != null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(smoothScrollRafId);
+    }
+    smoothScrollRafId = null;
+    smoothScrollStartTime = null;
+    smoothScrollStartedAt = 0;
+    lastProgrammaticScrollTop = null;
+  }
+
+  function scrollChatToBottom(smooth) {
+    if (!el.chatScroll) {
+      syncScrollBottomButton();
+      return;
+    }
+    state.chatAutoFollow = true;
+    lastUserUpwardIntentAt = 0;
+    const targetTop = getChatMaxScrollTop();
+    const currentTop = Number(el.chatScroll.scrollTop || 0);
+    const distance = Math.max(0, targetTop - currentTop);
+
+    const canAnimate =
+      Boolean(smooth) &&
+      distance > 2 &&
+      !prefersReducedMotion() &&
+      typeof requestAnimationFrame === "function";
+
+    if (!canAnimate) {
+      cancelSmoothScrollToBottom();
+      setChatScrollTopProgrammatic(el.chatScroll.scrollHeight);
+      syncScrollBottomButton();
+      return;
+    }
+
+    // Keep an already-running smooth scroll gliding smoothly toward the live bottom
+    // without restarting its easing curve on every streaming chunk.
+    if (state.smoothScrollingToBottom && smoothScrollRafId != null) {
+      return;
+    }
+
+    cancelSmoothScrollToBottom();
+    // Nudge 1px downward instantaneously to abort any in-flight native upward compositor
+    // scroll (e.g. PageUp or smooth wheel inertia) before starting the rAF glide.
+    const kickoffTop = Math.min(targetTop, currentTop + 1);
+    try {
+      if (typeof el.chatScroll.scrollTo === "function") {
+        el.chatScroll.scrollTo({ top: kickoffTop, behavior: "instant" });
+      } else {
+        el.chatScroll.scrollTop = kickoffTop;
+      }
+    } catch (_) {
+      el.chatScroll.scrollTop = kickoffTop;
+    }
+    const settledStartTop = Number(el.chatScroll.scrollTop || 0);
+    state.smoothScrollingToBottom = true;
+    smoothScrollStartedAt = Date.now();
+    smoothScrollStartTop = settledStartTop;
+    smoothScrollStartTime =
+      typeof performance !== "undefined" && typeof performance.now === "function"
+        ? performance.now()
+        : null;
+    smoothScrollDurationMs = Math.max(240, Math.min(480, Math.round(220 + Math.sqrt(Math.max(0, targetTop - settledStartTop)) * 3.5)));
+    lastProgrammaticScrollTop = settledStartTop;
+    lastObservedScrollTop = settledStartTop;
+
+    const step = (nowTs) => {
+      if (!state.smoothScrollingToBottom || !state.chatAutoFollow || !el.chatScroll) {
+        cancelSmoothScrollToBottom();
+        syncScrollBottomButton();
+        return;
+      }
+      const cur = Number(el.chatScroll.scrollTop || 0);
+      const inHandoffGrace = Date.now() - smoothScrollStartedAt < 120;
+      if (!inHandoffGrace && lastProgrammaticScrollTop != null && cur < lastProgrammaticScrollTop - 4) {
+        cancelSmoothScrollToBottom();
+        state.chatAutoFollow = false;
+        lastUserUpwardIntentAt = Date.now();
+        lastObservedScrollTop = cur;
+        syncScrollBottomButton();
+        return;
+      }
+
+      const now =
+        typeof nowTs === "number" && Number.isFinite(nowTs)
+          ? nowTs
+          : (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+      if (smoothScrollStartTime === null || Math.abs(now - smoothScrollStartTime) > 60000) {
+        smoothScrollStartTime = now;
+      }
+      const elapsed = Math.max(0, now - smoothScrollStartTime);
+      const progress = Math.min(1, elapsed / smoothScrollDurationMs);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      const liveTarget = getChatMaxScrollTop();
+
+      if (progress >= 1 || liveTarget - cur <= 1.5) {
+        cancelSmoothScrollToBottom();
+        setChatScrollTopProgrammatic(el.chatScroll.scrollHeight);
+        syncScrollBottomButton();
+        return;
+      }
+
+      const nextTop = smoothScrollStartTop + (liveTarget - smoothScrollStartTop) * eased;
+      setChatScrollTopProgrammatic(Math.min(liveTarget, Math.max(cur, nextTop)));
+      syncScrollBottomButton();
+      smoothScrollRafId = requestAnimationFrame(step);
+    };
+
+    smoothScrollRafId = requestAnimationFrame(step);
+    syncScrollBottomButton();
+  }
+
+  function onChatScroll() {
+    if (!el.chatScroll) return;
+    const curTop = Number(el.chatScroll.scrollTop || 0);
+
+    if (
+      lastProgrammaticScrollTop != null &&
+      Math.abs(curTop - lastProgrammaticScrollTop) <= 1.5
+    ) {
+      lastObservedScrollTop = curTop;
+      if (!state.smoothScrollingToBottom) {
+        lastProgrammaticScrollTop = null;
+      }
+      syncScrollBottomButton();
+      return;
+    }
+
+    const scrolledUp = curTop < lastObservedScrollTop - 1;
+    const scrolledDown = curTop > lastObservedScrollTop + 1;
+    lastObservedScrollTop = curTop;
+
+    const maxScroll = getChatMaxScrollTop();
+    if (maxScroll <= 3) {
+      cancelSmoothScrollToBottom();
+      state.chatAutoFollow = true;
+      lastUserUpwardIntentAt = 0;
+      syncScrollBottomButton();
+      return;
+    }
+
+    const dist = getChatDistanceFromBottom();
+    if (scrolledUp && (dist > 3 || !state.chatAutoFollow)) {
+      if (state.smoothScrollingToBottom && Date.now() - smoothScrollStartedAt < 120) {
+        syncScrollBottomButton();
+        return;
+      }
+      cancelSmoothScrollToBottom();
+      state.chatAutoFollow = false;
+      lastUserUpwardIntentAt = Date.now();
+      syncScrollBottomButton();
+      return;
+    }
+
+    if (scrolledDown) {
+      lastUserUpwardIntentAt = 0;
+    }
+
+    if (dist <= 3) {
+      if (scrolledDown || Date.now() - lastUserUpwardIntentAt > 250) {
+        cancelSmoothScrollToBottom();
+        state.chatAutoFollow = true;
+      }
+    } else if (scrolledDown && dist <= SCROLL_BOTTOM_THRESHOLD) {
+      state.chatAutoFollow = true;
+    } else if (!state.smoothScrollingToBottom && dist > SCROLL_BOTTOM_THRESHOLD) {
+      state.chatAutoFollow = false;
+    }
+    syncScrollBottomButton();
+  }
+
+  function normalizeWheelDeltaY(e, container) {
+    if (!e || !e.deltaY) return 0;
+    if (e.deltaMode === 1) return e.deltaY * 40;
+    if (e.deltaMode === 2) return e.deltaY * (container ? (container.clientHeight || 400) : 400);
+    return e.deltaY;
+  }
+
+  let tableScratchDiv = null;
+
+  function parseGfmTableBlock(blkText) {
+    if (!blkText || blkText.indexOf("|") === -1) return null;
+    const lines = blkText.split("\n");
+    if (lines.length < 2) return null;
+    if (!hasPipeOutsideCodeAndMath(lines[0]) || !isGfmTableDelimiterLine(lines[1])) return null;
+    const sepTrim = lines[1].trim().replace(/^\|/, "").replace(/\|$/, "");
+    const cols = Math.max(1, sepTrim.split("|").length);
+    const dummyHeader = "| " + Array(cols).fill("x").join(" | ") + " |";
+    return {
+      headerLine: lines[0],
+      sepLine: lines[1],
+      rows: lines.slice(2),
+      dummyHeader,
+    };
+  }
+
+  function syncTableBlockDOM(blockEl, tableInfo, localCodeBlocks) {
+    if (
+      !blockEl ||
+      typeof blockEl.querySelector !== "function" ||
+      typeof document === "undefined" ||
+      typeof document.createElement !== "function"
+    ) {
+      return false;
+    }
+    if (!tableScratchDiv) {
+      tableScratchDiv = document.createElement("div");
+    }
+    if (typeof tableScratchDiv.querySelector !== "function") {
+      return false;
+    }
+
+    const headerKey = tableInfo.headerLine + "\n" + tableInfo.sepLine;
+    if (blockEl.__tmTableHeader !== headerKey || !blockEl.__tmTbody) {
+      const headerHtml = renderMarkdown(headerKey, localCodeBlocks);
+      tableScratchDiv.innerHTML = headerHtml;
+      if (!tableScratchDiv.querySelector("table")) {
+        return false;
+      }
+      blockEl.innerHTML = headerHtml;
+      const tableEl = blockEl.querySelector("table");
+      if (!tableEl) return false;
+      let tbody = tableEl.querySelector("tbody");
+      if (!tbody) {
+        tbody = document.createElement("tbody");
+        tableEl.appendChild(tbody);
+      }
+      blockEl.__tmTableHeader = headerKey;
+      blockEl.__tmTbody = tbody;
+    }
+
+    const tbody = blockEl.__tmTbody;
+    const rows = tableInfo.rows;
+    for (let r = 0; r < rows.length; r++) {
+      const rowText = rows[r];
+      const existingTr = tbody.children[r];
+      if (existingTr && existingTr.__tmRawRow === rowText) {
+        continue;
+      }
+      const oneRowHtml = renderMarkdown(
+        tableInfo.dummyHeader + "\n" + tableInfo.sepLine + "\n" + rowText,
+        localCodeBlocks
+      );
+      tableScratchDiv.innerHTML = oneRowHtml;
+      const newTr = tableScratchDiv.querySelector("tbody tr");
+      if (!newTr) {
+        tableScratchDiv.innerHTML = "";
+        blockEl.__tmTableHeader = null;
+        blockEl.__tmTbody = null;
+        return false;
+      }
+      newTr.__tmRawRow = rowText;
+      if (existingTr && typeof tbody.replaceChild === "function") {
+        tbody.replaceChild(newTr, existingTr);
+      } else {
+        if (existingTr) tbody.removeChild(existingTr);
+        tbody.appendChild(newTr);
+      }
+      tableScratchDiv.innerHTML = "";
+    }
+    while (tbody.children.length > rows.length) {
+      tbody.removeChild(tbody.children[tbody.children.length - 1]);
+    }
+    return true;
+  }
+
+  function syncMarkdownBlocksDOM(containerEl, rawText, codeBlocks) {
+    const text = String(rawText == null ? "" : rawText);
+    if (containerEl.__tmRawText === text) {
+      return containerEl.__tmLastTailLen || 0;
+    }
+    containerEl.__tmRawText = text;
+    if (!text.trim()) {
+      while (containerEl.children.length > 0) {
+        containerEl.removeChild(containerEl.children[containerEl.children.length - 1]);
+      }
+      containerEl.__tmLastTailLen = 0;
+      return 0;
+    }
+
+    const entries = splitMarkdownStableBlockEntries(text);
+    const localCodeBlocks = Array.isArray(codeBlocks) ? codeBlocks : [];
+    let lastTailLen = 0;
+
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const blkText = entry.text;
+      const isTightList = entry.tightAfter === "list";
+      const isTightLine = entry.tightAfter === "line";
+      const existing = containerEl.children[i];
+      if (existing && existing.__tmRawBlock === blkText) {
+        if (existing.classList && typeof existing.classList.toggle === "function") {
+          existing.classList.toggle("is-tight-list-item", isTightList);
+          existing.classList.toggle("is-tight-line", isTightLine);
+        }
+        if (i === entries.length - 1) {
+          lastTailLen = existing.__tmTableTbodyTailLen != null ? existing.__tmTableTbodyTailLen : blkText.length;
+        }
+        continue;
+      }
+
+      let targetEl = existing;
+      if (!targetEl) {
+        targetEl = document.createElement("div");
+        targetEl.className = "md-block";
+        containerEl.appendChild(targetEl);
+      }
+      if (targetEl.classList && typeof targetEl.classList.toggle === "function") {
+        targetEl.classList.toggle("is-tight-list-item", isTightList);
+        targetEl.classList.toggle("is-tight-line", isTightLine);
+      }
+
+      const tableInfo = parseGfmTableBlock(blkText);
+      if (tableInfo && syncTableBlockDOM(targetEl, tableInfo, localCodeBlocks)) {
+        targetEl.__tmRawBlock = blkText;
+        const rowTailLen = tableInfo.rows.length > 0 ? tableInfo.rows[tableInfo.rows.length - 1].length : blkText.length;
+        targetEl.__tmTableTbodyTailLen = rowTailLen;
+        if (i === entries.length - 1) lastTailLen = rowTailLen;
+        continue;
+      }
+
+      targetEl.__tmTableHeader = null;
+      targetEl.__tmTbody = null;
+      targetEl.__tmTableTbodyTailLen = null;
+      targetEl.innerHTML = renderMarkdown(blkText, localCodeBlocks);
+      targetEl.__tmRawBlock = blkText;
+      if (i === entries.length - 1) lastTailLen = blkText.length;
+    }
+
+    while (containerEl.children.length > entries.length) {
+      containerEl.removeChild(containerEl.children[containerEl.children.length - 1]);
+    }
+    containerEl.__tmLastTailLen = lastTailLen;
+    return lastTailLen;
+  }
+
+  function ensureTraceMasterDOM(traceSlotEl) {
+    if (traceSlotEl.__tmRefs) return traceSlotEl.__tmRefs;
+    const wrap = document.createElement("div");
+    wrap.className = "agent-trace";
+
+    const details = document.createElement("details");
+    details.className = "trace-master";
+
+    const summary = document.createElement("summary");
+    summary.className = "trace-master-summary";
+
+    const left = document.createElement("span");
+    left.className = "trace-summary-left";
+    const chev = document.createElement("span");
+    chev.className = "trace-chevron";
+    chev.textContent = "▸";
+    const dot = document.createElement("span");
+    dot.className = "trace-status-dot";
+    const titleSpan = document.createElement("span");
+    titleSpan.className = "trace-title-text";
+    left.appendChild(chev);
+    left.appendChild(dot);
+    left.appendChild(titleSpan);
+
+    const metaSpan = document.createElement("span");
+    metaSpan.className = "trace-meta hidden";
+
+    summary.appendChild(left);
+    summary.appendChild(metaSpan);
+
+    const body = document.createElement("div");
+    body.className = "trace-master-body";
+    const timeline = document.createElement("div");
+    timeline.className = "trace-timeline";
+    body.appendChild(timeline);
+
+    details.appendChild(summary);
+    details.appendChild(body);
+    wrap.appendChild(details);
+    traceSlotEl.appendChild(wrap);
+
+    traceSlotEl.__tmRefs = { wrap, details, titleSpan, metaSpan, timeline };
+    return traceSlotEl.__tmRefs;
+  }
+
+  function createToolStepDOM() {
+    const det = document.createElement("details");
+    det.className = "trace-inline-tool";
+    det.__tmStepType = "tool";
+
+    const sum = document.createElement("summary");
+    sum.className = "trace-inline-tool-summary";
+
+    const left = document.createElement("span");
+    left.className = "trace-summary-left";
+    const chev = document.createElement("span");
+    chev.className = "trace-chevron";
+    chev.textContent = "▸";
+    const dot = document.createElement("span");
+    dot.className = "trace-status-dot";
+    const labelSpan = document.createElement("span");
+    left.appendChild(chev);
+    left.appendChild(dot);
+    left.appendChild(labelSpan);
+
+    const metaSpan = document.createElement("span");
+    metaSpan.className = "trace-meta hidden";
+
+    sum.appendChild(left);
+    sum.appendChild(metaSpan);
+
+    const body = document.createElement("div");
+    body.className = "trace-inline-tool-body";
+
+    const argsWrap = document.createElement("div");
+    const argsLbl = document.createElement("div");
+    argsLbl.className = "trace-tool-label";
+    argsLbl.textContent = "参数";
+    const argsPre = document.createElement("pre");
+    argsPre.className = "trace-tool-pre";
+    argsWrap.appendChild(argsLbl);
+    argsWrap.appendChild(argsPre);
+
+    const resWrap = document.createElement("div");
+    resWrap.className = "hidden";
+    const resLbl = document.createElement("div");
+    resLbl.className = "trace-tool-label";
+    resLbl.textContent = "结果";
+    const resPre = document.createElement("pre");
+    resPre.className = "trace-tool-pre";
+    resWrap.appendChild(resLbl);
+    resWrap.appendChild(resPre);
+
+    body.appendChild(argsWrap);
+    body.appendChild(resWrap);
+
+    det.appendChild(sum);
+    det.appendChild(body);
+    det.__tmToolRefs = { labelSpan, metaSpan, argsPre, resWrap, resPre };
+    return det;
+  }
+
+  function syncToolStepDOM(det, step) {
+    const refs = det.__tmToolRefs;
+    const label = TOOL_LABELS[step.name] || step.name;
+    const isRun = step.status === "running";
+    const cls = "trace-inline-tool " + (isRun ? "is-running" : (step.status === "error" ? "is-err" : "is-ok"));
+    if (det.className !== cls) det.className = cls;
+
+    const shouldOpen = Boolean(isRun || step.status === "error");
+    if (det.__tmPrevShouldOpen !== shouldOpen) {
+      det.open = shouldOpen;
+      det.__tmPrevShouldOpen = shouldOpen;
+    }
+
+    if (refs.labelSpan.textContent !== label) refs.labelSpan.textContent = label;
+
+    const dur = formatToolDurationLabel(step);
+    if (refs.metaSpan.textContent !== dur) refs.metaSpan.textContent = dur;
+    refs.metaSpan.classList.toggle("hidden", !dur);
+
+    if (det.__tmArgsRef !== step.arguments || det.__tmRawArgs !== step._rawArgs) {
+      let argsStr = "{}";
+      try { argsStr = JSON.stringify(step.arguments || {}, null, 2); } catch (_) {}
+      refs.argsPre.textContent = argsStr;
+      det.__tmArgsRef = step.arguments;
+      det.__tmRawArgs = step._rawArgs;
+    }
+
+    if (det.__tmResRef !== step.result || det.__tmHasRes !== (step.result !== undefined)) {
+      if (step.result !== undefined) {
+        let resStr = "";
+        try { resStr = JSON.stringify(step.result, null, 2); } catch (_) { resStr = String(step.result); }
+        refs.resPre.textContent = resStr;
+        refs.resWrap.classList.remove("hidden");
+      } else {
+        refs.resPre.textContent = "";
+        refs.resWrap.classList.add("hidden");
+      }
+      det.__tmResRef = step.result;
+      det.__tmHasRes = step.result !== undefined;
+    }
+    det.__tmStepRef = step;
+  }
+
+  function syncTraceSlotDOM(traceSlotEl, msg, isStreaming, hasAnswer) {
+    const ts = computeTraceState(msg, isStreaming, hasAnswer);
+    if (ts.visibleSteps.length === 0) {
+      if (traceSlotEl.__tmRefs) {
+        traceSlotEl.innerHTML = "";
+        traceSlotEl.__tmRefs = null;
+      }
+      return 0;
+    }
+
+    const refs = ensureTraceMasterDOM(traceSlotEl);
+    const masterCls = "trace-master" + (isStreaming ? " is-live" : "") + (ts.hasErr ? " has-err" : "");
+    if (refs.details.className !== masterCls) refs.details.className = masterCls;
+    if (refs.details.__tmPrevShouldOpen !== ts.shouldOpen) {
+      refs.details.open = ts.shouldOpen;
+      refs.details.__tmPrevShouldOpen = ts.shouldOpen;
+    }
+    if (refs.titleSpan.textContent !== ts.title) refs.titleSpan.textContent = ts.title;
+    if (refs.metaSpan.textContent !== ts.elapsedLabel) refs.metaSpan.textContent = ts.elapsedLabel;
+    refs.metaSpan.classList.toggle("hidden", !ts.elapsedLabel);
+
+    const timeline = refs.timeline;
+    let activeTailLen = 0;
+    for (let i = 0; i < ts.visibleSteps.length; i++) {
+      const step = ts.visibleSteps[i];
+      let child = timeline.children[i];
+      if (step.type === "think" || step.type === "narration") {
+        const expectedCls = step.type === "think" ? "trace-inline-think" : "trace-inline-narration";
+        if (!child || child.__tmStepType !== step.type) {
+          const nextEl = document.createElement("div");
+          nextEl.className = expectedCls;
+          nextEl.__tmStepType = step.type;
+          if (child && typeof timeline.replaceChild === "function") {
+            timeline.replaceChild(nextEl, child);
+          } else {
+            if (child) timeline.removeChild(child);
+            timeline.appendChild(nextEl);
+          }
+          child = nextEl;
+        }
+        const txt = String(step.text || "").trim();
+        const tLen = syncMarkdownBlocksDOM(child, txt);
+        if (step.type === "think" && !step.closed) activeTailLen = tLen;
+      } else if (step.type === "tool") {
+        if (!child || child.__tmStepType !== "tool") {
+          const nextEl = createToolStepDOM();
+          if (child && typeof timeline.replaceChild === "function") {
+            timeline.replaceChild(nextEl, child);
+          } else {
+            if (child) timeline.removeChild(child);
+            timeline.appendChild(nextEl);
+          }
+          child = nextEl;
+        }
+        syncToolStepDOM(child, step);
+      }
+    }
+    while (timeline.children.length > ts.visibleSteps.length) {
+      timeline.removeChild(timeline.children[timeline.children.length - 1]);
+    }
+    return activeTailLen;
+  }
+
+  function createUserRowDOM(msg) {
+    const row = document.createElement("div");
+    row.className = "msg-row user";
+    const bubble = document.createElement("div");
+    bubble.className = "msg-user-bubble";
+    bubble.textContent = String(msg.content || "");
+    row.appendChild(bubble);
+    row.__tmRole = "user";
+    row.__tmMsgRef = msg;
+    row.__tmContent = bubble.textContent;
+    return row;
+  }
+
+  function createAssistantRowDOM(msg, idx) {
+    const row = document.createElement("div");
+    row.className = "msg-row assistant";
+
+    const wrap = document.createElement("div");
+    wrap.className = "msg-assistant-wrap";
+
+    const avatar = document.createElement("div");
+    avatar.className = "msg-avatar";
+    const img = document.createElement("img");
+    img.src = "/assets/tinkmind_icon.svg";
+    img.alt = "TinkMind";
+    avatar.appendChild(img);
+
+    const body = document.createElement("div");
+    body.className = "msg-assistant-body";
+
+    const traceSlot = document.createElement("div");
+    traceSlot.className = "msg-trace-slot";
+
+    const contentSlot = document.createElement("div");
+    contentSlot.className = "msg-content-slot";
+
+    const caret = document.createElement("span");
+    caret.className = "streaming-caret hidden";
+
+    const footerSlot = document.createElement("div");
+    footerSlot.className = "msg-footer-slot";
+
+    body.appendChild(traceSlot);
+    body.appendChild(contentSlot);
+    body.appendChild(caret);
+    body.appendChild(footerSlot);
+
+    wrap.appendChild(avatar);
+    wrap.appendChild(body);
+    row.appendChild(wrap);
+
+    row.__tmRole = "assistant";
+    row.__tmSlots = { traceSlot, contentSlot, caret, footerSlot };
+    syncAssistantRowDOM(row, msg, idx);
+    return row;
+  }
+
+  function syncAssistantRowDOM(row, msg, idx) {
+    const slots = row.__tmSlots;
+    const isStreaming = Boolean(msg.pending);
+    const visible = stripThinkAndToolTags(msg.content);
+
+    const thinkTail = syncTraceSlotDOM(slots.traceSlot, msg, isStreaming, Boolean(visible));
+    const contentTail = syncMarkdownBlocksDOM(slots.contentSlot, visible);
+    slots.caret.classList.toggle("hidden", !isStreaming);
+
+    if (!isStreaming && visible) {
+      const metaParts = [];
+      if (msg.meta && typeof msg.meta.latency_ms === "number" && msg.meta.latency_ms > 0) {
+        const durText = formatDuration(msg.meta.latency_ms);
+        if (durText) metaParts.push(durText);
+      }
+      const footerSig = idx + "|" + metaParts.join("|");
+      if (slots.footerSlot.__tmFooterSig !== footerSig) {
+        slots.footerSlot.innerHTML =
+          '<div class="msg-footer-meta">' +
+            '<button class="msg-copy-btn" type="button" data-copy-msg-idx="' + idx + '">复制</button>' +
+            metaParts.map((p) => "<span>" + escapeHtml(p) + "</span>").join("<span>·</span>") +
+          "</div>";
+        slots.footerSlot.__tmFooterSig = footerSig;
+      }
+    } else if (slots.footerSlot.__tmFooterSig) {
+      slots.footerSlot.innerHTML = "";
+      slots.footerSlot.__tmFooterSig = "";
+    }
+
+    row.__tmMsgRef = msg;
+    row.__tmWasPending = isStreaming;
+    row.__tmLastTailLen = Math.max(thinkTail, contentTail);
+    return row.__tmLastTailLen;
+  }
+
+  function updateLiveTimersDOM(sess, msgIdx) {
+    if (!sess || state.activeSessionId !== sess.id) return;
+    if (!canUseIncrementalDom(el.chatMessages)) return;
+    if (renderedSessionId !== sess.id || renderedMessagesRef !== sess.messages) return;
+    const row = el.chatMessages.children[msgIdx];
+    const msg = sess.messages[msgIdx];
+    if (!row || !msg || !row.__tmSlots) return;
+    const traceRefs = row.__tmSlots.traceSlot.__tmRefs;
+    if (!traceRefs) return;
+
+    const visible = stripThinkAndToolTags(msg.content);
+    const ts = computeTraceState(msg, Boolean(msg.pending), Boolean(visible));
+    if (traceRefs.titleSpan.textContent !== ts.title) {
+      traceRefs.titleSpan.textContent = ts.title;
+    }
+    if (traceRefs.metaSpan.textContent !== ts.elapsedLabel) {
+      traceRefs.metaSpan.textContent = ts.elapsedLabel;
+    }
+    traceRefs.metaSpan.classList.toggle("hidden", !ts.elapsedLabel);
+
+    const timeline = traceRefs.timeline;
+    for (let i = 0; i < timeline.children.length; i++) {
+      const child = timeline.children[i];
+      if (child && child.__tmStepType === "tool" && child.__tmStepRef && child.__tmStepRef.status === "running") {
+        const dur = formatToolDurationLabel(child.__tmStepRef);
+        const mSpan = child.__tmToolRefs && child.__tmToolRefs.metaSpan;
+        if (mSpan) {
+          if (mSpan.textContent !== dur) mSpan.textContent = dur;
+          mSpan.classList.toggle("hidden", !dur);
+        }
+      }
+    }
+  }
+
+  function updateStreamingMessageDOM(sess, msgIdx) {
+    if (!sess || state.activeSessionId !== sess.id) return;
+    if (!el.chatMessages) return;
+
+    if (!canUseIncrementalDom(el.chatMessages)) {
+      renderChatView();
+      return;
+    }
+
+    if (
+      renderedSessionId !== sess.id ||
+      renderedMessagesRef !== sess.messages ||
+      !el.chatMessages.children[msgIdx]
+    ) {
+      renderChatView();
+      return;
+    }
+
+    const stickToBottom = state.smoothScrollingToBottom
+      ? state.chatAutoFollow
+      : (state.chatAutoFollow && isChatNearBottom());
+    const row = el.chatMessages.children[msgIdx];
+    const msg = sess.messages[msgIdx];
+    if (row && msg && row.__tmRole === "assistant" && row.__tmSlots) {
+      syncAssistantRowDOM(row, msg, msgIdx);
+    } else {
+      renderChatView();
+      return;
+    }
+
+    updateTpsReadout();
+    const now = Date.now();
+    if (now - lastStreamContextMeterAt >= 1000) {
+      lastStreamContextMeterAt = now;
+      updateContextMeter();
+    }
+    syncComposerLayoutMetrics();
+    if (stickToBottom && el.chatScroll && !state.smoothScrollingToBottom) {
+      setChatScrollTopProgrammatic(el.chatScroll.scrollHeight);
+    }
+    syncScrollBottomButton();
+  }
+
   function renderChatView() {
     if (!el.main || !el.chatMessages) return;
     const sess = getActiveSession();
@@ -1957,6 +3755,70 @@
 
     if (isEmpty) {
       el.chatMessages.innerHTML = "";
+      renderedSessionId = null;
+      renderedMessagesRef = null;
+      cancelSmoothScrollToBottom();
+      state.chatAutoFollow = true;
+      syncComposerLayoutMetrics();
+      syncScrollBottomButton();
+      return;
+    }
+
+    if (canUseIncrementalDom(el.chatMessages)) {
+      const canReuse =
+        renderedSessionId === sess.id &&
+        renderedMessagesRef === sess.messages &&
+        el.chatMessages.children.length <= sess.messages.length;
+
+      if (!canReuse) {
+        el.chatMessages.innerHTML = "";
+        state.renderedCodeBlocks = [];
+        for (let idx = 0; idx < sess.messages.length; idx++) {
+          const m = sess.messages[idx];
+          el.chatMessages.appendChild(
+            m.role === "user" ? createUserRowDOM(m) : createAssistantRowDOM(m, idx)
+          );
+        }
+        renderedSessionId = sess.id;
+        renderedMessagesRef = sess.messages;
+      } else {
+        const existingCount = el.chatMessages.children.length;
+        for (let idx = 0; idx < existingCount; idx++) {
+          const m = sess.messages[idx];
+          const row = el.chatMessages.children[idx];
+          if (m.role === "user") {
+            if (row.__tmRole !== "user" || row.__tmContent !== String(m.content || "")) {
+              const nextRow = createUserRowDOM(m);
+              if (typeof el.chatMessages.replaceChild === "function") {
+                el.chatMessages.replaceChild(nextRow, row);
+              } else {
+                el.chatMessages.removeChild(row);
+                el.chatMessages.appendChild(nextRow);
+              }
+            }
+          } else {
+            if (row.__tmRole !== "assistant" || !row.__tmSlots) {
+              const nextRow = createAssistantRowDOM(m, idx);
+              if (typeof el.chatMessages.replaceChild === "function") {
+                el.chatMessages.replaceChild(nextRow, row);
+              } else {
+                el.chatMessages.removeChild(row);
+                el.chatMessages.appendChild(nextRow);
+              }
+            } else if (m.pending || row.__tmWasPending || row.__tmMsgRef !== m) {
+              syncAssistantRowDOM(row, m, idx);
+            }
+          }
+        }
+        for (let idx = existingCount; idx < sess.messages.length; idx++) {
+          const m = sess.messages[idx];
+          el.chatMessages.appendChild(
+            m.role === "user" ? createUserRowDOM(m) : createAssistantRowDOM(m, idx)
+          );
+        }
+      }
+      syncComposerLayoutMetrics();
+      scrollChatToBottom(false);
       return;
     }
 
@@ -1972,7 +3834,10 @@
         const mdHtml = visible ? renderMarkdown(visible) : "";
         const caret = isStreaming ? '<span class="streaming-caret"></span>' : "";
         const metaParts = [];
-        if (m.meta && m.meta.latency_ms) metaParts.push(Math.round(m.meta.latency_ms) + " ms");
+        if (m.meta && typeof m.meta.latency_ms === "number" && m.meta.latency_ms > 0) {
+          const durText = formatDuration(m.meta.latency_ms);
+          if (durText) metaParts.push(durText);
+        }
 
         html +=
           '<div class="msg-row assistant">' +
@@ -1995,7 +3860,8 @@
     });
 
     el.chatMessages.innerHTML = html;
-    if (el.chatScroll) el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
+    syncComposerLayoutMetrics();
+    scrollChatToBottom(false);
   }
 
   // ==================== Open Responses SSE Turn Processor ====================
@@ -2077,15 +3943,59 @@
         currentThinkStep.closed = true;
       }
       currentThinkStep = null;
-      if (assistantMsg.thinkStartedAt && !assistantMsg.thinkElapsedMs) {
-        assistantMsg.thinkElapsedMs = Date.now() - assistantMsg.thinkStartedAt;
+      if (assistantMsg.thinkStartedAt) {
+        assistantMsg.thinkElapsedMs = (Number(assistantMsg.thinkElapsedMs) || 0) + Math.max(0, Date.now() - assistantMsg.thinkStartedAt);
+        assistantMsg.thinkStartedAt = null;
       }
+    };
+
+    const findThinkStep = (itemId, fallbackText) => {
+      if (itemId) {
+        for (let i = assistantMsg.trace.length - 1; i >= 0; i--) {
+          const s = assistantMsg.trace[i];
+          if (!s) continue;
+          if (s.type !== "think") break;
+          if (s.round !== roundCounter) break;
+          if (s.item_id === itemId) return s;
+        }
+      }
+      if (currentThinkStep) return currentThinkStep;
+      for (let i = assistantMsg.trace.length - 1; i >= 0; i--) {
+        const s = assistantMsg.trace[i];
+        if (!s) continue;
+        if (s.type !== "think") break;
+        if (s.round !== roundCounter) break;
+        if (itemId && !s.item_id) {
+          s.item_id = itemId;
+          return s;
+        }
+        if (fallbackText && String(s.text || "").trim() === String(fallbackText).trim()) {
+          return s;
+        }
+      }
+      return null;
     };
 
     const ensureOpenThink = (itemId) => {
       if (currentThinkStep && !currentThinkStep.closed && (!itemId || !currentThinkStep.item_id || currentThinkStep.item_id === itemId)) {
         if (itemId && !currentThinkStep.item_id) currentThinkStep.item_id = itemId;
         return currentThinkStep;
+      }
+      if (itemId) {
+        for (let i = assistantMsg.trace.length - 1; i >= 0; i--) {
+          const s = assistantMsg.trace[i];
+          if (!s) continue;
+          if (s.type !== "think") break;
+          if (s.round !== roundCounter) break;
+          if (s.item_id === itemId) {
+            if (s.closed) {
+              s.closed = false;
+              if (!assistantMsg.thinkStartedAt) assistantMsg.thinkStartedAt = Date.now();
+            }
+            currentThinkStep = s;
+            return s;
+          }
+        }
       }
       closeOpenThink();
       if (!assistantMsg.thinkStartedAt) assistantMsg.thinkStartedAt = Date.now();
@@ -2139,12 +4049,19 @@
           name: name || "tool",
           arguments: {},
           _rawArgs: "",
+          _startedAt: Date.now(),
           status: "running",
         };
         assistantMsg.trace.push(step);
       }
       if (patch && typeof patch === "object") {
         Object.assign(step, patch);
+      }
+      if (step.status !== "running") {
+        if (typeof step.duration_ms !== "number" && typeof step._startedAt === "number") {
+          step.duration_ms = Math.max(0, Date.now() - step._startedAt);
+        }
+        delete step._startedAt;
       }
       return step;
     };
@@ -2211,10 +4128,15 @@
       }
 
       if (evType === "response.reasoning_text.done" || evType === "response.reasoning_summary_text.done") {
-        const step = ensureOpenThink(ev.item_id);
-        if (!step.text && typeof ev.text === "string" && ev.text) {
-          step.text = ev.text;
+        const doneTxt = typeof ev.text === "string" ? ev.text : "";
+        let step = findThinkStep(ev.item_id, doneTxt);
+        if (!step && doneTxt) {
+          step = ensureOpenThink(ev.item_id);
         }
+        if (step && !step.text && doneTxt) {
+          step.text = doneTxt;
+        }
+        if (step) step.closed = true;
         closeOpenThink();
         return;
       }
@@ -2277,11 +4199,15 @@
       if (evType === "response.output_item.done") {
         const item = ev.item || {};
         if (item.type === "reasoning") {
-          const step = ensureOpenThink(item.id);
-          if (!step.text) {
-            const txt = extractReasoningItemText(item);
-            if (txt) step.text = txt;
+          const doneTxt = extractReasoningItemText(item);
+          let step = findThinkStep(item.id, doneTxt);
+          if (!step && doneTxt) {
+            step = ensureOpenThink(item.id);
           }
+          if (step && !step.text && doneTxt) {
+            step.text = doneTxt;
+          }
+          if (step) step.closed = true;
           closeOpenThink();
         } else if (item.type === "web_search_call") {
           const q = extractItemQuery(item);
@@ -2366,6 +4292,7 @@
       demoteMessageToNarration();
       activeMessageItemId = null;
       lastCompletedResponse = null;
+      roundCounter++;
     };
 
     return {
@@ -2443,6 +4370,7 @@
     let curEvent = "";
     let dataLines = [];
 
+    let hadFrameInChunk = false;
     const flushBlock = () => {
       if (dataLines.length === 0) {
         curEvent = "";
@@ -2456,7 +4384,7 @@
       try {
         const parsed = JSON.parse(rawData);
         processor.handleEvent(evName || (parsed && parsed.type) || "", parsed);
-        if (onFrame) onFrame();
+        hadFrameInChunk = true;
       } catch (_) {}
     };
 
@@ -2483,13 +4411,102 @@
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split("\n");
       buffer = lines.pop() || "";
+      hadFrameInChunk = false;
       processLines(lines);
+      if (hadFrameInChunk && onFrame) onFrame();
     }
+    hadFrameInChunk = false;
     if (buffer) {
       processLines([buffer, ""]);
     } else {
       flushBlock();
     }
+    if (hadFrameInChunk && onFrame) onFrame();
+  }
+
+  function createStreamRenderScheduler(renderFn, getTailSizeFn) {
+    let dirty = false;
+    let timerId = null;
+    let rafId = null;
+    let rafPending = false;
+    let lastRenderAt = 0;
+
+    const hasRaf = typeof requestAnimationFrame === "function";
+    const cancelRaf = typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : null;
+
+    const computeInterval = () => {
+      const tailLen = typeof getTailSizeFn === "function" ? Number(getTailSizeFn() || 0) : 0;
+      if (tailLen > 12000) return 260;
+      if (tailLen > 5000) return 160;
+      if (tailLen > 1500) return 90;
+      return 50;
+    };
+
+    const runNow = () => {
+      dirty = false;
+      timerId = null;
+      rafPending = false;
+      rafId = null;
+      lastRenderAt = Date.now();
+      renderFn();
+    };
+
+    const triggerRafOrRun = () => {
+      if (hasRaf) {
+        rafPending = true;
+        rafId = requestAnimationFrame(() => {
+          rafPending = false;
+          rafId = null;
+          if (dirty) runNow();
+        });
+      } else {
+        runNow();
+      }
+    };
+
+    const schedule = () => {
+      dirty = true;
+      if (timerId !== null || rafPending) return;
+      const elapsed = Date.now() - lastRenderAt;
+      const interval = computeInterval();
+      if (elapsed >= interval) {
+        triggerRafOrRun();
+      } else {
+        timerId = setTimeout(() => {
+          timerId = null;
+          if (!dirty) return;
+          triggerRafOrRun();
+        }, Math.max(16, interval - elapsed));
+      }
+    };
+
+    const flush = () => {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      if (rafPending && cancelRaf && rafId != null) {
+        cancelRaf(rafId);
+      }
+      rafPending = false;
+      rafId = null;
+      runNow();
+    };
+
+    const cancel = () => {
+      dirty = false;
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      if (rafPending && cancelRaf && rafId != null) {
+        cancelRaf(rafId);
+      }
+      rafPending = false;
+      rafId = null;
+    };
+
+    return { schedule, flush, cancel };
   }
 
   async function sendMessage(overrideText) {
@@ -2501,6 +4518,7 @@
       if (overrideText == null && el.chatInput) {
         el.chatInput.value = "";
         el.chatInput.style.height = "auto";
+        syncComposerLayoutMetrics();
         updateSendButtonState();
       }
       await compactActiveSession(false);
@@ -2520,6 +4538,7 @@
     if (overrideText == null && el.chatInput) {
       el.chatInput.value = "";
       el.chatInput.style.height = "auto";
+      syncComposerLayoutMetrics();
     }
 
     const workingInput = buildInitialWorkingInput(sess, text);
@@ -2535,6 +4554,7 @@
       thinkStartedAt: null,
       thinkElapsedMs: 0,
     };
+    const assistantMsgIdx = sess.messages.length;
     sess.messages.push(assistantMsg);
     sess.updatedAt = Date.now();
 
@@ -2543,15 +4563,32 @@
 
     const abortController = new AbortController();
     const streamStart = Date.now();
-    state.activeStreams.set(sess.id, { abortController, msg: assistantMsg });
+    state.activeStreams.set(sess.id, { abortController, msg: assistantMsg, msgIdx: assistantMsgIdx, sess });
     updateSendButtonState();
 
-    if (state.thinkTimerHandle) clearInterval(state.thinkTimerHandle);
-    state.thinkTimerHandle = setInterval(() => {
-      if (assistantMsg.pending && assistantMsg.thinkStartedAt && !assistantMsg.thinkElapsedMs) {
-        if (state.activeSessionId === sess.id) renderChatView();
+    if (!state.thinkTimerHandle) {
+      state.thinkTimerHandle = setInterval(() => {
+        const active = state.activeSessionId ? state.activeStreams.get(state.activeSessionId) : null;
+        if (active && active.msg && active.msg.pending) {
+          updateLiveTimersDOM(active.sess, active.msgIdx);
+        }
+      }, 250);
+    }
+
+    const scheduler = createStreamRenderScheduler(
+      () => {
+        if (state.activeSessionId === sess.id) {
+          updateStreamingMessageDOM(sess, assistantMsgIdx);
+        }
+      },
+      () => {
+        const row =
+          canUseIncrementalDom(el.chatMessages) &&
+          renderedSessionId === sess.id &&
+          el.chatMessages.children[assistantMsgIdx];
+        return row && typeof row.__tmLastTailLen === "number" ? row.__tmLastTailLen : 0;
       }
-    }, 300);
+    );
 
     const stop = currentEffortStop();
     const toolsPayload = buildClientToolsPayload();
@@ -2604,8 +4641,9 @@
         }
 
         await readResponsesSseStream(res, processor, () => {
-          if (state.activeSessionId === sess.id) renderChatView();
+          if (state.activeSessionId === sess.id) scheduler.schedule();
         });
+        if (state.activeSessionId === sess.id) scheduler.flush();
 
         const completedResp = processor.getLastResponse();
         if (!completedResp || !Array.isArray(completedResp.output)) break;
@@ -2644,6 +4682,7 @@
             traceStep.result = execRes.result;
             traceStep.status = execRes.ok ? "ok" : "error";
             traceStep.duration_ms = execRes.duration_ms;
+            delete traceStep._startedAt;
           } else {
             assistantMsg.trace.push({
               type: "tool",
@@ -2666,7 +4705,7 @@
           });
         }
 
-        if (state.activeSessionId === sess.id) renderChatView();
+        if (state.activeSessionId === sess.id) scheduler.flush();
         processor.resetTurnForNextStep();
       }
     } catch (err) {
@@ -2682,9 +4721,29 @@
         }
       }
     } finally {
+      scheduler.cancel();
       assistantMsg.pending = false;
-      if (assistantMsg.thinkStartedAt && !assistantMsg.thinkElapsedMs) {
-        assistantMsg.thinkElapsedMs = Date.now() - assistantMsg.thinkStartedAt;
+      const nowDone = Date.now();
+      if (assistantMsg.thinkStartedAt) {
+        assistantMsg.thinkElapsedMs = (Number(assistantMsg.thinkElapsedMs) || 0) + Math.max(0, nowDone - assistantMsg.thinkStartedAt);
+        assistantMsg.thinkStartedAt = null;
+      }
+      if (Array.isArray(assistantMsg.trace)) {
+        assistantMsg.trace.forEach((step) => {
+          if (!step) return;
+          if (step.type === "think" && !step.closed) {
+            step.closed = true;
+          } else if (step.type === "tool" && step.status === "running") {
+            step.status = "error";
+            if (typeof step.duration_ms !== "number" && typeof step._startedAt === "number") {
+              step.duration_ms = Math.max(0, nowDone - step._startedAt);
+            }
+            if (step.result === undefined) {
+              step.result = { error: abortController.signal.aborted ? "已停止" : "执行未完成" };
+            }
+            delete step._startedAt;
+          }
+        });
       }
       state.activeStreams.delete(sess.id);
       if (state.thinkTimerHandle && state.activeStreams.size === 0) {
@@ -2695,7 +4754,28 @@
       saveLocalSessions();
       syncSessionToServer(sess);
       updateSendButtonState();
-      if (state.activeSessionId === sess.id) renderChatView();
+      if (state.activeSessionId === sess.id) {
+        if (
+          canUseIncrementalDom(el.chatMessages) &&
+          renderedSessionId === sess.id &&
+          renderedMessagesRef === sess.messages &&
+          el.chatMessages.children[assistantMsgIdx]
+        ) {
+          const stickToBottom = state.smoothScrollingToBottom
+            ? state.chatAutoFollow
+            : (state.chatAutoFollow && isChatNearBottom());
+          syncAssistantRowDOM(el.chatMessages.children[assistantMsgIdx], assistantMsg, assistantMsgIdx);
+          updateContextMeter();
+          updateTpsReadout();
+          syncComposerLayoutMetrics();
+          if (stickToBottom && el.chatScroll && !state.smoothScrollingToBottom) {
+            setChatScrollTopProgrammatic(el.chatScroll.scrollHeight);
+          }
+          syncScrollBottomButton();
+        } else {
+          renderChatView();
+        }
+      }
     }
   }
 
@@ -2770,14 +4850,23 @@
   function bindEvents() {
     if (el.btnSidebarCollapse) {
       el.btnSidebarCollapse.addEventListener("click", () => {
-        state.sidebarCollapsed = true;
-        applySidebarState();
+        setSidebarCollapsed(true);
+        if (el.btnSidebarExpand && typeof el.btnSidebarExpand.focus === "function") {
+          el.btnSidebarExpand.focus({ preventScroll: true });
+        }
       });
     }
     if (el.btnSidebarExpand) {
       el.btnSidebarExpand.addEventListener("click", () => {
-        state.sidebarCollapsed = false;
-        applySidebarState();
+        setSidebarCollapsed(false);
+        if (el.btnSidebarCollapse && typeof el.btnSidebarCollapse.focus === "function") {
+          el.btnSidebarCollapse.focus({ preventScroll: true });
+        }
+      });
+    }
+    if (el.sidebarBackdrop) {
+      el.sidebarBackdrop.addEventListener("click", () => {
+        setSidebarCollapsed(true);
       });
     }
     if (el.btnSearchToggle && el.searchWrap) {
@@ -2796,6 +4885,7 @@
     const startNewChat = () => {
       state.activeSessionId = null;
       closeAllPopovers(null);
+      closeNarrowSidebarIfOpen();
       renderHistoryList();
       renderChatView();
       if (el.chatInput) el.chatInput.focus();
@@ -2816,6 +4906,7 @@
         const item = e.target.closest("[data-sid]");
         if (item) {
           state.activeSessionId = item.dataset.sid;
+          closeNarrowSidebarIfOpen();
           renderHistoryList();
           renderChatView();
           updateSendButtonState();
@@ -2832,6 +4923,7 @@
     if (el.btnToolsModal && el.toolsModal) {
       el.btnToolsModal.addEventListener("click", () => {
         closeAllPopovers(null);
+        closeNarrowSidebarIfOpen();
         loadSandboxTools();
         el.toolsModal.classList.remove("hidden");
       });
@@ -2882,9 +4974,27 @@
       });
       document.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
+          const hadModal =
+            Boolean(el.toolsModal && !el.toolsModal.classList.contains("hidden")) ||
+            Boolean(el.renameModal && !el.renameModal.classList.contains("hidden"));
+          const hadPopover = popoverRegistry.some(({ pop }) => {
+            const p = pop();
+            return Boolean(p && !p.classList.contains("hidden"));
+          });
+          const hadSearchText = Boolean(
+            el.searchInput &&
+            document.activeElement === el.searchInput &&
+            el.searchInput.value
+          );
           closeAllPopovers(null);
           if (el.toolsModal) el.toolsModal.classList.add("hidden");
           closeRenameModal();
+          if (!hadModal && !hadPopover && !hadSearchText && state.isNarrowViewport && state.narrowSidebarOpen) {
+            setSidebarCollapsed(true);
+            if (el.btnSidebarExpand && typeof el.btnSidebarExpand.focus === "function") {
+              el.btnSidebarExpand.focus({ preventScroll: true });
+            }
+          }
         }
       });
       document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
@@ -2935,7 +5045,8 @@
     if (el.chatInput) {
       el.chatInput.addEventListener("input", () => {
         el.chatInput.style.height = "auto";
-        el.chatInput.style.height = Math.min(180, el.chatInput.scrollHeight) + "px";
+        el.chatInput.style.height = Math.min(MAX_COMPOSER_TEXTAREA_HEIGHT, el.chatInput.scrollHeight) + "px";
+        syncComposerLayoutMetrics();
         updateSendButtonState();
         updateContextMeter();
 
@@ -2999,12 +5110,25 @@
       el.chatMessages.addEventListener("click", (e) => {
         const copyCodeBtn = e.target.closest("[data-copy-idx]");
         if (copyCodeBtn) {
+          const codeBlk = copyCodeBtn.closest ? copyCodeBtn.closest(".code-block") : null;
+          const codeEl = codeBlk && codeBlk.querySelector ? codeBlk.querySelector("pre code") : null;
+          if (codeEl && typeof codeEl.textContent === "string") {
+            copyToClipboard(codeEl.textContent);
+            return;
+          }
           const b = state.renderedCodeBlocks[Number(copyCodeBtn.dataset.copyIdx)];
           if (b) copyToClipboard(b.code);
           return;
         }
         const previewBtn = e.target.closest("[data-preview-idx]");
         if (previewBtn) {
+          const codeBlk = previewBtn.closest ? previewBtn.closest(".code-block") : null;
+          const codeEl = codeBlk && codeBlk.querySelector ? codeBlk.querySelector("pre code") : null;
+          if (codeBlk && codeEl && typeof codeEl.textContent === "string") {
+            const lang = (codeBlk.dataset && codeBlk.dataset.codeLang) || "html";
+            openPreviewDrawer(lang, codeEl.textContent);
+            return;
+          }
           const b = state.renderedCodeBlocks[Number(previewBtn.dataset.previewIdx)];
           if (b) openPreviewDrawer(b.lang, b.code);
           return;
@@ -3018,20 +5142,153 @@
       });
     }
 
+    if (el.btnScrollBottom) {
+      el.btnScrollBottom.addEventListener("click", () => {
+        scrollChatToBottom(true);
+      });
+    }
+
+    if (el.composerStage) {
+      el.composerStage.addEventListener("wheel", (e) => {
+        if (!e || !el.chatScroll) return;
+        const isEmpty = Boolean(el.main && el.main.classList && el.main.classList.contains("is-empty"));
+        if (isEmpty) return;
+        const target = e.target;
+        if (target && typeof target.closest === "function" && target.closest(".optical-popover")) {
+          return;
+        }
+        const deltaPx = normalizeWheelDeltaY(e, el.chatScroll);
+        if (!deltaPx) return;
+        if (el.chatInput && (target === el.chatInput || (target && typeof target.closest === "function" && target.closest("#chat-input")))) {
+          const canInputScroll = el.chatInput.scrollHeight > el.chatInput.clientHeight + 1;
+          if (canInputScroll) {
+            const atInputTop = el.chatInput.scrollTop <= 0;
+            const atInputBottom = el.chatInput.scrollTop + el.chatInput.clientHeight >= el.chatInput.scrollHeight - 1;
+            if ((deltaPx < 0 && !atInputTop) || (deltaPx > 0 && !atInputBottom)) {
+              return;
+            }
+          }
+        }
+        if (deltaPx < 0) {
+          cancelSmoothScrollToBottom();
+          state.chatAutoFollow = false;
+          lastUserUpwardIntentAt = Date.now();
+        }
+        el.chatScroll.scrollTop += deltaPx;
+      }, { passive: true });
+    }
+
+    if (el.chatScroll) {
+      el.chatScroll.addEventListener("scroll", onChatScroll, { passive: true });
+      el.chatScroll.addEventListener("wheel", (e) => {
+        if (e && e.deltaY < 0) {
+          cancelSmoothScrollToBottom();
+          state.chatAutoFollow = false;
+          lastUserUpwardIntentAt = Date.now();
+        }
+      }, { passive: true });
+      el.chatScroll.addEventListener("touchstart", () => {
+        if (state.smoothScrollingToBottom) {
+          cancelSmoothScrollToBottom();
+          if (!isChatNearBottom(SCROLL_BOTTOM_THRESHOLD)) {
+            state.chatAutoFollow = false;
+            lastUserUpwardIntentAt = Date.now();
+          }
+          syncScrollBottomButton();
+        }
+      }, { passive: true });
+      el.chatScroll.addEventListener("pointerdown", () => {
+        if (state.smoothScrollingToBottom) {
+          cancelSmoothScrollToBottom();
+          if (!isChatNearBottom(SCROLL_BOTTOM_THRESHOLD)) {
+            state.chatAutoFollow = false;
+            lastUserUpwardIntentAt = Date.now();
+          }
+          syncScrollBottomButton();
+        }
+      }, { passive: true });
+      el.chatScroll.addEventListener("keydown", (e) => {
+        if (!e || e.ctrlKey || e.altKey || e.metaKey) return;
+        const t = e.target;
+        const tag = t && t.tagName ? String(t.tagName).toUpperCase() : "";
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable)) return;
+        if (e.key === "ArrowUp" || e.key === "PageUp" || e.key === "Home") {
+          cancelSmoothScrollToBottom();
+          state.chatAutoFollow = false;
+          lastUserUpwardIntentAt = Date.now();
+          return;
+        }
+        if (e.key === "End" && !e.shiftKey) {
+          e.preventDefault();
+          scrollChatToBottom(true);
+        }
+      });
+    }
+
+    if (el.chatMessages) {
+      el.chatMessages.addEventListener("toggle", () => {
+        syncComposerLayoutMetrics();
+        if (!state.smoothScrollingToBottom) {
+          if (getChatDistanceFromBottom() <= 3) {
+            state.chatAutoFollow = true;
+          } else if (!isChatNearBottom(SCROLL_BOTTOM_THRESHOLD)) {
+            state.chatAutoFollow = false;
+          }
+        }
+        syncScrollBottomButton();
+      }, true);
+    }
+
+    if (typeof ResizeObserver === "function") {
+      try {
+        const layoutRo = new ResizeObserver(() => {
+          syncComposerLayoutMetrics();
+          syncScrollBottomButton();
+        });
+        if (el.chatScroll) layoutRo.observe(el.chatScroll);
+        if (el.chatMessages) layoutRo.observe(el.chatMessages);
+        if (el.composerStage) layoutRo.observe(el.composerStage);
+      } catch (_) {}
+    }
+
     if (el.btnPreviewClose && el.previewDrawer) {
-      el.btnPreviewClose.addEventListener("click", () => el.previewDrawer.classList.add("hidden"));
+      el.btnPreviewClose.addEventListener("click", () => {
+        el.previewDrawer.classList.add("hidden");
+        syncComposerLayoutMetrics();
+        syncScrollBottomButton();
+      });
     }
     if (el.btnPreviewRefresh) {
       el.btnPreviewRefresh.addEventListener("click", () => {
         if (state.previewCode) openPreviewDrawer(state.previewLang, state.previewCode);
       });
     }
-    if (typeof window !== "undefined" && window.addEventListener) {
-      window.addEventListener("focus", () => {
-        if (Date.now() - state.lastHealthFetchAt >= 3000) {
-          refreshHealth();
-        }
-      });
+    if (typeof window !== "undefined") {
+      const onViewportChange = () => {
+        syncViewportSidebarMode(false);
+        syncComposerLayoutMetrics();
+        syncScrollBottomButton();
+      };
+      if (typeof window.matchMedia === "function") {
+        try {
+          const mql = window.matchMedia(NARROW_SIDEBAR_QUERY);
+          if (mql) {
+            if (typeof mql.addEventListener === "function") {
+              mql.addEventListener("change", onViewportChange);
+            } else if (typeof mql.addListener === "function") {
+              mql.addListener(onViewportChange);
+            }
+          }
+        } catch (_) {}
+      }
+      if (typeof window.addEventListener === "function") {
+        window.addEventListener("resize", onViewportChange);
+        window.addEventListener("focus", () => {
+          if (Date.now() - state.lastHealthFetchAt >= 3000) {
+            refreshHealth();
+          }
+        });
+      }
     }
   }
 
@@ -3041,11 +5298,13 @@
     if (!el.app || !el.chatInput) return;
     loadPrefs();
     applyTheme(state.theme);
-    applySidebarState();
+    syncViewportSidebarMode(true);
     syncToolbarAndEffortUI();
     loadLocalSessions();
     renderHistoryList();
     renderChatView();
+    syncComposerLayoutMetrics();
+    syncScrollBottomButton();
     updateSendButtonState();
     bindEvents();
     refreshHealth();
@@ -3056,9 +5315,17 @@
 
   if (typeof globalThis !== "undefined") {
     globalThis.__tinkmindTestHooks = {
+      formatDuration,
       renderMarkdown,
+      splitMarkdownStableBlocks,
+      syncMarkdownBlocksDOM,
+      katexFormulaCache,
       renderCodeBlockHtml,
       renderTraceHtml,
+      renderChatView,
+      updateStreamingMessageDOM,
+      updateLiveTimersDOM,
+      createStreamRenderScheduler,
       stripThinkAndToolTags,
       getMessageCopyText,
       createResponsesTurnProcessor,
@@ -3073,6 +5340,14 @@
       refreshHealth,
       getSelectedModel,
       renderModelSelector,
+      syncViewportSidebarMode,
+      setSidebarCollapsed,
+      NARROW_SIDEBAR_BREAKPOINT,
+      SCROLL_BOTTOM_THRESHOLD,
+      isChatNearBottom,
+      syncScrollBottomButton,
+      scrollChatToBottom,
+      syncComposerLayoutMetrics,
     };
   }
 

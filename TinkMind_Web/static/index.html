@@ -78,12 +78,15 @@
       </div>
     </aside>
 
+    <!-- Narrow-Viewport Sidebar Dim Backdrop -->
+    <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
+
     <!-- Main Workspace -->
     <main id="main" class="main-area is-empty">
       <!-- Minimal Calm Top Bar (Top-Right Completely Empty) -->
       <header class="topbar">
         <div class="topbar-left">
-          <button id="btn-sidebar-expand" class="icon-btn topbar-expand-btn" type="button" title="展开" aria-label="展开侧边栏">
+          <button id="btn-sidebar-expand" class="icon-btn topbar-expand-btn" type="button" title="展开" aria-label="展开侧边栏" aria-controls="sidebar" aria-expanded="false">
             <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
               <rect x="2.5" y="3.5" width="15" height="13" rx="2.5" />
               <path d="M7.5 3.5V16.5" />
@@ -100,7 +103,7 @@
       </section>
 
       <!-- Centered Hero / Docked Composer Stage (Zero Footnote) -->
-      <section class="composer-stage">
+      <section id="composer-stage" class="composer-stage">
         <div id="welcome-hero" class="welcome-hero">
           <div class="welcome-brand-wrap">
             <img id="welcome-logo-img" class="welcome-logo-img" src="/assets/tinkmind_logo_dark.svg" alt="TinkMind" width="176" height="40" />
@@ -186,6 +189,13 @@
               </div>
             </div>
           </div>
+
+          <!-- Floating Scroll-to-Bottom Button -->
+          <button id="btn-scroll-bottom" class="scroll-bottom-btn" type="button" title="滚动到底部" aria-label="滚动到底部" aria-hidden="true" tabindex="-1">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5.5 7.5L10 12.25L14.5 7.5" />
+            </svg>
+          </button>
 
           <!-- Floating Optical Composer Card -->
           <div id="composer-card" class="composer-card">
