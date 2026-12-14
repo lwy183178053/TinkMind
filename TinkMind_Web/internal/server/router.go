@@ -121,9 +121,8 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 	}
 
 	r.GET("/", func(c *gin.Context) {
-		if ck, err := c.Cookie(WebSessionCookieName); err != nil {
-			issueWebSessionCookie(c, session.NewAnonymousID())
-		} else if _, ok := VerifyWebSessionCookie(ck, sessionSecret, time.Now()); !ok {
+		ck, err := c.Cookie(WebSessionCookieName)
+		if _, ok := VerifyWebSessionCookie(ck, sessionSecret, time.Now()); err != nil || !ok {
 			issueWebSessionCookie(c, session.NewAnonymousID())
 		}
 		serveEmbedded(c, "index.html", "text/html; charset=utf-8", true)
@@ -146,22 +145,7 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 			c.Status(http.StatusNotFound)
 			return
 		}
-		ct := "application/octet-stream"
-		switch {
-		case strings.HasSuffix(name, ".svg"):
-			ct = "image/svg+xml; charset=utf-8"
-		case strings.HasSuffix(name, ".ico"):
-			ct = "image/x-icon"
-		case strings.HasSuffix(name, ".css"):
-			ct = "text/css; charset=utf-8"
-		case strings.HasSuffix(name, ".js"):
-			ct = "application/javascript; charset=utf-8"
-		case strings.HasSuffix(name, ".html"):
-			ct = "text/html; charset=utf-8"
-		case strings.HasSuffix(name, ".json"):
-			ct = "application/json; charset=utf-8"
-		}
-		serveEmbedded(c, name, ct, false)
+		serveEmbedded(c, name, staticContentType(name), false)
 	})
 
 	r.GET("/vendor/*filepath", func(c *gin.Context) {
@@ -182,21 +166,8 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 			c.Status(http.StatusNotFound)
 			return
 		}
-		ct := "application/octet-stream"
-		switch strings.ToLower(path.Ext(sub)) {
-		case ".js":
-			ct = "application/javascript; charset=utf-8"
-		case ".css":
-			ct = "text/css; charset=utf-8"
-		case ".woff2":
-			ct = "font/woff2"
-		case ".svg":
-			ct = "image/svg+xml; charset=utf-8"
-		case ".json":
-			ct = "application/json; charset=utf-8"
-		}
 		c.Header("Cache-Control", "public, max-age=86400")
-		c.Data(http.StatusOK, ct, data)
+		c.Data(http.StatusOK, staticContentType(sub), data)
 	})
 
 	// ==================== API & Sandbox Routes ====================
@@ -370,6 +341,18 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 
 	// Hidden High-Entropy Management Console (mounted ONLY when TINKMIND_CONSOLE_PATH is valid)
 	if consolePath != "" {
+		setConsoleCookie := func(c *gin.Context, val string, maxAge int) {
+			http.SetCookie(c.Writer, &http.Cookie{
+				Name:     ConsoleCookieName,
+				Value:    val,
+				Path:     consolePath,
+				MaxAge:   maxAge,
+				HttpOnly: true,
+				Secure:   isSecureRequest(c),
+				SameSite: http.SameSiteStrictMode,
+			})
+		}
+
 		consoleGroup := api.Group(consolePath)
 		serveConsoleHTML := func(c *gin.Context) {
 			serveEmbedded(c, "console.html", "text/html; charset=utf-8", true)
@@ -400,30 +383,12 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 				c.JSON(http.StatusForbidden, gin.H{"detail": "invalid admin token", "error": "forbidden"})
 				return
 			}
-			isSecure := c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
-			http.SetCookie(c.Writer, &http.Cookie{
-				Name:     ConsoleCookieName,
-				Value:    SignConsoleCookie(expected, time.Now()),
-				Path:     consolePath,
-				MaxAge:   86400,
-				HttpOnly: true,
-				Secure:   isSecure,
-				SameSite: http.SameSiteStrictMode,
-			})
+			setConsoleCookie(c, SignConsoleCookie(expected, time.Now()), 86400)
 			c.JSON(http.StatusOK, gin.H{"authenticated": true})
 		})
 
 		consoleGroup.POST("/api/logout", func(c *gin.Context) {
-			isSecure := c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
-			http.SetCookie(c.Writer, &http.Cookie{
-				Name:     ConsoleCookieName,
-				Value:    "",
-				Path:     consolePath,
-				MaxAge:   -1,
-				HttpOnly: true,
-				Secure:   isSecure,
-				SameSite: http.SameSiteStrictMode,
-			})
+			setConsoleCookie(c, "", -1)
 			c.JSON(http.StatusOK, gin.H{"authenticated": false})
 		})
 
@@ -591,6 +556,27 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 	}
 
 	return r
+}
+
+func staticContentType(name string) string {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".svg":
+		return "image/svg+xml; charset=utf-8"
+	case ".ico":
+		return "image/x-icon"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".js":
+		return "application/javascript; charset=utf-8"
+	case ".html":
+		return "text/html; charset=utf-8"
+	case ".json":
+		return "application/json; charset=utf-8"
+	case ".woff2":
+		return "font/woff2"
+	default:
+		return "application/octet-stream"
+	}
 }
 
 func readBoundedBody(c *gin.Context) ([]byte, error) {

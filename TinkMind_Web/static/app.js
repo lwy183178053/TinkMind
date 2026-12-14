@@ -6,6 +6,9 @@
   const STORAGE_KEY_THEME = "tinkmind_theme_v1";
   const STORAGE_KEY_SIDEBAR = "tinkmind_sidebar_v1";
   const STORAGE_KEY_PREFS = "tinkmind_prefs_v1";
+  const STORAGE_KEY_PREVIEW_WIDTH = "tinkmind_preview_width_v1";
+  const PREVIEW_DEFAULT_WIDTH = 430;
+  const PREVIEW_MIN_WIDTH = 320;
   const MAX_SAVED_SESSIONS = 50;
   const DEFAULT_CONTEXT_LENGTH = 131072; // 128K
   const COMPACT_TRIGGER_RATIO = 0.90;
@@ -15,6 +18,9 @@
   const NARROW_SIDEBAR_QUERY = "(max-width: " + NARROW_SIDEBAR_BREAKPOINT + "px)";
   const SCROLL_BOTTOM_THRESHOLD = 48;
   const MAX_COMPOSER_TEXTAREA_HEIGHT = 200;
+  const TURN_NAV_RECENT_COUNT = 8;
+  const TURN_NAV_GROUP_SIZE = 20;
+  const WEEKDAYS_ZH = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
   const MAX_CALC_EXPR_LEN = 256;
   const MAX_CALC_AST_DEPTH = 64;
@@ -127,7 +133,10 @@
     },
     sandboxTools: [],
     previewCode: "",
+    previewSource: "",
     previewLang: "html",
+    previewWidth: PREVIEW_DEFAULT_WIDTH,
+    previewMaximized: false,
     renderedCodeBlocks: [],
     thinkTimerHandle: null,
     isCompacting: false,
@@ -160,6 +169,9 @@
     chatTitleBar: $("chat-title-bar"),
     chatScroll: $("chat-scroll"),
     chatMessages: $("chat-messages"),
+    turnNav: $("turn-nav"),
+    turnNavRail: $("turn-nav-rail"),
+    turnNavPopover: $("turn-nav-popover"),
     composerStage: $("composer-stage"),
     composerCard: $("composer-card"),
     btnScrollBottom: $("btn-scroll-bottom"),
@@ -194,7 +206,11 @@
     btnCompactNow: $("btn-compact-now"),
 
     previewDrawer: $("preview-drawer"),
+    previewResizer: $("preview-resizer"),
     previewLangLabel: $("preview-lang-label"),
+    btnPreviewExpand: $("btn-preview-expand"),
+    btnPreviewCopy: $("btn-preview-copy"),
+    btnPreviewDownload: $("btn-preview-download"),
     btnPreviewRefresh: $("btn-preview-refresh"),
     btnPreviewClose: $("btn-preview-close"),
     previewIframe: $("preview-iframe"),
@@ -216,6 +232,73 @@
 
   function genId() {
     return "tm_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+  }
+
+  function mkEl(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function replaceOrAppendChild(parent, nextEl, oldEl) {
+    if (oldEl && typeof parent.replaceChild === "function") {
+      parent.replaceChild(nextEl, oldEl);
+    } else {
+      if (oldEl) parent.removeChild(oldEl);
+      parent.appendChild(nextEl);
+    }
+  }
+
+  function resizeComposerInput(clearVal) {
+    if (!el.chatInput) return;
+    if (clearVal) el.chatInput.value = "";
+    el.chatInput.style.height = "auto";
+    el.chatInput.style.height = Math.min(MAX_COMPOSER_TEXTAREA_HEIGHT, el.chatInput.scrollHeight) + "px";
+    syncComposerLayoutMetrics();
+  }
+
+  function copySvgIcon() {
+    return '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"></rect><path d="M3.5 10.5H3a1.5 1.5 0 0 1-1.5-1.5V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5"></path></svg>';
+  }
+
+  function checkSvgIcon() {
+    return '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5L6.5 11.5L12.5 4.5"></path></svg>';
+  }
+
+  function regenSvgIcon() {
+    return '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 8a5.5 5.5 0 0 1 9.4-3.9L13.5 5.7M13.5 2.5v3.2h-3.2M13.5 8a5.5 5.5 0 0 1-9.4 3.9L2.5 10.3M2.5 13.5v-3.2h3.2"></path></svg>';
+  }
+
+  function expandSvgIcon() {
+    return '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5h4v4M13.5 2.5L9 7M6.5 13.5h-4v-4M2.5 13.5L7 9"></path></svg>';
+  }
+
+  function restoreSvgIcon() {
+    return '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 6.5h-4v-4M9.5 6.5L14 2M2.5 9.5h4v4M6.5 9.5L2 14"></path></svg>';
+  }
+
+  function traceThinkSvgIcon() {
+    return '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><ellipse cx="8" cy="8" rx="6.2" ry="2.7" transform="rotate(45 8 8)"></ellipse><ellipse cx="8" cy="8" rx="6.2" ry="2.7" transform="rotate(-45 8 8)"></ellipse><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"></circle></svg>';
+  }
+
+  function traceChevronSvgIcon() {
+    return '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"></path></svg>';
+  }
+
+  function flashCopyCheckmark(btn) {
+    if (!btn) return;
+    if (btn.__tmCopyTimer) clearTimeout(btn.__tmCopyTimer);
+    if (!btn.__tmOrigCopyHtml) btn.__tmOrigCopyHtml = btn.innerHTML || copySvgIcon();
+    btn.innerHTML = checkSvgIcon();
+    if (btn.classList) btn.classList.add("is-copied");
+    const token = (btn.__tmCopyToken = (btn.__tmCopyToken || 0) + 1);
+    btn.__tmCopyTimer = setTimeout(() => {
+      if (btn.__tmCopyToken !== token) return;
+      btn.__tmCopyTimer = null;
+      btn.innerHTML = btn.__tmOrigCopyHtml || copySvgIcon();
+      if (btn.classList) btn.classList.remove("is-copied");
+    }, 1500);
   }
 
   function escapeHtml(str) {
@@ -434,6 +517,10 @@
       state.sidebarCollapsed = next;
       if (next) closeAllPopovers(null);
       applySidebarState(true);
+    }
+    if (el.previewDrawer && el.previewDrawer.classList && !el.previewDrawer.classList.contains("hidden")) {
+      applyPreviewDrawerWidth();
+      syncAfterPreviewResize();
     }
   }
 
@@ -793,6 +880,8 @@
         .map((m) => ({
           role: m.role,
           content: m.role === "assistant" ? stripThinkAndToolTags(m.content) : String(m.content || ""),
+          timestamp: m.timestamp,
+          meta: m.meta,
         }))
         .filter((m) => m.content && m.content.trim());
 
@@ -840,9 +929,66 @@
         summaryText = buildLocalExtractiveSummary(toSummarize);
       }
 
+      let compactedCount = 0;
+      let earliestTs = 0;
+      let latestTs = 0;
+      const mergedTurns = [];
+      const recordTs = (ts) => {
+        const n = Number(ts);
+        if (Number.isFinite(n) && n > 0) {
+          if (!earliestTs || n < earliestTs) earliestTs = n;
+          if (n > latestTs) latestTs = n;
+        }
+      };
+      toSummarize.forEach((m) => {
+        const isPriorSummary =
+          m.role === "assistant" &&
+          ((m.meta && m.meta.compacted) || String(m.content || "").startsWith("【上下文摘要】"));
+        if (isPriorSummary) {
+          const priorMeta = m.meta && typeof m.meta === "object" ? m.meta : {};
+          const priorCount = Number(priorMeta.compactedCount);
+          compactedCount += Number.isFinite(priorCount) && priorCount > 0 ? Math.trunc(priorCount) : 1;
+          const hasPriorRange =
+            Number(priorMeta.compactedStartTs) > 0 || Number(priorMeta.compactedEndTs) > 0;
+          recordTs(priorMeta.compactedStartTs);
+          recordTs(priorMeta.compactedEndTs);
+          if (!hasPriorRange) {
+            recordTs(m.timestamp);
+          }
+          if (Array.isArray(priorMeta.compactedTurns)) {
+            priorMeta.compactedTurns.forEach((t) => {
+              if (!t || typeof t !== "object") return;
+              const snip = String(t.snippet || "").replace(/\s+/g, " ").trim().slice(0, 48);
+              if (!snip) return;
+              const tTs = Number(t.timestamp);
+              const validTs = Number.isFinite(tTs) && tTs > 0 ? tTs : null;
+              if (validTs) recordTs(validTs);
+              mergedTurns.push({ snippet: snip, timestamp: validTs });
+            });
+          }
+          return;
+        }
+        const tTs = Number(m.timestamp);
+        const validTs = Number.isFinite(tTs) && tTs > 0 ? tTs : null;
+        if (validTs) recordTs(validTs);
+        if (m.role === "user") {
+          compactedCount += 1;
+          const snip = String(m.content || "").replace(/\s+/g, " ").trim().slice(0, 48);
+          mergedTurns.push({ snippet: snip || "对话轮次", timestamp: validTs });
+        }
+      });
+
+      const summaryMeta = {
+        compacted: true,
+        compactedCount: Math.max(1, compactedCount),
+        compactedStartTs: earliestTs || undefined,
+        compactedEndTs: latestTs || undefined,
+        compactedTurns: mergedTurns.slice(-60),
+      };
+
       const nextMsgs = [
         ...leadingSystem,
-        { role: "assistant", content: "【上下文摘要】\n" + summaryText.trim() },
+        { role: "assistant", content: "【上下文摘要】\n" + summaryText.trim(), timestamp: Date.now(), meta: summaryMeta },
         ...recentMsgs,
       ];
       sess.messages = nextMsgs.map((m) => ({
@@ -850,7 +996,8 @@
         content: String(m.content || ""),
         trace: [],
         tokens: [],
-        timestamp: Date.now(),
+        timestamp: Number(m.timestamp) > 0 ? Number(m.timestamp) : Date.now(),
+        meta: m.meta || undefined,
       }));
       sess.updatedAt = Date.now();
       saveLocalSessions();
@@ -1358,9 +1505,7 @@
     closeAllPopovers(null);
     if (!clean || !el.chatInput) return;
     el.chatInput.value = clean;
-    el.chatInput.style.height = "auto";
-    el.chatInput.style.height = Math.min(MAX_COMPOSER_TEXTAREA_HEIGHT, el.chatInput.scrollHeight) + "px";
-    syncComposerLayoutMetrics();
+    resizeComposerInput(false);
     updateSendButtonState();
     updateContextMeter();
     el.chatInput.focus();
@@ -1490,16 +1635,135 @@
     return code;
   }
 
+  function getMaxPreviewWidth() {
+    const winW = typeof window !== "undefined" && typeof window.innerWidth === "number" && Number.isFinite(window.innerWidth)
+      ? window.innerWidth
+      : 1280;
+    const sidebarW = !state.sidebarCollapsed && !state.isNarrowViewport && el.sidebar
+      ? Number(el.sidebar.offsetWidth || 256)
+      : 0;
+    return Math.max(PREVIEW_MIN_WIDTH, Math.min(Math.round(winW * 0.75), winW - sidebarW - 360));
+  }
+
+  function clampPreviewWidth(px) {
+    const raw = Number(px);
+    const val = Number.isFinite(raw) ? raw : PREVIEW_DEFAULT_WIDTH;
+    return Math.max(PREVIEW_MIN_WIDTH, Math.min(getMaxPreviewWidth(), Math.round(val)));
+  }
+
+  function loadPreviewWidth() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_PREVIEW_WIDTH);
+      if (raw != null) {
+        const n = Number(raw);
+        if (Number.isFinite(n) && n > 0) {
+          state.previewWidth = clampPreviewWidth(n);
+          return;
+        }
+      }
+    } catch (_) {}
+    state.previewWidth = clampPreviewWidth(PREVIEW_DEFAULT_WIDTH);
+  }
+
+  function savePreviewWidth(w) {
+    try {
+      localStorage.setItem(STORAGE_KEY_PREVIEW_WIDTH, String(clampPreviewWidth(w)));
+    } catch (_) {}
+  }
+
+  function applyPreviewDrawerWidth() {
+    if (!el.previewDrawer || !el.previewDrawer.style) return;
+    const winW = typeof window !== "undefined" && typeof window.innerWidth === "number" && Number.isFinite(window.innerWidth)
+      ? window.innerWidth
+      : 1280;
+    if (winW <= 900) {
+      if (typeof el.previewDrawer.style.removeProperty === "function") {
+        el.previewDrawer.style.removeProperty("--preview-width");
+      }
+      return;
+    }
+    const targetW = state.previewMaximized ? getMaxPreviewWidth() : clampPreviewWidth(state.previewWidth);
+    if (typeof el.previewDrawer.style.setProperty === "function") {
+      el.previewDrawer.style.setProperty("--preview-width", targetW + "px");
+    }
+  }
+
+  function syncPreviewExpandButton() {
+    if (!el.btnPreviewExpand) return;
+    const isMax = Boolean(state.previewMaximized);
+    const label = isMax ? "还原宽度" : "宽屏预览";
+    if (typeof el.btnPreviewExpand.setAttribute === "function") {
+      el.btnPreviewExpand.setAttribute("aria-pressed", isMax ? "true" : "false");
+      el.btnPreviewExpand.setAttribute("aria-label", label);
+    }
+    el.btnPreviewExpand.title = label;
+    el.btnPreviewExpand.innerHTML = isMax ? restoreSvgIcon() : expandSvgIcon();
+  }
+
+  function syncAfterPreviewResize() {
+    syncComposerLayoutMetrics();
+    syncScrollBottomButton();
+    renderTurnNavigator(getActiveSession());
+  }
+
   function openPreviewDrawer(lang, code) {
     if (!el.previewDrawer || !el.previewIframe) return;
     state.previewLang = lang || "html";
     state.previewCode = code || "";
+    state.previewSource = state.previewCode;
     if (el.previewLangLabel) el.previewLangLabel.textContent = state.previewLang;
     el.previewIframe.setAttribute("sandbox", "allow-scripts");
     el.previewIframe.srcdoc = buildSandboxedSrcdoc(state.previewLang, state.previewCode);
     el.previewDrawer.classList.remove("hidden");
-    syncComposerLayoutMetrics();
-    syncScrollBottomButton();
+    applyPreviewDrawerWidth();
+    syncPreviewExpandButton();
+    syncAfterPreviewResize();
+  }
+
+  function closePreviewDrawer() {
+    if (!el.previewDrawer) return;
+    el.previewDrawer.classList.add("hidden");
+    syncAfterPreviewResize();
+  }
+
+  function downloadPreviewSource() {
+    const source = String(state.previewSource || state.previewCode || "");
+    if (!source) return;
+    const l = String(state.previewLang || "").toLowerCase();
+    let ext = "txt";
+    let mime = "text/plain;charset=utf-8";
+    if (l === "html" || l === "htm") {
+      ext = "html";
+      mime = "text/html;charset=utf-8";
+    } else if (l === "svg" || (l === "xml" && source.toLowerCase().includes("<svg"))) {
+      ext = "svg";
+      mime = "image/svg+xml;charset=utf-8";
+    } else if (l === "js" || l === "javascript") {
+      ext = "js";
+      mime = "application/javascript;charset=utf-8";
+    }
+    if (
+      typeof Blob !== "function" ||
+      typeof URL === "undefined" ||
+      typeof URL.createObjectURL !== "function" ||
+      typeof document === "undefined"
+    ) {
+      return;
+    }
+    const blob = new Blob([source], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = mkEl("a");
+    a.href = url;
+    a.download = "tinkmind-preview." + ext;
+    if (a.style) a.style.display = "none";
+    if (document.body && typeof document.body.appendChild === "function") {
+      document.body.appendChild(a);
+    }
+    if (typeof a.click === "function") a.click();
+    if (typeof a.remove === "function") a.remove();
+    setTimeout(() => {
+      if (typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(url);
+    }, 0);
   }
 
   function sanitizeSafeUrl(rawUrl) {
@@ -1543,6 +1807,52 @@
         if (r === targetLen) return j;
         j += r - 1;
       }
+    }
+    return -1;
+  }
+
+  function scanBacktickSpanEnd(str, openIdx, skipSingle) {
+    let tickCount = 1;
+    while (openIdx + tickCount < str.length && str[openIdx + tickCount] === "`") {
+      tickCount++;
+    }
+    const closePos = tickCount === 1 && skipSingle
+      ? -1
+      : findMatchingBackticks(str, openIdx + tickCount, tickCount);
+    return { tickCount, closePos };
+  }
+
+  function scanSingleDollarEnd(src, startIdx, stopOnNewline) {
+    if (startIdx >= src.length) return -1;
+    const firstChar = src[startIdx];
+    if (firstChar === " " || firstChar === "\t" || firstChar === "\n" || firstChar === "\r") return -1;
+    for (let k = startIdx; k < src.length; k++) {
+      const c = src[k];
+      if (stopOnNewline && (c === "\n" || c === "\r")) return -1;
+      if (c === "\\") {
+        k++;
+        continue;
+      }
+      if (c === "$") {
+        if (k + 1 < src.length && src[k + 1] === "$") return -1;
+        const prevChar = src[k - 1];
+        if (prevChar === " " || prevChar === "\t") return -1;
+        if (k + 1 < src.length && src[k + 1] >= "0" && src[k + 1] <= "9") return -1;
+        const inner = src.slice(startIdx, k);
+        if (!inner || !inner.trim()) return -1;
+        return k;
+      }
+    }
+    return -1;
+  }
+
+  function scanDoubleDollarEnd(src, startIdx) {
+    for (let k = startIdx; k < src.length - 1; k++) {
+      if (src.charCodeAt(k) === 92 && k + 1 < src.length) {
+        k++;
+        continue;
+      }
+      if (src.charCodeAt(k) === 36 && src.charCodeAt(k + 1) === 36) return k;
     }
     return -1;
   }
@@ -1752,15 +2062,8 @@
           continue;
         }
         if (ch === "`") {
-          let tickCount = 1;
-          while (i + tickCount < codeProtectedText.length && codeProtectedText[i + tickCount] === "`") {
-            tickCount++;
-          }
-          let closePos = -1;
-          if (!(tickCount === 1 && noMoreSingleBacktick)) {
-            closePos = findMatchingBackticks(codeProtectedText, i + tickCount, tickCount);
-            if (closePos === -1 && tickCount === 1) noMoreSingleBacktick = true;
-          }
+          const { tickCount, closePos } = scanBacktickSpanEnd(codeProtectedText, i, noMoreSingleBacktick);
+          if (closePos === -1 && tickCount === 1) noMoreSingleBacktick = true;
           if (closePos !== -1) {
             let inner = codeProtectedText.slice(i + tickCount, closePos);
             if (!inner.includes("\n\n")) {
@@ -1787,60 +2090,19 @@
     }
 
     // 3. Extract math spans ($$...$$, \[...\], \(...\), bare \begin{env}...\end{env}, and currency-guarded $...$)
-    const findClosing = (src, startIdx, delim, allowNewlines) => {
+    const findClosing = (src, startIdx, delim) => {
       const d0 = delim.charCodeAt(0);
       const d1 = delim.length > 1 ? delim.charCodeAt(1) : -1;
-      const isDollar = d0 === 36;
       const isCloseParen = delim === "\\)";
       const limit = src.length - delim.length;
       for (let k = startIdx; k <= limit; k++) {
         const code = src.charCodeAt(k);
-        if (!allowNewlines && code === 10) return -1;
-        if (code === 92 && k + 1 < src.length) {
-          const nextCode = src.charCodeAt(k + 1);
-          if (nextCode === 92) {
-            k++;
-            continue;
-          }
-          if (isDollar && nextCode === 36) {
-            k++;
-            continue;
-          }
-        }
-        if (code === d0 && (d1 === -1 || src.charCodeAt(k + 1) === d1)) {
-          if (delim === "$" && src.charCodeAt(k + 1) === 36) continue;
-          return k;
-        }
-        if (allowNewlines && code === 10 && src.charCodeAt(k + 1) === 10 && isCloseParen) {
-          return -1;
-        }
-      }
-      return -1;
-    };
-
-    const findClosingSingleDollar = (src, startIdx) => {
-      if (startIdx >= src.length) return -1;
-      const firstChar = src[startIdx];
-      // Opening $ followed by whitespace or newline is not inline math
-      if (firstChar === " " || firstChar === "\t" || firstChar === "\n" || firstChar === "\r") return -1;
-      for (let k = startIdx; k < src.length; k++) {
-        const c = src[k];
-        if (c === "\n" || c === "\r") return -1;
-        if (c === "\\") {
+        if (code === 92 && k + 1 < src.length && src.charCodeAt(k + 1) === 92) {
           k++;
           continue;
         }
-        if (c === "$") {
-          if (k + 1 < src.length && src[k + 1] === "$") return -1;
-          const prevChar = src[k - 1];
-          // Closing $ preceded by whitespace is currency/literal (e.g. "$5 and $10")
-          if (prevChar === " " || prevChar === "\t") return -1;
-          // Closing $ followed immediately by digit is currency range/list (e.g. "$5-$10", "($5) ($10)")
-          if (k + 1 < src.length && src[k + 1] >= "0" && src[k + 1] <= "9") return -1;
-          const inner = src.slice(startIdx, k);
-          if (!inner || !inner.trim()) return -1;
-          return k;
-        }
+        if (code === d0 && (d1 === -1 || src.charCodeAt(k + 1) === d1)) return k;
+        if (isCloseParen && code === 10 && src.charCodeAt(k + 1) === 10) return -1;
       }
       return -1;
     };
@@ -1862,7 +2124,7 @@
             continue;
           }
           if (nxt === "[" && !noMoreCloseBracket) {
-            const closeIdx = findClosing(afterInlineCode, i + 2, "\\]", true);
+            const closeIdx = findClosing(afterInlineCode, i + 2, "\\]");
             if (closeIdx !== -1) {
               const expr = stripBlockquoteFromMath(afterInlineCode, i, afterInlineCode.slice(i + 2, closeIdx));
               if (expr) {
@@ -1879,7 +2141,7 @@
             }
           }
           if (nxt === "(" && !noMoreCloseParen) {
-            const closeIdx = findClosing(afterInlineCode, i + 2, "\\)", true);
+            const closeIdx = findClosing(afterInlineCode, i + 2, "\\)");
             if (closeIdx !== -1) {
               const expr = afterInlineCode.slice(i + 2, closeIdx).trim();
               if (expr) {
@@ -1902,7 +2164,7 @@
               const openEnd = i + 7 + envName.length + 1;
               const closeIdx = findClosingLatexEnv(afterInlineCode, openEnd, envName);
               if (closeIdx !== -1) {
-                const fullEnd = closeIdx + 5 + envName.length + 1; // "\end{" + envName + "}"
+                const fullEnd = closeIdx + 5 + envName.length + 1;
                 const expr = stripBlockquoteFromMath(afterInlineCode, i, afterInlineCode.slice(i, fullEnd));
                 if (expr) {
                   if (i > plainStart) mathParts.push(afterInlineCode.slice(plainStart, i));
@@ -1923,7 +2185,7 @@
         if (ch === "$") {
           if (afterInlineCode[i + 1] === "$") {
             if (!noMoreDoubleDollar) {
-              const closeIdx = findClosing(afterInlineCode, i + 2, "$$", true);
+              const closeIdx = scanDoubleDollarEnd(afterInlineCode, i + 2);
               if (closeIdx !== -1) {
                 const expr = stripBlockquoteFromMath(afterInlineCode, i, afterInlineCode.slice(i + 2, closeIdx));
                 if (expr) {
@@ -1939,11 +2201,10 @@
                 noMoreDoubleDollar = true;
               }
             }
-            // Unclosed $$ (e.g. streaming): keep literal
             i++;
             continue;
           }
-          const closeIdx = findClosingSingleDollar(afterInlineCode, i + 1);
+          const closeIdx = scanSingleDollarEnd(afterInlineCode, i + 1, true);
           if (closeIdx !== -1) {
             const expr = afterInlineCode.slice(i + 1, closeIdx);
             if (i > plainStart) mathParts.push(afterInlineCode.slice(plainStart, i));
@@ -2201,40 +2462,18 @@
         continue;
       }
       if (ch === "`") {
-        let ticks = 1;
-        while (j + ticks < line.length && line[j + ticks] === "`") ticks++;
-        const closeTick = findMatchingBackticks(line, j + ticks, ticks);
-        if (closeTick !== -1) {
-          j = closeTick + ticks - 1;
-          continue;
-        }
-        j += ticks - 1;
+        const { tickCount, closePos } = scanBacktickSpanEnd(line, j, false);
+        j = closePos !== -1 ? closePos + tickCount - 1 : j + tickCount - 1;
         continue;
       }
       if (ch === "$") {
         if (line[j + 1] === "$") {
-          let end = -1;
-          for (let k = j + 2; k < line.length - 1; k++) {
-            if (line[k] === "\\" && k + 1 < line.length) { k++; continue; }
-            if (line[k] === "$" && line[k + 1] === "$") { end = k; break; }
-          }
+          const end = scanDoubleDollarEnd(line, j + 2);
           if (end !== -1) { j = end + 1; continue; }
           return false;
         }
-        if (j + 1 < line.length && line[j + 1] !== " " && line[j + 1] !== "\t") {
-          let end = -1;
-          for (let k = j + 1; k < line.length; k++) {
-            if (line[k] === "\\") { k++; continue; }
-            if (line[k] === "$") {
-              if (line[k + 1] === "$") break;
-              if (line[k - 1] !== " " && line[k - 1] !== "\t" && !(k + 1 < line.length && line[k + 1] >= "0" && line[k + 1] <= "9")) {
-                end = k;
-              }
-              break;
-            }
-          }
-          if (end !== -1) { j = end; continue; }
-        }
+        const end = scanSingleDollarEnd(line, j + 1, true);
+        if (end !== -1) { j = end; continue; }
       }
       if (ch === "|") return true;
     }
@@ -2281,41 +2520,18 @@
         continue;
       }
       if (ch === "`") {
-        let ticks = 1;
-        while (j + ticks < chunk.length && chunk[j + ticks] === "`") ticks++;
-        const closeTick = findMatchingBackticks(chunk, j + ticks, ticks);
-        if (closeTick !== -1) {
-          j = closeTick + ticks - 1;
-          continue;
-        }
-        j += ticks - 1;
+        const { tickCount, closePos } = scanBacktickSpanEnd(chunk, j, false);
+        j = closePos !== -1 ? closePos + tickCount - 1 : j + tickCount - 1;
         continue;
       }
       if (ch === "$") {
         if (chunk[j + 1] === "$") {
-          let end = -1;
-          for (let k = j + 2; k < chunk.length - 1; k++) {
-            if (chunk[k] === "\\" && k + 1 < chunk.length) { k++; continue; }
-            if (chunk[k] === "$" && chunk[k + 1] === "$") { end = k; break; }
-          }
+          const end = scanDoubleDollarEnd(chunk, j + 2);
           if (end !== -1) { j = end + 1; continue; }
           return false;
         }
-        if (j + 1 < chunk.length && chunk[j + 1] !== " " && chunk[j + 1] !== "\t" && chunk[j + 1] !== "\n") {
-          let end = -1;
-          for (let k = j + 1; k < chunk.length; k++) {
-            if (chunk[k] === "\n") break;
-            if (chunk[k] === "\\") { k++; continue; }
-            if (chunk[k] === "$") {
-              if (chunk[k + 1] === "$") break;
-              if (chunk[k - 1] !== " " && chunk[k - 1] !== "\t" && !(k + 1 < chunk.length && chunk[k + 1] >= "0" && chunk[k + 1] <= "9")) {
-                end = k;
-              }
-              break;
-            }
-          }
-          if (end !== -1) { j = end; continue; }
-        }
+        const end = scanSingleDollarEnd(chunk, j + 1, true);
+        if (end !== -1) { j = end; continue; }
       }
       if (ch === "*" && chunk[j + 1] === "*") { boldStar++; j++; continue; }
       if (ch === "*") { singleStar++; continue; }
@@ -2644,18 +2860,16 @@
           continue;
         }
         if (ch === "`" && !inDisplayDollar && !inDisplayBracket) {
-          let ticks = 1;
-          while (j + ticks < line.length && line[j + ticks] === "`") ticks++;
-          const closeTick = findMatchingBackticks(line, j + ticks, ticks);
-          if (closeTick !== -1) {
-            j = closeTick + ticks;
+          const { tickCount, closePos } = scanBacktickSpanEnd(line, j, false);
+          if (closePos !== -1) {
+            j = closePos + tickCount;
             continue;
           }
-          if (hasClosingBackticksBeforeBlank(lines, i, j + ticks, ticks)) {
-            inInlineCodeTicks = ticks;
+          if (hasClosingBackticksBeforeBlank(lines, i, j + tickCount, tickCount)) {
+            inInlineCodeTicks = tickCount;
             break;
           }
-          j += ticks;
+          j += tickCount;
           continue;
         }
         if (ch === "$" && j + 1 < line.length && line[j + 1] === "$" && !inDisplayBracket) {
@@ -2775,13 +2989,13 @@
       const activeTool = toolSteps.find((t) => t.status === "running") || toolSteps[toolSteps.length - 1];
       title = "调用 · " + (TOOL_LABELS[activeTool.name] || activeTool.name);
     } else if (isLiveThink) {
-      title = "思考中..." + (elapsedLabel ? " " + elapsedLabel : "");
+      title = elapsedLabel ? "思考中（" + elapsedLabel + "）" : "思考中...";
     } else if (thinkSteps.length > 0 && toolSteps.length > 0) {
-      title = "已思考" + (elapsedLabel ? " (" + elapsedLabel + ")" : "") + " · " + toolSteps.length + " 个工具";
+      title = "已思考" + (elapsedLabel ? "（用时 " + elapsedLabel + "）" : "") + " · " + toolSteps.length + " 个工具";
     } else if (toolSteps.length > 0) {
       title = "已调用 " + toolSteps.length + " 个工具";
     } else if (elapsedLabel) {
-      title = "已思考 (" + elapsedLabel + ")";
+      title = "已思考（用时 " + elapsedLabel + "）";
     } else if (narrationSteps.length > 0) {
       title = "处理步骤";
     }
@@ -2863,11 +3077,10 @@
         '<details class="trace-master' + (isStreaming ? " is-live" : "") + (ts.hasErr ? " has-err" : "") + '"' + (ts.shouldOpen ? " open" : "") + ">" +
           '<summary class="trace-master-summary">' +
             '<span class="trace-summary-left">' +
-              '<span class="trace-chevron">▸</span>' +
-              '<span class="trace-status-dot"></span>' +
+              '<span class="trace-think-icon" aria-hidden="true">' + traceThinkSvgIcon() + "</span>" +
               '<span class="trace-title-text">' + escapeHtml(ts.title) + "</span>" +
+              '<span class="trace-chevron" aria-hidden="true">' + traceChevronSvgIcon() + "</span>" +
             "</span>" +
-            (ts.elapsedLabel ? '<span class="trace-meta">' + escapeHtml(ts.elapsedLabel) + "</span>" : "") +
           "</summary>" +
           '<div class="trace-master-body"><div class="trace-timeline">' + inner + "</div></div>" +
         "</details>" +
@@ -2886,6 +3099,7 @@
   }
 
   function getMessageCopyText(msg) {
+    if (msg && msg.role === "user") return String(msg.content || "");
     return stripThinkAndToolTags(msg && msg.content);
   }
 
@@ -2913,6 +3127,15 @@
   let lastComposerStageHeightPx = null;
   let lastChatScrollbarWidthPx = null;
   let lastChatScrollOffsetWidthPx = null;
+  let turnNavNodes = [];
+  let turnNavRowMap = [];
+  let turnNavActiveRowIdx = -1;
+  let turnNavOpenNodeIdx = -1;
+  let turnNavPinned = false;
+  let turnNavHoverTimer = null;
+  let turnNavHighlightTimer = null;
+  let turnNavHighlightedRow = null;
+  let turnNavScrollRafId = null;
 
   function canUseIncrementalDom(container) {
     return Boolean(
@@ -3042,6 +3265,14 @@
     lastProgrammaticScrollTop = null;
   }
 
+  function pauseAutoFollowOnUserScroll(onlyIfFar) {
+    cancelSmoothScrollToBottom();
+    if (!onlyIfFar || !isChatNearBottom(SCROLL_BOTTOM_THRESHOLD)) {
+      state.chatAutoFollow = false;
+      lastUserUpwardIntentAt = Date.now();
+    }
+  }
+
   function scrollChatToBottom(smooth) {
     if (!el.chatScroll) {
       syncScrollBottomButton();
@@ -3106,9 +3337,7 @@
       const cur = Number(el.chatScroll.scrollTop || 0);
       const inHandoffGrace = Date.now() - smoothScrollStartedAt < 120;
       if (!inHandoffGrace && lastProgrammaticScrollTop != null && cur < lastProgrammaticScrollTop - 4) {
-        cancelSmoothScrollToBottom();
-        state.chatAutoFollow = false;
-        lastUserUpwardIntentAt = Date.now();
+        pauseAutoFollowOnUserScroll(false);
         lastObservedScrollTop = cur;
         syncScrollBottomButton();
         return;
@@ -3143,9 +3372,20 @@
     syncScrollBottomButton();
   }
 
+  function scheduleTurnNavScrollSync() {
+    if (!el.turnNav || turnNavRowMap.length === 0) return;
+    if (turnNavScrollRafId != null) return;
+    const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame : (fn) => setTimeout(fn, 0);
+    turnNavScrollRafId = raf(() => {
+      turnNavScrollRafId = null;
+      syncActiveTurnFromScroll();
+    });
+  }
+
   function onChatScroll() {
     if (!el.chatScroll) return;
     const curTop = Number(el.chatScroll.scrollTop || 0);
+    scheduleTurnNavScrollSync();
 
     if (
       lastProgrammaticScrollTop != null &&
@@ -3178,9 +3418,7 @@
         syncScrollBottomButton();
         return;
       }
-      cancelSmoothScrollToBottom();
-      state.chatAutoFollow = false;
-      lastUserUpwardIntentAt = Date.now();
+      pauseAutoFollowOnUserScroll(false);
       syncScrollBottomButton();
       return;
     }
@@ -3369,100 +3607,55 @@
 
   function ensureTraceMasterDOM(traceSlotEl) {
     if (traceSlotEl.__tmRefs) return traceSlotEl.__tmRefs;
-    const wrap = document.createElement("div");
-    wrap.className = "agent-trace";
-
-    const details = document.createElement("details");
-    details.className = "trace-master";
-
-    const summary = document.createElement("summary");
-    summary.className = "trace-master-summary";
-
-    const left = document.createElement("span");
-    left.className = "trace-summary-left";
-    const chev = document.createElement("span");
-    chev.className = "trace-chevron";
-    chev.textContent = "▸";
-    const dot = document.createElement("span");
-    dot.className = "trace-status-dot";
-    const titleSpan = document.createElement("span");
-    titleSpan.className = "trace-title-text";
-    left.appendChild(chev);
-    left.appendChild(dot);
+    const wrap = mkEl("div", "agent-trace");
+    const details = mkEl("details", "trace-master");
+    const summary = mkEl("summary", "trace-master-summary");
+    const left = mkEl("span", "trace-summary-left");
+    const thinkIcon = mkEl("span", "trace-think-icon");
+    if (typeof thinkIcon.setAttribute === "function") thinkIcon.setAttribute("aria-hidden", "true");
+    thinkIcon.innerHTML = traceThinkSvgIcon();
+    const titleSpan = mkEl("span", "trace-title-text");
+    const chev = mkEl("span", "trace-chevron");
+    if (typeof chev.setAttribute === "function") chev.setAttribute("aria-hidden", "true");
+    chev.innerHTML = traceChevronSvgIcon();
+    left.appendChild(thinkIcon);
     left.appendChild(titleSpan);
-
-    const metaSpan = document.createElement("span");
-    metaSpan.className = "trace-meta hidden";
-
+    left.appendChild(chev);
     summary.appendChild(left);
-    summary.appendChild(metaSpan);
-
-    const body = document.createElement("div");
-    body.className = "trace-master-body";
-    const timeline = document.createElement("div");
-    timeline.className = "trace-timeline";
+    const body = mkEl("div", "trace-master-body");
+    const timeline = mkEl("div", "trace-timeline");
     body.appendChild(timeline);
-
     details.appendChild(summary);
     details.appendChild(body);
     wrap.appendChild(details);
     traceSlotEl.appendChild(wrap);
-
-    traceSlotEl.__tmRefs = { wrap, details, titleSpan, metaSpan, timeline };
+    traceSlotEl.__tmRefs = { wrap, details, titleSpan, timeline };
     return traceSlotEl.__tmRefs;
   }
 
   function createToolStepDOM() {
-    const det = document.createElement("details");
-    det.className = "trace-inline-tool";
+    const det = mkEl("details", "trace-inline-tool");
     det.__tmStepType = "tool";
-
-    const sum = document.createElement("summary");
-    sum.className = "trace-inline-tool-summary";
-
-    const left = document.createElement("span");
-    left.className = "trace-summary-left";
-    const chev = document.createElement("span");
-    chev.className = "trace-chevron";
-    chev.textContent = "▸";
-    const dot = document.createElement("span");
-    dot.className = "trace-status-dot";
-    const labelSpan = document.createElement("span");
-    left.appendChild(chev);
-    left.appendChild(dot);
+    const sum = mkEl("summary", "trace-inline-tool-summary");
+    const left = mkEl("span", "trace-summary-left");
+    const labelSpan = mkEl("span");
+    left.appendChild(mkEl("span", "trace-chevron", "▸"));
+    left.appendChild(mkEl("span", "trace-status-dot"));
     left.appendChild(labelSpan);
-
-    const metaSpan = document.createElement("span");
-    metaSpan.className = "trace-meta hidden";
-
+    const metaSpan = mkEl("span", "trace-meta hidden");
     sum.appendChild(left);
     sum.appendChild(metaSpan);
-
-    const body = document.createElement("div");
-    body.className = "trace-inline-tool-body";
-
-    const argsWrap = document.createElement("div");
-    const argsLbl = document.createElement("div");
-    argsLbl.className = "trace-tool-label";
-    argsLbl.textContent = "参数";
-    const argsPre = document.createElement("pre");
-    argsPre.className = "trace-tool-pre";
-    argsWrap.appendChild(argsLbl);
+    const body = mkEl("div", "trace-inline-tool-body");
+    const argsWrap = mkEl("div");
+    const argsPre = mkEl("pre", "trace-tool-pre");
+    argsWrap.appendChild(mkEl("div", "trace-tool-label", "参数"));
     argsWrap.appendChild(argsPre);
-
-    const resWrap = document.createElement("div");
-    resWrap.className = "hidden";
-    const resLbl = document.createElement("div");
-    resLbl.className = "trace-tool-label";
-    resLbl.textContent = "结果";
-    const resPre = document.createElement("pre");
-    resPre.className = "trace-tool-pre";
-    resWrap.appendChild(resLbl);
+    const resWrap = mkEl("div", "hidden");
+    const resPre = mkEl("pre", "trace-tool-pre");
+    resWrap.appendChild(mkEl("div", "trace-tool-label", "结果"));
     resWrap.appendChild(resPre);
-
     body.appendChild(argsWrap);
     body.appendChild(resWrap);
-
     det.appendChild(sum);
     det.appendChild(body);
     det.__tmToolRefs = { labelSpan, metaSpan, argsPre, resWrap, resPre };
@@ -3530,8 +3723,6 @@
       refs.details.__tmPrevShouldOpen = ts.shouldOpen;
     }
     if (refs.titleSpan.textContent !== ts.title) refs.titleSpan.textContent = ts.title;
-    if (refs.metaSpan.textContent !== ts.elapsedLabel) refs.metaSpan.textContent = ts.elapsedLabel;
-    refs.metaSpan.classList.toggle("hidden", !ts.elapsedLabel);
 
     const timeline = refs.timeline;
     let activeTailLen = 0;
@@ -3541,15 +3732,9 @@
       if (step.type === "think" || step.type === "narration") {
         const expectedCls = step.type === "think" ? "trace-inline-think" : "trace-inline-narration";
         if (!child || child.__tmStepType !== step.type) {
-          const nextEl = document.createElement("div");
-          nextEl.className = expectedCls;
+          const nextEl = mkEl("div", expectedCls);
           nextEl.__tmStepType = step.type;
-          if (child && typeof timeline.replaceChild === "function") {
-            timeline.replaceChild(nextEl, child);
-          } else {
-            if (child) timeline.removeChild(child);
-            timeline.appendChild(nextEl);
-          }
+          replaceOrAppendChild(timeline, nextEl, child);
           child = nextEl;
         }
         const txt = String(step.text || "").trim();
@@ -3558,12 +3743,7 @@
       } else if (step.type === "tool") {
         if (!child || child.__tmStepType !== "tool") {
           const nextEl = createToolStepDOM();
-          if (child && typeof timeline.replaceChild === "function") {
-            timeline.replaceChild(nextEl, child);
-          } else {
-            if (child) timeline.removeChild(child);
-            timeline.appendChild(nextEl);
-          }
+          replaceOrAppendChild(timeline, nextEl, child);
           child = nextEl;
         }
         syncToolStepDOM(child, step);
@@ -3575,64 +3755,107 @@
     return activeTailLen;
   }
 
-  function createUserRowDOM(msg) {
-    const row = document.createElement("div");
-    row.className = "msg-row user";
-    const bubble = document.createElement("div");
-    bubble.className = "msg-user-bubble";
-    bubble.textContent = String(msg.content || "");
-    row.appendChild(bubble);
+  function createUserRowDOM(msg, idx) {
+    const row = mkEl("div", "msg-row user");
+    const stack = mkEl("div", "msg-user-stack");
+    const bubble = mkEl("div", "msg-user-bubble", String((msg && msg.content) || ""));
+    const actions = mkEl("div", "msg-user-actions");
+    const copyBtn = mkEl("button", "msg-action-btn");
+    copyBtn.type = "button";
+    copyBtn.title = "复制";
+    if (typeof copyBtn.setAttribute === "function") copyBtn.setAttribute("aria-label", "复制");
+    if (copyBtn.dataset) copyBtn.dataset.copyMsgIdx = String(idx);
+    copyBtn.innerHTML = copySvgIcon();
+    actions.appendChild(copyBtn);
+    stack.appendChild(bubble);
+    stack.appendChild(actions);
+    row.appendChild(stack);
     row.__tmRole = "user";
     row.__tmMsgRef = msg;
     row.__tmContent = bubble.textContent;
+    row.__tmUserRefs = { bubble, copyBtn };
     return row;
   }
 
-  function createAssistantRowDOM(msg, idx) {
-    const row = document.createElement("div");
-    row.className = "msg-row assistant";
+  function syncUserRowDOM(row, msg, idx) {
+    const refs = row.__tmUserRefs;
+    const text = String((msg && msg.content) || "");
+    if (refs && refs.bubble && row.__tmContent !== text) {
+      refs.bubble.textContent = text;
+    }
+    if (refs && refs.copyBtn && refs.copyBtn.dataset) {
+      refs.copyBtn.dataset.copyMsgIdx = String(idx);
+    }
+    row.__tmMsgRef = msg;
+    row.__tmContent = text;
+  }
 
-    const wrap = document.createElement("div");
-    wrap.className = "msg-assistant-wrap";
+  function findPrecedingUserIndex(messages, idx) {
+    if (!Array.isArray(messages)) return -1;
+    for (let i = idx - 1; i >= 0; i--) {
+      if (messages[i] && messages[i].role === "user") return i;
+    }
+    return -1;
+  }
 
-    const avatar = document.createElement("div");
-    avatar.className = "msg-avatar";
-    const img = document.createElement("img");
+  function hasPrecedingUserMessage(messages, idx) {
+    return findPrecedingUserIndex(messages, idx) >= 0;
+  }
+
+  function buildFooterMetaHtml(msg, idx, hasPrevUser) {
+    const isStreaming = Boolean(msg && msg.pending);
+    if (isStreaming) return "";
+    const visible = stripThinkAndToolTags(msg && msg.content);
+    const hasTrace = Array.isArray(msg && msg.trace) && msg.trace.length > 0;
+    if (!visible && !(msg && msg.error) && !hasTrace && !hasPrevUser) return "";
+
+    const metaParts = [];
+    if (msg && msg.meta && typeof msg.meta.latency_ms === "number" && msg.meta.latency_ms > 0) {
+      const durText = formatDuration(msg.meta.latency_ms);
+      if (durText) metaParts.push(durText);
+    }
+    const actionsHtml =
+      (visible ? '<button class="msg-action-btn" type="button" data-copy-msg-idx="' + idx + '" title="复制" aria-label="复制">' + copySvgIcon() + "</button>" : "") +
+      (hasPrevUser ? '<button class="msg-action-btn" type="button" data-regen-msg-idx="' + idx + '" title="重新生成" aria-label="重新生成">' + regenSvgIcon() + "</button>" : "");
+    if (!actionsHtml && metaParts.length === 0) return "";
+    return (
+      '<div class="msg-footer-meta">' +
+        (metaParts.length > 0 ? '<span class="msg-footer-stats">' + metaParts.map((p) => "<span>" + escapeHtml(p) + "</span>").join("<span>·</span>") + "</span>" : "") +
+        (actionsHtml ? '<div class="msg-footer-actions">' + actionsHtml + "</div>" : "") +
+      "</div>"
+    );
+  }
+
+  function createAssistantRowDOM(msg, idx, hasPrevUser) {
+    const row = mkEl("div", "msg-row assistant");
+    const wrap = mkEl("div", "msg-assistant-wrap");
+    const avatar = mkEl("div", "msg-avatar");
+    const img = mkEl("img");
     img.src = "/assets/tinkmind_icon.svg";
     img.alt = "TinkMind";
     avatar.appendChild(img);
 
-    const body = document.createElement("div");
-    body.className = "msg-assistant-body";
-
-    const traceSlot = document.createElement("div");
-    traceSlot.className = "msg-trace-slot";
-
-    const contentSlot = document.createElement("div");
-    contentSlot.className = "msg-content-slot";
-
-    const caret = document.createElement("span");
-    caret.className = "streaming-caret hidden";
-
-    const footerSlot = document.createElement("div");
-    footerSlot.className = "msg-footer-slot";
+    const body = mkEl("div", "msg-assistant-body");
+    const traceSlot = mkEl("div", "msg-trace-slot");
+    const contentSlot = mkEl("div", "msg-content-slot");
+    const caret = mkEl("span", "streaming-caret hidden");
+    const footerSlot = mkEl("div", "msg-footer-slot");
 
     body.appendChild(traceSlot);
     body.appendChild(contentSlot);
     body.appendChild(caret);
     body.appendChild(footerSlot);
-
     wrap.appendChild(avatar);
     wrap.appendChild(body);
     row.appendChild(wrap);
 
     row.__tmRole = "assistant";
     row.__tmSlots = { traceSlot, contentSlot, caret, footerSlot };
-    syncAssistantRowDOM(row, msg, idx);
+    syncAssistantRowDOM(row, msg, idx, hasPrevUser);
     return row;
   }
 
-  function syncAssistantRowDOM(row, msg, idx) {
+  function syncAssistantRowDOM(row, msg, idx, hasPrevUser) {
     const slots = row.__tmSlots;
     const isStreaming = Boolean(msg.pending);
     const visible = stripThinkAndToolTags(msg.content);
@@ -3641,24 +3864,11 @@
     const contentTail = syncMarkdownBlocksDOM(slots.contentSlot, visible);
     slots.caret.classList.toggle("hidden", !isStreaming);
 
-    if (!isStreaming && visible) {
-      const metaParts = [];
-      if (msg.meta && typeof msg.meta.latency_ms === "number" && msg.meta.latency_ms > 0) {
-        const durText = formatDuration(msg.meta.latency_ms);
-        if (durText) metaParts.push(durText);
-      }
-      const footerSig = idx + "|" + metaParts.join("|");
-      if (slots.footerSlot.__tmFooterSig !== footerSig) {
-        slots.footerSlot.innerHTML =
-          '<div class="msg-footer-meta">' +
-            '<button class="msg-copy-btn" type="button" data-copy-msg-idx="' + idx + '">复制</button>' +
-            metaParts.map((p) => "<span>" + escapeHtml(p) + "</span>").join("<span>·</span>") +
-          "</div>";
-        slots.footerSlot.__tmFooterSig = footerSig;
-      }
-    } else if (slots.footerSlot.__tmFooterSig) {
-      slots.footerSlot.innerHTML = "";
-      slots.footerSlot.__tmFooterSig = "";
+    const footerHtml = buildFooterMetaHtml(msg, idx, Boolean(hasPrevUser));
+    const footerSig = footerHtml ? (idx + "|" + (hasPrevUser ? "1" : "0") + "|" + (visible ? "1" : "0") + "|" + ((msg.meta && msg.meta.latency_ms) || "")) : "";
+    if (slots.footerSlot.__tmFooterSig !== footerSig) {
+      slots.footerSlot.innerHTML = footerHtml;
+      slots.footerSlot.__tmFooterSig = footerSig;
     }
 
     row.__tmMsgRef = msg;
@@ -3682,10 +3892,6 @@
     if (traceRefs.titleSpan.textContent !== ts.title) {
       traceRefs.titleSpan.textContent = ts.title;
     }
-    if (traceRefs.metaSpan.textContent !== ts.elapsedLabel) {
-      traceRefs.metaSpan.textContent = ts.elapsedLabel;
-    }
-    traceRefs.metaSpan.classList.toggle("hidden", !ts.elapsedLabel);
 
     const timeline = traceRefs.timeline;
     for (let i = 0; i < timeline.children.length; i++) {
@@ -3725,7 +3931,7 @@
     const row = el.chatMessages.children[msgIdx];
     const msg = sess.messages[msgIdx];
     if (row && msg && row.__tmRole === "assistant" && row.__tmSlots) {
-      syncAssistantRowDOM(row, msg, msgIdx);
+      syncAssistantRowDOM(row, msg, msgIdx, hasPrecedingUserMessage(sess.messages, msgIdx));
     } else {
       renderChatView();
       return;
@@ -3744,6 +3950,417 @@
     syncScrollBottomButton();
   }
 
+  // ==================== Right-Side Turn Navigator ====================
+
+  function extractConversationTurns(messages) {
+    if (!Array.isArray(messages)) return [];
+    const turns = [];
+    for (let msgIdx = 0; msgIdx < messages.length; msgIdx++) {
+      const m = messages[msgIdx];
+      if (!m) continue;
+      if (m.role === "assistant" && ((m.meta && m.meta.compacted) || String(m.content || "").startsWith("【上下文摘要】"))) {
+        const meta = m.meta && typeof m.meta === "object" ? m.meta : null;
+        const rawTs = Number(m.timestamp);
+        const ts = Number.isFinite(rawTs) && rawTs > 0 ? rawTs : null;
+        const rawCount = meta ? Number(meta.compactedCount) : 0;
+        const startTs = meta && Number(meta.compactedStartTs) > 0 ? Number(meta.compactedStartTs) : null;
+        const endTs = meta && Number(meta.compactedEndTs) > 0 ? Number(meta.compactedEndTs) : null;
+        const compactedTurns = meta && Array.isArray(meta.compactedTurns) ? meta.compactedTurns : [];
+        const snippet =
+          stripThinkAndToolTags(m.content)
+            .replace(/^【上下文摘要】\s*/, "")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 48) || "上下文摘要";
+        turns.push({
+          kind: "compacted",
+          msgIdx,
+          rowIdx: msgIdx,
+          timestamp: ts,
+          count: Number.isFinite(rawCount) && rawCount > 0 ? Math.trunc(rawCount) : (compactedTurns.length || 1),
+          startTs,
+          endTs,
+          compactedTurns,
+          snippet,
+        });
+      } else if (m.role === "user") {
+        const rawTs = Number(m.timestamp);
+        turns.push({
+          kind: "turn",
+          msgIdx,
+          rowIdx: msgIdx,
+          timestamp: Number.isFinite(rawTs) && rawTs > 0 ? rawTs : null,
+          snippet: String(m.content || "").replace(/\s+/g, " ").trim(),
+        });
+      }
+    }
+    return turns;
+  }
+
+  function groupConversationTurns(turns, recentCount, groupSize) {
+    const list = Array.isArray(turns) ? turns : [];
+    const keepRecent = recentCount === undefined ? TURN_NAV_RECENT_COUNT : Math.max(0, Math.trunc(Number(recentCount) || 0));
+    const bucketSize = groupSize === undefined ? TURN_NAV_GROUP_SIZE : Math.max(1, Math.trunc(Number(groupSize) || TURN_NAV_GROUP_SIZE));
+    const nodes = [];
+
+    list.forEach((entry) => {
+      if (!entry || entry.kind !== "compacted") return;
+      const mappedTurns =
+        Array.isArray(entry.compactedTurns) && entry.compactedTurns.length > 0
+          ? entry.compactedTurns.map((ct) => ({
+              rowIdx: entry.rowIdx,
+              timestamp: Number(ct && ct.timestamp) > 0 ? Number(ct.timestamp) : null,
+              snippet: String((ct && ct.snippet) || "").trim() || entry.snippet,
+            }))
+          : [{ rowIdx: entry.rowIdx, timestamp: entry.timestamp, snippet: entry.snippet }];
+      nodes.push({
+        kind: "group",
+        isCompacted: true,
+        anchorRowIdx: entry.rowIdx,
+        turns: mappedTurns,
+        count: entry.count || mappedTurns.length || 1,
+        startTs: entry.startTs || entry.timestamp || null,
+        endTs: entry.endTs || entry.timestamp || null,
+      });
+    });
+
+    const liveTurns = list.filter((t) => t && t.kind === "turn");
+    const olderCount = Math.max(0, liveTurns.length - keepRecent);
+    const olderTurns = liveTurns.slice(0, olderCount);
+    for (let i = 0; i < olderTurns.length; i += bucketSize) {
+      const chunk = olderTurns.slice(i, i + bucketSize);
+      nodes.push({
+        kind: "group",
+        isCompacted: false,
+        anchorRowIdx: chunk[0].rowIdx,
+        turns: chunk,
+        count: chunk.length,
+        startTs: chunk[0].timestamp || null,
+        endTs: chunk[chunk.length - 1].timestamp || null,
+      });
+    }
+
+    liveTurns.slice(olderCount).forEach((t) => {
+      nodes.push({
+        kind: "single",
+        rowIdx: t.rowIdx,
+        timestamp: t.timestamp || null,
+        snippet: t.snippet || "",
+      });
+    });
+
+    return nodes;
+  }
+
+  function formatTurnTimeLabel(ts, fallbackLabel) {
+    const n = Number(ts);
+    if (Number.isFinite(n) && n > 0) {
+      const d = new Date(n);
+      return d.getHours() + ":" + String(d.getMinutes()).padStart(2, "0");
+    }
+    return fallbackLabel || "";
+  }
+
+  function formatTurnGroupTitle(node, startNum, endNum) {
+    const sTs = Number(node && node.startTs);
+    const eTs = Number(node && node.endTs);
+    const hasStart = Number.isFinite(sTs) && sTs > 0;
+    const hasEnd = Number.isFinite(eTs) && eTs > 0;
+    if (hasStart || hasEnd) {
+      const d1 = new Date(hasStart ? sTs : eTs);
+      const d2 = new Date(hasEnd ? eTs : sTs);
+      const t1 = formatTurnTimeLabel(d1.getTime(), "");
+      const t2 = formatTurnTimeLabel(d2.getTime(), "");
+      const sameDay =
+        d1.getFullYear() === d2.getFullYear() &&
+        d1.getMonth() === d2.getMonth() &&
+        d1.getDate() === d2.getDate();
+      if (sameDay) {
+        return (d1.getMonth() + 1) + "月" + d1.getDate() + "日" + WEEKDAYS_ZH[d1.getDay()] + ", " + t1 + " – " + t2;
+      }
+      return (d1.getMonth() + 1) + "月" + d1.getDate() + "日 " + t1 + " – " + (d2.getMonth() + 1) + "月" + d2.getDate() + "日 " + t2;
+    }
+    if (node && node.isCompacted) return "已压缩上下文摘要";
+    return startNum === endNum ? ("第 " + startNum + " 轮") : ("第 " + startNum + "–" + endNum + " 轮");
+  }
+
+  function closeTurnNavPopover() {
+    if (turnNavHoverTimer) {
+      clearTimeout(turnNavHoverTimer);
+      turnNavHoverTimer = null;
+    }
+    turnNavOpenNodeIdx = -1;
+    turnNavPinned = false;
+    if (el.turnNavPopover) {
+      el.turnNavPopover.classList.add("hidden");
+    }
+  }
+
+  function scheduleTurnNavClose() {
+    if (turnNavPinned) return;
+    if (turnNavHoverTimer) clearTimeout(turnNavHoverTimer);
+    turnNavHoverTimer = setTimeout(() => {
+      turnNavHoverTimer = null;
+      closeTurnNavPopover();
+    }, 140);
+  }
+
+  function setActiveTurnNavRow(rowIdx, explicitNodeIdx) {
+    turnNavActiveRowIdx = rowIdx;
+    let activeNodeIdx = typeof explicitNodeIdx === "number" ? explicitNodeIdx : -1;
+    if (activeNodeIdx < 0) {
+      for (let i = 0; i < turnNavRowMap.length; i++) {
+        if (turnNavRowMap[i].rowIdx === rowIdx) {
+          activeNodeIdx = turnNavRowMap[i].nodeIdx;
+          break;
+        }
+      }
+    }
+    if (el.turnNavRail && el.turnNavRail.children) {
+      for (let i = 0; i < el.turnNavRail.children.length; i++) {
+        const tick = el.turnNavRail.children[i];
+        if (tick && tick.classList) {
+          tick.classList.toggle("is-active", Number(tick.dataset && tick.dataset.turnNodeIdx) === activeNodeIdx);
+        }
+      }
+    }
+    if (el.turnNavPopover && el.turnNavPopover.classList && !el.turnNavPopover.classList.contains("hidden") && el.turnNavPopover.querySelectorAll) {
+      el.turnNavPopover.querySelectorAll(".turn-nav-pop-item").forEach((btn) => {
+        btn.classList.toggle("is-active", Number(btn.dataset && btn.dataset.jumpRow) === rowIdx);
+      });
+    }
+  }
+
+  function syncActiveTurnFromScroll() {
+    if (!el.chatScroll || !el.chatMessages || !el.turnNav || turnNavRowMap.length === 0) return;
+    if (el.turnNav.classList && el.turnNav.classList.contains("hidden")) return;
+    const scrollTop = Number(el.chatScroll.scrollTop || 0);
+    const clientH = Number(el.chatScroll.clientHeight || 0);
+    let activeEntry = turnNavRowMap[0];
+    if (isChatNearBottom(12)) {
+      activeEntry = turnNavRowMap[turnNavRowMap.length - 1];
+    } else if (scrollTop > 8) {
+      const cutoff = scrollTop + clientH * 0.35;
+      for (let i = 0; i < turnNavRowMap.length; i++) {
+        const entry = turnNavRowMap[i];
+        const row = el.chatMessages.children[entry.rowIdx];
+        if (!row) continue;
+        if (Number(row.offsetTop || 0) <= cutoff) {
+          activeEntry = entry;
+        } else {
+          break;
+        }
+      }
+    }
+    setActiveTurnNavRow(activeEntry.rowIdx, activeEntry.nodeIdx);
+  }
+
+  function openTurnNavPopover(nodeIdx, anchorEl, pin) {
+    const node = turnNavNodes[nodeIdx];
+    if (!el.turnNav || !el.turnNavPopover || !node) return;
+    if (turnNavHoverTimer) {
+      clearTimeout(turnNavHoverTimer);
+      turnNavHoverTimer = null;
+    }
+    turnNavOpenNodeIdx = nodeIdx;
+    if (pin !== undefined) turnNavPinned = Boolean(pin);
+
+    let html = "";
+    if (node.kind === "group") {
+      const title = formatTurnGroupTitle(node, node._startNum || 1, node._endNum || 1);
+      const sub = node.count + " turns" + (node.isCompacted ? " · 已压缩" : "");
+      html =
+        '<div class="turn-nav-pop-header">' +
+          '<div class="turn-nav-pop-title">' + escapeHtml(title) + "</div>" +
+          '<div class="turn-nav-pop-sub">' + escapeHtml(sub) + "</div>" +
+        "</div>" +
+        '<div class="turn-nav-pop-list">' +
+          node.turns
+            .map((t, ti) => {
+              const fallback = node.isCompacted ? "摘要" : "#" + ((node._startNum || 1) + ti);
+              const timeStr = formatTurnTimeLabel(t.timestamp, fallback);
+              const snip = String(t.snippet || "").trim() || "（空消息）";
+              const isAct = !node.isCompacted && t.rowIdx === turnNavActiveRowIdx;
+              return (
+                '<button class="turn-nav-pop-item' + (isAct ? " is-active" : "") + '" type="button" data-jump-row="' + t.rowIdx + '">' +
+                  '<span class="turn-nav-pop-time">' + escapeHtml(timeStr) + "</span>" +
+                  '<span class="turn-nav-pop-snippet">' + escapeHtml(snip) + "</span>" +
+                "</button>"
+              );
+            })
+            .join("") +
+        "</div>";
+    } else {
+      const singleEntries = [];
+      turnNavNodes.forEach((n, i) => {
+        if (n && n.kind === "single") singleEntries.push({ n, i });
+      });
+      html =
+        '<div class="turn-nav-pop-list">' +
+          singleEntries
+            .map(({ n, i }) => {
+              const timeStr = formatTurnTimeLabel(n.timestamp, "#" + (n._turnNum || 1));
+              const snip = String(n.snippet || "").trim() || "（空消息）";
+              const isHov = i === nodeIdx;
+              const isAct = n.rowIdx === turnNavActiveRowIdx;
+              return (
+                '<button class="turn-nav-pop-item' + (isHov ? " is-hovered" : "") + (isAct ? " is-active" : "") + '" type="button" data-jump-row="' + n.rowIdx + '">' +
+                  '<span class="turn-nav-pop-time">' + escapeHtml(timeStr) + "</span>" +
+                  '<span class="turn-nav-pop-snippet">' + escapeHtml(snip) + "</span>" +
+                "</button>"
+              );
+            })
+            .join("") +
+        "</div>";
+    }
+
+    el.turnNavPopover.innerHTML = html;
+    el.turnNavPopover.classList.remove("hidden");
+
+    const navH = Number(el.turnNav.clientHeight || 0);
+    const popH = Number(el.turnNavPopover.offsetHeight || 0);
+    let desiredTop = 8;
+    if (anchorEl && typeof anchorEl.getBoundingClientRect === "function" && typeof el.turnNav.getBoundingClientRect === "function") {
+      const aRect = anchorEl.getBoundingClientRect();
+      const nRect = el.turnNav.getBoundingClientRect();
+      desiredTop = (aRect.top - nRect.top) + (aRect.height / 2) - (popH / 2);
+    } else if (anchorEl && typeof anchorEl.offsetTop === "number") {
+      desiredTop = anchorEl.offsetTop - (popH / 2);
+    }
+    const maxTop = Math.max(8, navH - popH - 8);
+    const clampedTop = Math.max(8, Math.min(maxTop, Math.round(desiredTop)));
+    if (el.turnNavPopover.style) {
+      el.turnNavPopover.style.top = clampedTop + "px";
+      const mainW = el.main ? Number(el.main.clientWidth || 0) : 0;
+      if (mainW > 0) {
+        el.turnNavPopover.style.maxWidth = Math.max(180, mainW - 48) + "px";
+      } else if (typeof el.turnNavPopover.style.removeProperty === "function") {
+        el.turnNavPopover.style.removeProperty("max-width");
+      }
+    }
+  }
+
+  function jumpToChatRow(rowIdx) {
+    const idx = Number(rowIdx);
+    if (!el.chatMessages || !el.chatScroll || !Number.isInteger(idx) || idx < 0) return;
+    const row = el.chatMessages.children[idx];
+    if (!row) return;
+    pauseAutoFollowOnUserScroll(false);
+
+    const maxScroll = getChatMaxScrollTop();
+    const rawTop = Math.max(0, Number(row.offsetTop || 0) - 16);
+    const targetTop = maxScroll > 0 ? Math.min(maxScroll, rawTop) : rawTop;
+    try {
+      if (typeof el.chatScroll.scrollTo === "function") {
+        el.chatScroll.scrollTo({ top: targetTop, behavior: prefersReducedMotion() ? "auto" : "smooth" });
+      } else {
+        el.chatScroll.scrollTop = targetTop;
+      }
+    } catch (_) {
+      el.chatScroll.scrollTop = targetTop;
+    }
+    lastObservedScrollTop = Number(el.chatScroll.scrollTop || targetTop);
+    syncScrollBottomButton();
+
+    if (turnNavHighlightTimer) {
+      clearTimeout(turnNavHighlightTimer);
+      turnNavHighlightTimer = null;
+    }
+    if (turnNavHighlightedRow && turnNavHighlightedRow.classList) {
+      turnNavHighlightedRow.classList.remove("turn-nav-highlight");
+    }
+    if (row.classList) {
+      row.classList.add("turn-nav-highlight");
+      turnNavHighlightedRow = row;
+      turnNavHighlightTimer = setTimeout(() => {
+        turnNavHighlightTimer = null;
+        if (row.classList) row.classList.remove("turn-nav-highlight");
+        if (turnNavHighlightedRow === row) turnNavHighlightedRow = null;
+      }, 1200);
+    }
+
+    setActiveTurnNavRow(idx);
+    closeTurnNavPopover();
+  }
+
+  function renderTurnNavigator(sess) {
+    if (!el.turnNav || !el.turnNavRail) return;
+    const isEmpty =
+      !sess ||
+      !Array.isArray(sess.messages) ||
+      sess.messages.length === 0 ||
+      Boolean(el.main && el.main.classList && el.main.classList.contains("is-empty"));
+    const mainW = el.main ? Number(el.main.clientWidth || 0) : 0;
+    const tooNarrow = mainW > 0 && mainW < 420;
+    const rawTurns = isEmpty ? [] : extractConversationTurns(sess.messages);
+
+    if (isEmpty || rawTurns.length === 0 || tooNarrow) {
+      el.turnNav.classList.add("hidden");
+      closeTurnNavPopover();
+      if (isEmpty || rawTurns.length === 0) {
+        el.turnNavRail.innerHTML = "";
+        el.turnNavRail.__tmTurnNavSig = "";
+        turnNavNodes = [];
+        turnNavRowMap = [];
+        turnNavActiveRowIdx = -1;
+      }
+      return;
+    }
+
+    const navSig =
+      String(sess.id || "") +
+      "|" +
+      rawTurns.map((t) => t.kind + ":" + t.rowIdx + ":" + (t.timestamp || "") + ":" + (t.count || "") + ":" + (t.snippet || "").slice(0, 16)).join(";");
+
+    if (el.turnNavRail.__tmTurnNavSig !== navSig) {
+      const nodes = groupConversationTurns(rawTurns, TURN_NAV_RECENT_COUNT, TURN_NAV_GROUP_SIZE);
+      const rowMap = [];
+      let turnCounter = 1;
+      nodes.forEach((node, nodeIdx) => {
+        if (node.kind === "group") {
+          if (node.isCompacted) {
+            node._startNum = 1;
+            node._endNum = node.count || 1;
+            rowMap.push({ rowIdx: node.anchorRowIdx, nodeIdx });
+          } else {
+            node._startNum = turnCounter;
+            node.turns.forEach((t) => {
+              rowMap.push({ rowIdx: t.rowIdx, nodeIdx });
+            });
+            turnCounter += node.turns.length;
+            node._endNum = turnCounter - 1;
+          }
+        } else {
+          node._turnNum = turnCounter++;
+          rowMap.push({ rowIdx: node.rowIdx, nodeIdx });
+        }
+      });
+
+      turnNavNodes = nodes;
+      turnNavRowMap = rowMap;
+      el.turnNavRail.innerHTML = nodes
+        .map((node, nodeIdx) => {
+          const isGroup = node.kind === "group";
+          const anchor = isGroup ? node.anchorRowIdx : node.rowIdx;
+          const label = isGroup
+            ? (node.isCompacted ? "已压缩上下文 (" + node.count + " 轮)" : "历史对话 (" + node.count + " 轮)")
+            : (node.snippet || ("第 " + (node._turnNum || 1) + " 轮"));
+          return (
+            '<button class="turn-nav-tick ' +
+              (isGroup ? "is-group" : "is-single") +
+              (node.isCompacted ? " is-compacted" : "") +
+              '" type="button" data-turn-node-idx="' + nodeIdx + '" data-anchor-row="' + anchor + '" aria-label="' + escapeHtml(label) + '"></button>'
+          );
+        })
+        .join("");
+      el.turnNavRail.__tmTurnNavSig = navSig;
+      closeTurnNavPopover();
+    }
+
+    el.turnNav.classList.remove("hidden");
+    syncActiveTurnFromScroll();
+  }
+
   function renderChatView() {
     if (!el.main || !el.chatMessages) return;
     const sess = getActiveSession();
@@ -3759,6 +4376,8 @@
       renderedMessagesRef = null;
       cancelSmoothScrollToBottom();
       state.chatAutoFollow = true;
+      closeTurnNavPopover();
+      renderTurnNavigator(null);
       syncComposerLayoutMetrics();
       syncScrollBottomButton();
       return;
@@ -3776,7 +4395,9 @@
         for (let idx = 0; idx < sess.messages.length; idx++) {
           const m = sess.messages[idx];
           el.chatMessages.appendChild(
-            m.role === "user" ? createUserRowDOM(m) : createAssistantRowDOM(m, idx)
+            m.role === "user"
+              ? createUserRowDOM(m, idx)
+              : createAssistantRowDOM(m, idx, hasPrecedingUserMessage(sess.messages, idx))
           );
         }
         renderedSessionId = sess.id;
@@ -3786,39 +4407,33 @@
         for (let idx = 0; idx < existingCount; idx++) {
           const m = sess.messages[idx];
           const row = el.chatMessages.children[idx];
+          const hasPrevUser = hasPrecedingUserMessage(sess.messages, idx);
           if (m.role === "user") {
-            if (row.__tmRole !== "user" || row.__tmContent !== String(m.content || "")) {
-              const nextRow = createUserRowDOM(m);
-              if (typeof el.chatMessages.replaceChild === "function") {
-                el.chatMessages.replaceChild(nextRow, row);
-              } else {
-                el.chatMessages.removeChild(row);
-                el.chatMessages.appendChild(nextRow);
-              }
+            if (row.__tmRole !== "user" || !row.__tmUserRefs) {
+              replaceOrAppendChild(el.chatMessages, createUserRowDOM(m, idx), row);
+            } else {
+              syncUserRowDOM(row, m, idx);
             }
           } else {
             if (row.__tmRole !== "assistant" || !row.__tmSlots) {
-              const nextRow = createAssistantRowDOM(m, idx);
-              if (typeof el.chatMessages.replaceChild === "function") {
-                el.chatMessages.replaceChild(nextRow, row);
-              } else {
-                el.chatMessages.removeChild(row);
-                el.chatMessages.appendChild(nextRow);
-              }
+              replaceOrAppendChild(el.chatMessages, createAssistantRowDOM(m, idx, hasPrevUser), row);
             } else if (m.pending || row.__tmWasPending || row.__tmMsgRef !== m) {
-              syncAssistantRowDOM(row, m, idx);
+              syncAssistantRowDOM(row, m, idx, hasPrevUser);
             }
           }
         }
         for (let idx = existingCount; idx < sess.messages.length; idx++) {
           const m = sess.messages[idx];
           el.chatMessages.appendChild(
-            m.role === "user" ? createUserRowDOM(m) : createAssistantRowDOM(m, idx)
+            m.role === "user"
+              ? createUserRowDOM(m, idx)
+              : createAssistantRowDOM(m, idx, hasPrecedingUserMessage(sess.messages, idx))
           );
         }
       }
       syncComposerLayoutMetrics();
       scrollChatToBottom(false);
+      renderTurnNavigator(sess);
       return;
     }
 
@@ -3826,18 +4441,22 @@
     let html = "";
     sess.messages.forEach((m, idx) => {
       if (m.role === "user") {
-        html += '<div class="msg-row user"><div class="msg-user-bubble">' + escapeHtml(m.content) + "</div></div>";
+        html +=
+          '<div class="msg-row user">' +
+            '<div class="msg-user-stack">' +
+              '<div class="msg-user-bubble">' + escapeHtml(m.content) + "</div>" +
+              '<div class="msg-user-actions">' +
+                '<button class="msg-action-btn" type="button" data-copy-msg-idx="' + idx + '" title="复制" aria-label="复制">' + copySvgIcon() + "</button>" +
+              "</div>" +
+            "</div>" +
+          "</div>";
       } else {
         const isStreaming = Boolean(m.pending);
         const visible = stripThinkAndToolTags(m.content);
         const traceHtml = renderTraceHtml(m, isStreaming, Boolean(visible));
         const mdHtml = visible ? renderMarkdown(visible) : "";
         const caret = isStreaming ? '<span class="streaming-caret"></span>' : "";
-        const metaParts = [];
-        if (m.meta && typeof m.meta.latency_ms === "number" && m.meta.latency_ms > 0) {
-          const durText = formatDuration(m.meta.latency_ms);
-          if (durText) metaParts.push(durText);
-        }
+        const footerHtml = buildFooterMetaHtml(m, idx, hasPrecedingUserMessage(sess.messages, idx));
 
         html +=
           '<div class="msg-row assistant">' +
@@ -3847,12 +4466,7 @@
                 traceHtml +
                 mdHtml +
                 caret +
-                (!isStreaming && visible
-                  ? '<div class="msg-footer-meta">' +
-                      '<button class="msg-copy-btn" type="button" data-copy-msg-idx="' + idx + '">复制</button>' +
-                      metaParts.map((p) => "<span>" + escapeHtml(p) + "</span>").join("<span>·</span>") +
-                    "</div>"
-                  : "") +
+                footerHtml +
               "</div>" +
             "</div>" +
           "</div>";
@@ -3862,6 +4476,7 @@
     el.chatMessages.innerHTML = html;
     syncComposerLayoutMetrics();
     scrollChatToBottom(false);
+    renderTurnNavigator(sess);
   }
 
   // ==================== Open Responses SSE Turn Processor ====================
@@ -4509,41 +5124,36 @@
     return { schedule, flush, cancel };
   }
 
-  async function sendMessage(overrideText) {
-    const text = String(overrideText != null ? overrideText : (el.chatInput ? el.chatInput.value : "")).trim();
-    if (!text) return;
-
-    if (text === "/compact") {
-      closeAllPopovers(null);
-      if (overrideText == null && el.chatInput) {
-        el.chatInput.value = "";
-        el.chatInput.style.height = "auto";
-        syncComposerLayoutMetrics();
-        updateSendButtonState();
-      }
-      await compactActiveSession(false);
-      return;
+  function tryOfflineSlashFallback(text, assistantMsg) {
+    if (text.startsWith("/calc ")) {
+      formatOfflineLocalToolMessage(assistantMsg, "calculator", { expression: text.slice(6).trim() });
+      return true;
     }
+    if (text === "/time" || text.startsWith("/time ")) {
+      formatOfflineLocalToolMessage(assistantMsg, "get_current_time", { timezone: text.slice(5).trim() });
+      return true;
+    }
+    return false;
+  }
 
-    closeAllPopovers(null);
-    const sess = ensureActiveSession(text);
-    if (state.activeStreams.has(sess.id)) return;
+  async function executeAssistantTurn(sess, promptText, opts) {
+    const o = opts || {};
+    const includeDraft = Boolean(o.includeDraft);
+    const userTs = Number(o.userTs) > 0 ? Number(o.userTs) : Date.now();
+    if (!sess || state.activeStreams.has(sess.id) || state.isCompacting) return;
 
-    // Compact context if usage >= 90% of selected model's context window
-    const preStats = estimateSessionTokens(true);
+    const preStats = estimateSessionTokens(includeDraft);
     if (preStats.ratio >= COMPACT_TRIGGER_RATIO && sess.messages.length >= 3) {
       await compactActiveSession(true);
     }
 
-    if (overrideText == null && el.chatInput) {
-      el.chatInput.value = "";
-      el.chatInput.style.height = "auto";
-      syncComposerLayoutMetrics();
+    if (o.clearInput && el.chatInput) {
+      resizeComposerInput(true);
     }
 
-    const workingInput = buildInitialWorkingInput(sess, text);
+    const workingInput = buildInitialWorkingInput(sess, promptText);
 
-    sess.messages.push({ role: "user", content: text, timestamp: Date.now() });
+    sess.messages.push({ role: "user", content: promptText, timestamp: userTs });
     const assistantMsg = {
       role: "assistant",
       content: "",
@@ -4619,14 +5229,7 @@
 
         if (!res.ok) {
           if (res.status === 503) {
-            if (text.startsWith("/calc ")) {
-              formatOfflineLocalToolMessage(assistantMsg, "calculator", { expression: text.slice(6).trim() });
-              break;
-            }
-            if (text === "/time" || text.startsWith("/time ")) {
-              formatOfflineLocalToolMessage(assistantMsg, "get_current_time", { timezone: text.slice(5).trim() });
-              break;
-            }
+            if (tryOfflineSlashFallback(promptText, assistantMsg)) break;
             assistantMsg.error = true;
             assistantMsg.content = "当前暂无可用模型，请稍后重试。";
             break;
@@ -4664,14 +5267,12 @@
         }
         prevBatchSignature = batchSig;
 
-        // Preserve reasoning + web_search_call + function_call items in chronological order
         completedResp.output.forEach((outItem) => {
           if (outItem && typeof outItem === "object") {
             workingInput.push(outItem);
           }
         });
 
-        // Execute each client-side tool locally and append function_call_output
         for (let c = 0; c < clientCalls.length; c++) {
           const fc = clientCalls[c];
           const execRes = executeClientTool(fc.name, fc.arguments);
@@ -4710,11 +5311,7 @@
       }
     } catch (err) {
       if (err && err.name !== "AbortError") {
-        if (text.startsWith("/calc ")) {
-          formatOfflineLocalToolMessage(assistantMsg, "calculator", { expression: text.slice(6).trim() });
-        } else if (text === "/time" || text.startsWith("/time ")) {
-          formatOfflineLocalToolMessage(assistantMsg, "get_current_time", { timezone: text.slice(5).trim() });
-        } else {
+        if (!tryOfflineSlashFallback(promptText, assistantMsg)) {
           assistantMsg.error = true;
           const msg = err.message || String(err);
           assistantMsg.content += (assistantMsg.content ? "\n\n" : "") + "**连接中断**：" + msg;
@@ -4764,7 +5361,12 @@
           const stickToBottom = state.smoothScrollingToBottom
             ? state.chatAutoFollow
             : (state.chatAutoFollow && isChatNearBottom());
-          syncAssistantRowDOM(el.chatMessages.children[assistantMsgIdx], assistantMsg, assistantMsgIdx);
+          syncAssistantRowDOM(
+            el.chatMessages.children[assistantMsgIdx],
+            assistantMsg,
+            assistantMsgIdx,
+            hasPrecedingUserMessage(sess.messages, assistantMsgIdx)
+          );
           updateContextMeter();
           updateTpsReadout();
           syncComposerLayoutMetrics();
@@ -4772,11 +5374,52 @@
             setChatScrollTopProgrammatic(el.chatScroll.scrollHeight);
           }
           syncScrollBottomButton();
+          renderTurnNavigator(sess);
         } else {
           renderChatView();
         }
       }
     }
+  }
+
+  async function regenerateAssistantMessage(msgIdx) {
+    const sess = getActiveSession();
+    if (!sess || state.activeStreams.has(sess.id) || state.isCompacting) return;
+    const idx = Number(msgIdx);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= sess.messages.length) return;
+    const uIdx = findPrecedingUserIndex(sess.messages, idx);
+    if (uIdx < 0) return;
+    const promptText = String(sess.messages[uIdx].content || "").trim();
+    if (!promptText) return;
+    const userTs = Number(sess.messages[uIdx].timestamp) > 0 ? Number(sess.messages[uIdx].timestamp) : Date.now();
+    closeAllPopovers(null);
+    closeTurnNavPopover();
+    sess.messages = sess.messages.slice(0, uIdx);
+    await executeAssistantTurn(sess, promptText, { userTs, includeDraft: false, clearInput: false });
+  }
+
+  async function sendMessage(overrideText) {
+    const text = String(overrideText != null ? overrideText : (el.chatInput ? el.chatInput.value : "")).trim();
+    if (!text) return;
+
+    if (text === "/compact") {
+      closeAllPopovers(null);
+      if (overrideText == null && el.chatInput) {
+        resizeComposerInput(true);
+        updateSendButtonState();
+      }
+      await compactActiveSession(false);
+      return;
+    }
+
+    closeAllPopovers(null);
+    closeTurnNavPopover();
+    const sess = ensureActiveSession(text);
+    await executeAssistantTurn(sess, text, {
+      userTs: Date.now(),
+      includeDraft: true,
+      clearInput: overrideText == null,
+    });
   }
 
   // ==================== Health & Tools Modal ====================
@@ -4905,6 +5548,7 @@
         }
         const item = e.target.closest("[data-sid]");
         if (item) {
+          closeTurnNavPopover();
           state.activeSessionId = item.dataset.sid;
           closeNarrowSidebarIfOpen();
           renderHistoryList();
@@ -4968,8 +5612,12 @@
 
     if (typeof document !== "undefined") {
       document.addEventListener("click", (e) => {
-        if (!e.target.closest(".optical-popover")) {
+        if (e.target && typeof e.target.closest === "function") {
+          if (!e.target.closest(".optical-popover")) closeAllPopovers(null);
+          if (!e.target.closest("#turn-nav")) closeTurnNavPopover();
+        } else {
           closeAllPopovers(null);
+          closeTurnNavPopover();
         }
       });
       document.addEventListener("keydown", (e) => {
@@ -4977,16 +5625,19 @@
           const hadModal =
             Boolean(el.toolsModal && !el.toolsModal.classList.contains("hidden")) ||
             Boolean(el.renameModal && !el.renameModal.classList.contains("hidden"));
-          const hadPopover = popoverRegistry.some(({ pop }) => {
-            const p = pop();
-            return Boolean(p && !p.classList.contains("hidden"));
-          });
+          const hadPopover =
+            popoverRegistry.some(({ pop }) => {
+              const p = pop();
+              return Boolean(p && !p.classList.contains("hidden"));
+            }) ||
+            Boolean(el.turnNavPopover && !el.turnNavPopover.classList.contains("hidden"));
           const hadSearchText = Boolean(
             el.searchInput &&
             document.activeElement === el.searchInput &&
             el.searchInput.value
           );
           closeAllPopovers(null);
+          closeTurnNavPopover();
           if (el.toolsModal) el.toolsModal.classList.add("hidden");
           closeRenameModal();
           if (!hadModal && !hadPopover && !hadSearchText && state.isNarrowViewport && state.narrowSidebarOpen) {
@@ -5044,9 +5695,7 @@
 
     if (el.chatInput) {
       el.chatInput.addEventListener("input", () => {
-        el.chatInput.style.height = "auto";
-        el.chatInput.style.height = Math.min(MAX_COMPOSER_TEXTAREA_HEIGHT, el.chatInput.scrollHeight) + "px";
-        syncComposerLayoutMetrics();
+        resizeComposerInput(false);
         updateSendButtonState();
         updateContextMeter();
 
@@ -5137,7 +5786,66 @@
         if (copyMsgBtn) {
           const sess = getActiveSession();
           const m = sess && sess.messages[Number(copyMsgBtn.dataset.copyMsgIdx)];
-          if (m) copyToClipboard(getMessageCopyText(m));
+          if (m) {
+            copyToClipboard(getMessageCopyText(m));
+            flashCopyCheckmark(copyMsgBtn);
+          }
+          return;
+        }
+        const regenBtn = e.target.closest("[data-regen-msg-idx]");
+        if (regenBtn) {
+          regenerateAssistantMessage(Number(regenBtn.dataset.regenMsgIdx));
+        }
+      });
+    }
+
+    if (el.turnNav) {
+      const handleTurnHover = (e) => {
+        const tick = e.target && typeof e.target.closest === "function" ? e.target.closest(".turn-nav-tick") : null;
+        if (!tick) return;
+        const nIdx = Number(tick.dataset && tick.dataset.turnNodeIdx);
+        if (Number.isInteger(nIdx) && !turnNavPinned) {
+          openTurnNavPopover(nIdx, tick, false);
+        }
+      };
+      el.turnNav.addEventListener("mouseover", handleTurnHover);
+      el.turnNav.addEventListener("focusin", handleTurnHover);
+      el.turnNav.addEventListener("mouseenter", () => {
+        if (turnNavHoverTimer) {
+          clearTimeout(turnNavHoverTimer);
+          turnNavHoverTimer = null;
+        }
+      });
+      el.turnNav.addEventListener("mouseleave", scheduleTurnNavClose);
+      el.turnNav.addEventListener("focusout", (e) => {
+        if (!e.relatedTarget || (typeof el.turnNav.contains === "function" && !el.turnNav.contains(e.relatedTarget))) {
+          scheduleTurnNavClose();
+        }
+      });
+      el.turnNav.addEventListener("click", (e) => {
+        const popItem = e.target && typeof e.target.closest === "function" ? e.target.closest(".turn-nav-pop-item") : null;
+        if (popItem) {
+          jumpToChatRow(Number(popItem.dataset && popItem.dataset.jumpRow));
+          return;
+        }
+        const tick = e.target && typeof e.target.closest === "function" ? e.target.closest(".turn-nav-tick") : null;
+        if (!tick) return;
+        const anchorRow = Number(tick.dataset && tick.dataset.anchorRow);
+        if (tick.classList && tick.classList.contains("is-single")) {
+          jumpToChatRow(anchorRow);
+          return;
+        }
+        const nIdx = Number(tick.dataset && tick.dataset.turnNodeIdx);
+        const isAlreadyOpen =
+          turnNavPinned &&
+          turnNavOpenNodeIdx === nIdx &&
+          el.turnNavPopover &&
+          el.turnNavPopover.classList &&
+          !el.turnNavPopover.classList.contains("hidden");
+        if (isAlreadyOpen) {
+          jumpToChatRow(anchorRow);
+        } else {
+          openTurnNavPopover(nIdx, tick, true);
         }
       });
     }
@@ -5170,9 +5878,7 @@
           }
         }
         if (deltaPx < 0) {
-          cancelSmoothScrollToBottom();
-          state.chatAutoFollow = false;
-          lastUserUpwardIntentAt = Date.now();
+          pauseAutoFollowOnUserScroll(false);
         }
         el.chatScroll.scrollTop += deltaPx;
       }, { passive: true });
@@ -5182,40 +5888,24 @@
       el.chatScroll.addEventListener("scroll", onChatScroll, { passive: true });
       el.chatScroll.addEventListener("wheel", (e) => {
         if (e && e.deltaY < 0) {
-          cancelSmoothScrollToBottom();
-          state.chatAutoFollow = false;
-          lastUserUpwardIntentAt = Date.now();
+          pauseAutoFollowOnUserScroll(false);
         }
       }, { passive: true });
-      el.chatScroll.addEventListener("touchstart", () => {
+      const onChatTouchOrPointer = () => {
         if (state.smoothScrollingToBottom) {
-          cancelSmoothScrollToBottom();
-          if (!isChatNearBottom(SCROLL_BOTTOM_THRESHOLD)) {
-            state.chatAutoFollow = false;
-            lastUserUpwardIntentAt = Date.now();
-          }
+          pauseAutoFollowOnUserScroll(true);
           syncScrollBottomButton();
         }
-      }, { passive: true });
-      el.chatScroll.addEventListener("pointerdown", () => {
-        if (state.smoothScrollingToBottom) {
-          cancelSmoothScrollToBottom();
-          if (!isChatNearBottom(SCROLL_BOTTOM_THRESHOLD)) {
-            state.chatAutoFollow = false;
-            lastUserUpwardIntentAt = Date.now();
-          }
-          syncScrollBottomButton();
-        }
-      }, { passive: true });
+      };
+      el.chatScroll.addEventListener("touchstart", onChatTouchOrPointer, { passive: true });
+      el.chatScroll.addEventListener("pointerdown", onChatTouchOrPointer, { passive: true });
       el.chatScroll.addEventListener("keydown", (e) => {
         if (!e || e.ctrlKey || e.altKey || e.metaKey) return;
         const t = e.target;
         const tag = t && t.tagName ? String(t.tagName).toUpperCase() : "";
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable)) return;
         if (e.key === "ArrowUp" || e.key === "PageUp" || e.key === "Home") {
-          cancelSmoothScrollToBottom();
-          state.chatAutoFollow = false;
-          lastUserUpwardIntentAt = Date.now();
+          pauseAutoFollowOnUserScroll(false);
           return;
         }
         if (e.key === "End" && !e.shiftKey) {
@@ -5242,8 +5932,7 @@
     if (typeof ResizeObserver === "function") {
       try {
         const layoutRo = new ResizeObserver(() => {
-          syncComposerLayoutMetrics();
-          syncScrollBottomButton();
+          syncAfterPreviewResize();
         });
         if (el.chatScroll) layoutRo.observe(el.chatScroll);
         if (el.chatMessages) layoutRo.observe(el.chatMessages);
@@ -5251,12 +5940,120 @@
       } catch (_) {}
     }
 
-    if (el.btnPreviewClose && el.previewDrawer) {
-      el.btnPreviewClose.addEventListener("click", () => {
-        el.previewDrawer.classList.add("hidden");
-        syncComposerLayoutMetrics();
-        syncScrollBottomButton();
+    if (el.previewResizer && el.previewDrawer) {
+      let activePointerId = null;
+      let currentDragWidth = PREVIEW_DEFAULT_WIDTH;
+
+      const finishDrag = (e) => {
+        if (activePointerId === null) return;
+        if (e && typeof e.pointerId === "number" && e.pointerId !== activePointerId) return;
+        const pid = activePointerId;
+        activePointerId = null;
+        el.previewDrawer.classList.remove("is-resizing");
+        if (typeof document !== "undefined" && document.body && document.body.classList) {
+          document.body.classList.remove("is-preview-resizing");
+        }
+        if (typeof el.previewResizer.releasePointerCapture === "function") {
+          try {
+            if (!el.previewResizer.hasPointerCapture || el.previewResizer.hasPointerCapture(pid)) {
+              el.previewResizer.releasePointerCapture(pid);
+            }
+          } catch (_) {}
+        }
+        state.previewWidth = clampPreviewWidth(currentDragWidth);
+        savePreviewWidth(state.previewWidth);
+        applyPreviewDrawerWidth();
+        syncAfterPreviewResize();
+      };
+
+      el.previewResizer.addEventListener("pointerdown", (e) => {
+        if (!e || (typeof e.button === "number" && e.button !== 0)) return;
+        if (typeof window !== "undefined" && typeof window.innerWidth === "number" && window.innerWidth <= 900) return;
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        const rectW =
+          typeof el.previewDrawer.getBoundingClientRect === "function"
+            ? el.previewDrawer.getBoundingClientRect().width
+            : Number(el.previewDrawer.offsetWidth || state.previewWidth);
+        currentDragWidth = clampPreviewWidth(rectW || state.previewWidth);
+        if (state.previewMaximized) {
+          state.previewMaximized = false;
+          state.previewWidth = currentDragWidth;
+          syncPreviewExpandButton();
+        }
+        activePointerId = typeof e.pointerId === "number" ? e.pointerId : 0;
+        el.previewDrawer.classList.add("is-resizing");
+        if (typeof document !== "undefined" && document.body && document.body.classList) {
+          document.body.classList.add("is-preview-resizing");
+        }
+        if (typeof el.previewResizer.setPointerCapture === "function" && typeof e.pointerId === "number") {
+          try {
+            el.previewResizer.setPointerCapture(e.pointerId);
+          } catch (_) {}
+        }
+        applyPreviewDrawerWidth();
       });
+
+      el.previewResizer.addEventListener("pointermove", (e) => {
+        if (activePointerId === null || !e) return;
+        if (typeof e.pointerId === "number" && e.pointerId !== activePointerId) return;
+        const winW = typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth : 1280;
+        currentDragWidth = clampPreviewWidth(winW - Number(e.clientX || 0));
+        state.previewWidth = currentDragWidth;
+        applyPreviewDrawerWidth();
+        syncAfterPreviewResize();
+      });
+
+      el.previewResizer.addEventListener("pointerup", finishDrag);
+      el.previewResizer.addEventListener("pointercancel", finishDrag);
+
+      el.previewResizer.addEventListener("dblclick", () => {
+        state.previewMaximized = false;
+        state.previewWidth = clampPreviewWidth(PREVIEW_DEFAULT_WIDTH);
+        savePreviewWidth(state.previewWidth);
+        syncPreviewExpandButton();
+        applyPreviewDrawerWidth();
+        syncAfterPreviewResize();
+      });
+
+      el.previewResizer.addEventListener("keydown", (e) => {
+        if (!e) return;
+        const baseW = state.previewMaximized ? getMaxPreviewWidth() : state.previewWidth;
+        let nextW = null;
+        if (e.key === "ArrowLeft") nextW = baseW + 24;
+        else if (e.key === "ArrowRight") nextW = baseW - 24;
+        else if (e.key === "Home") nextW = PREVIEW_DEFAULT_WIDTH;
+        if (nextW === null) return;
+        e.preventDefault();
+        state.previewMaximized = false;
+        state.previewWidth = clampPreviewWidth(nextW);
+        savePreviewWidth(state.previewWidth);
+        syncPreviewExpandButton();
+        applyPreviewDrawerWidth();
+        syncAfterPreviewResize();
+      });
+    }
+
+    if (el.btnPreviewExpand) {
+      el.btnPreviewExpand.addEventListener("click", () => {
+        state.previewMaximized = !state.previewMaximized;
+        syncPreviewExpandButton();
+        applyPreviewDrawerWidth();
+        syncAfterPreviewResize();
+      });
+    }
+    if (el.btnPreviewCopy) {
+      el.btnPreviewCopy.addEventListener("click", () => {
+        const src = String(state.previewSource || state.previewCode || "");
+        if (!src) return;
+        copyToClipboard(src);
+        flashCopyCheckmark(el.btnPreviewCopy);
+      });
+    }
+    if (el.btnPreviewDownload) {
+      el.btnPreviewDownload.addEventListener("click", downloadPreviewSource);
+    }
+    if (el.btnPreviewClose && el.previewDrawer) {
+      el.btnPreviewClose.addEventListener("click", closePreviewDrawer);
     }
     if (el.btnPreviewRefresh) {
       el.btnPreviewRefresh.addEventListener("click", () => {
@@ -5266,8 +6063,10 @@
     if (typeof window !== "undefined") {
       const onViewportChange = () => {
         syncViewportSidebarMode(false);
-        syncComposerLayoutMetrics();
-        syncScrollBottomButton();
+        if (el.previewDrawer && el.previewDrawer.classList && !el.previewDrawer.classList.contains("hidden")) {
+          applyPreviewDrawerWidth();
+        }
+        syncAfterPreviewResize();
       };
       if (typeof window.matchMedia === "function") {
         try {
@@ -5297,8 +6096,11 @@
   function init() {
     if (!el.app || !el.chatInput) return;
     loadPrefs();
+    loadPreviewWidth();
     applyTheme(state.theme);
     syncViewportSidebarMode(true);
+    applyPreviewDrawerWidth();
+    syncPreviewExpandButton();
     syncToolbarAndEffortUI();
     loadLocalSessions();
     renderHistoryList();
@@ -5348,6 +6150,16 @@
       syncScrollBottomButton,
       scrollChatToBottom,
       syncComposerLayoutMetrics,
+      extractConversationTurns,
+      groupConversationTurns,
+      regenerateAssistantMessage,
+      renderTurnNavigator,
+      closeTurnNavPopover,
+      compactActiveSession,
+      openPreviewDrawer,
+      closePreviewDrawer,
+      clampPreviewWidth,
+      getMaxPreviewWidth,
     };
   }
 

@@ -102,6 +102,12 @@
         <div id="chat-messages" class="chat-messages"></div>
       </section>
 
+      <!-- Right-Side Turn Navigator Rail -->
+      <aside id="turn-nav" class="turn-nav hidden" aria-label="对话定位导航">
+        <div id="turn-nav-rail" class="turn-nav-rail"></div>
+        <div id="turn-nav-popover" class="turn-nav-popover hidden" role="dialog" aria-label="对话位置预览"></div>
+      </aside>
+
       <!-- Centered Hero / Docked Composer Stage (Zero Footnote) -->
       <section id="composer-stage" class="composer-stage">
         <div id="welcome-hero" class="welcome-hero">
@@ -244,16 +250,41 @@
       </section>
     </main>
 
-    <!-- Live Sandboxed Preview Drawer (Header + Iframe Only) -->
+    <!-- Live Sandboxed Preview Drawer -->
     <aside id="preview-drawer" class="preview-drawer hidden" aria-label="前端预览">
+      <div id="preview-resizer" class="preview-resizer" role="separator" aria-orientation="vertical" aria-label="调整预览宽度" tabindex="0"></div>
       <div class="preview-header">
         <div class="preview-title-wrap">
-          <span class="preview-badge">Sandbox Preview</span>
-          <span id="preview-lang-label" class="preview-lang-label">HTML</span>
+          <span class="preview-title">预览</span>
+          <span id="preview-lang-label" class="preview-lang">HTML</span>
         </div>
         <div class="preview-actions">
-          <button id="btn-preview-refresh" class="mini-ghost-btn" type="button" title="刷新">刷新</button>
-          <button id="btn-preview-close" class="icon-btn" type="button" title="关闭" aria-label="关闭预览">×</button>
+          <button id="btn-preview-expand" class="preview-action-btn" type="button" title="宽屏预览" aria-label="宽屏预览" aria-pressed="false">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M6 2.5H2.5V6M10 2.5h3.5V6M6 13.5H2.5V10M10 13.5h3.5V10" />
+            </svg>
+          </button>
+          <button id="btn-preview-copy" class="preview-action-btn" type="button" title="复制源码" aria-label="复制源码">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+              <path d="M10.5 3.5V3a1.5 1.5 0 0 0-1.5-1.5H3.5A1.5 1.5 0 0 0 2 3v5.5A1.5 1.5 0 0 0 3.5 10H4" />
+            </svg>
+          </button>
+          <button id="btn-preview-download" class="preview-action-btn" type="button" title="下载文件" aria-label="下载文件">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 2.5v8M5 7.75L8 10.75l3-3M3 13.25h10" />
+            </svg>
+          </button>
+          <button id="btn-preview-refresh" class="preview-action-btn" type="button" title="刷新" aria-label="刷新预览">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M13 8a5 5 0 1 1-1.35-3.42M13 2.5v2.5h-2.5" />
+            </svg>
+          </button>
+          <button id="btn-preview-close" class="preview-action-btn" type="button" title="关闭" aria-label="关闭预览">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 4l8 8M12 4l-8 8" />
+            </svg>
+          </button>
         </div>
       </div>
       <iframe

@@ -47,9 +47,6 @@ func openAIResponsesEndpointFor(baseURL string) string {
 	if strings.HasSuffix(base, "/responses") {
 		return base
 	}
-	if strings.HasSuffix(base, "/v1") {
-		return base + "/responses"
-	}
 	return base + "/responses"
 }
 
@@ -89,6 +86,12 @@ func writeOpenAIError(w http.ResponseWriter, status int, msg, errType, code stri
 	writeOpenAIParamError(w, status, msg, errType, "", code)
 }
 
+func writeJSONResponse(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
 func writeOpenAIParamError(w http.ResponseWriter, status int, msg, errType, param, code string) {
 	if errType == "" {
 		errType = "server_error"
@@ -103,9 +106,7 @@ func writeOpenAIParamError(w http.ResponseWriter, status int, msg, errType, para
 	if code != "" {
 		errObj["code"] = code
 	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{"error": errObj})
+	writeJSONResponse(w, status, map[string]any{"error": errObj})
 }
 
 func normalizeStopSeqs(raw any) []string {
@@ -147,8 +148,7 @@ func randomGatewayHex(nBytes int) string {
 	return hex.EncodeToString(b)
 }
 
-// HandleOpenAIModels handles GET /v1/models using the unified ResolveUsableModels catalog.
-func (s *Service) HandleOpenAIModels(w http.ResponseWriter, r *http.Request) {
+func (s *Service) listCatalogSources() ([]relay.ModelAggregate, []providers.ProviderModelSpec) {
 	var relayModels []relay.ModelAggregate
 	if s.relayHub != nil {
 		relayModels = s.relayHub.ListModels()
@@ -157,6 +157,12 @@ func (s *Service) HandleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 	if s.providerStore != nil {
 		providerModels = s.providerStore.ListModels()
 	}
+	return relayModels, providerModels
+}
+
+// HandleOpenAIModels handles GET /v1/models using the unified ResolveUsableModels catalog.
+func (s *Service) HandleOpenAIModels(w http.ResponseWriter, r *http.Request) {
+	relayModels, providerModels := s.listCatalogSources()
 
 	if len(relayModels) == 0 && len(providerModels) == 0 && s.cfg.BackendURL != "" {
 		fwdReq := r
@@ -175,9 +181,7 @@ func (s *Service) HandleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 	for _, um := range usable {
 		data = append(data, modelObjectMap(um, now))
 	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSONResponse(w, http.StatusOK, map[string]any{
 		"object": "list",
 		"data":   data,
 	})
@@ -228,14 +232,7 @@ func (s *Service) HandleOpenAIModelRetrieve(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	var relayModels []relay.ModelAggregate
-	if s.relayHub != nil {
-		relayModels = s.relayHub.ListModels()
-	}
-	var providerModels []providers.ProviderModelSpec
-	if s.providerStore != nil {
-		providerModels = s.providerStore.ListModels()
-	}
+	relayModels, providerModels := s.listCatalogSources()
 
 	now := time.Now().Unix()
 	if len(relayModels) == 0 && len(providerModels) == 0 && s.cfg.BackendURL != "" {
@@ -261,9 +258,7 @@ func (s *Service) HandleOpenAIModelRetrieve(w http.ResponseWriter, r *http.Reque
 					if strings.TrimSpace(asString(out["source"])) == "" {
 						out["source"] = "myllm"
 					}
-					w.Header().Set("Content-Type", "application/json; charset=utf-8")
-					w.WriteHeader(http.StatusOK)
-					_ = json.NewEncoder(w).Encode(out)
+					writeJSONResponse(w, http.StatusOK, out)
 					return
 				}
 			}
@@ -275,9 +270,7 @@ func (s *Service) HandleOpenAIModelRetrieve(w http.ResponseWriter, r *http.Reque
 	usable := s.resolveUsableModels(r.Context(), relayModels, providerModels, nil)
 	for _, um := range usable {
 		if strings.EqualFold(um.Spec.ID, target) {
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(modelObjectMap(um, now))
+			writeJSONResponse(w, http.StatusOK, modelObjectMap(um, now))
 			return
 		}
 	}
@@ -347,39 +340,26 @@ func (s *Service) partitionResponsesTools(rawTools []any, rawToolChoice any) ([]
 		case "web_search", "web_search_preview":
 			wantsWebSearch = true
 		case "function":
-			flat := map[string]any{"type": "function"}
-			var fnName string
+			src := m
 			if fnMap, ok := m["function"].(map[string]any); ok && fnMap != nil {
-				fnName = strings.TrimSpace(asString(fnMap["name"]))
-				if fnName != "" {
-					flat["name"] = fnName
-				}
-				if desc := asString(fnMap["description"]); desc != "" {
-					flat["description"] = desc
-				}
-				if params, exists := fnMap["parameters"]; exists && params != nil {
-					flat["parameters"] = cloneJSONValue(params)
-				}
-				if strict, exists := fnMap["strict"]; exists {
-					flat["strict"] = strict
-				}
-			} else {
-				fnName = strings.TrimSpace(asString(m["name"]))
-				if fnName != "" {
-					flat["name"] = fnName
-				}
-				if desc := asString(m["description"]); desc != "" {
-					flat["description"] = desc
-				}
-				if params, exists := m["parameters"]; exists && params != nil {
-					flat["parameters"] = cloneJSONValue(params)
-				}
-				if strict, exists := m["strict"]; exists {
-					flat["strict"] = strict
-				}
+				src = fnMap
 			}
+			fnName := strings.TrimSpace(asString(src["name"]))
 			if fnName == "" {
 				continue
+			}
+			flat := map[string]any{
+				"type": "function",
+				"name": fnName,
+			}
+			if desc := asString(src["description"]); desc != "" {
+				flat["description"] = desc
+			}
+			if params, exists := src["parameters"]; exists && params != nil {
+				flat["parameters"] = cloneJSONValue(params)
+			}
+			if strict, exists := src["strict"]; exists {
+				flat["strict"] = strict
 			}
 			key := strings.ToLower(fnName)
 			clientToolNames[key] = true
@@ -1034,6 +1014,109 @@ func extractUpstreamErrorMsg(status int, errBody []byte) (string, string) {
 	return msg, "upstream_error"
 }
 
+func writeUpstreamHTTPError(w http.ResponseWriter, status int, errBody []byte) {
+	var parsed map[string]any
+	if json.Unmarshal(errBody, &parsed) == nil && parsed["error"] != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(status)
+		_, _ = w.Write(errBody)
+		return
+	}
+	msg, code := extractUpstreamErrorMsg(status, errBody)
+	errType := "server_error"
+	if status >= 400 && status < 500 {
+		errType = "invalid_request_error"
+	}
+	writeOpenAIError(w, status, msg, errType, code)
+}
+
+func finalizeResponsesEnvelope(w http.ResponseWriter, respObj map[string]any, target resolvedTarget, output []any, outText string, accUsage usageTotals, lastTinkMind any) {
+	respObj["object"] = "response"
+	if asString(respObj["id"]) == "" {
+		respObj["id"] = "resp_" + randomGatewayHex(12)
+	}
+	if respObj["created_at"] == nil {
+		respObj["created_at"] = time.Now().Unix()
+	}
+	respObj["status"] = "completed"
+	if target.displayMod != "" {
+		respObj["model"] = target.displayMod
+	}
+	respObj["output"] = output
+	respObj["output_text"] = outText
+	respObj["usage"] = map[string]any{
+		"input_tokens":  accUsage.InputTokens,
+		"output_tokens": accUsage.OutputTokens,
+		"total_tokens":  accUsage.TotalTokens,
+	}
+	if target.allowTinkMnd && lastTinkMind != nil {
+		respObj["tinkmind"] = lastTinkMind
+	} else {
+		delete(respObj, "tinkmind")
+	}
+	writeJSONResponse(w, http.StatusOK, respObj)
+}
+
+func webSearchArgsSignature(executed []executedWebSearch) string {
+	sigParts := make([]string, 0, len(executed))
+	for _, ex := range executed {
+		sigParts = append(sigParts, ex.argsSig)
+	}
+	return strings.Join(sigParts, "|")
+}
+
+func appendWebSearchFollowupInput(workingInput any, reasoningItems []any, executed []executedWebSearch) any {
+	nextInput := ensureInputArray(workingInput)
+	nextInput = append(nextInput, reasoningItems...)
+	for _, ex := range executed {
+		nextInput = append(nextInput, ex.fcItem, map[string]any{
+			"type":    "function_call_output",
+			"call_id": ex.callID,
+			"output":  ex.resultJSON,
+		})
+	}
+	return nextInput
+}
+
+func buildRelayDispatchRequest(
+	target resolvedTarget,
+	req openResponsesReq,
+	sanitizedInput any,
+	instructions string,
+	roundTools []map[string]any,
+	toolChoice any,
+	effort string,
+	enableThinking bool,
+	earlyExit *float64,
+	stream bool,
+) relay.ResponsesDispatchRequest {
+	var reasoningObj map[string]any
+	if effort != "" {
+		reasoningObj = map[string]any{"effort": effort}
+	}
+	return relay.ResponsesDispatchRequest{
+		Model:              target.upstreamMod,
+		Input:              sanitizedInput,
+		Instructions:       instructions,
+		Tools:              roundTools,
+		ToolChoice:         toolChoice,
+		Reasoning:          reasoningObj,
+		ReasoningEffort:    effort,
+		EnableThinking:     &enableThinking,
+		EarlyExitThreshold: earlyExit,
+		MaxOutputTokens:    req.MaxOutputTokens,
+		Temperature:        req.Temperature,
+		TopP:               req.TopP,
+		Stop:               normalizeStopSeqs(req.Stop),
+		Seed:               req.Seed,
+		RepetitionPenalty:  req.RepetitionPenalty,
+		TopK:               req.TopK,
+		NoRepeatNgramSize:  req.NoRepeatNgramSize,
+		FrequencyPenalty:   req.FrequencyPenalty,
+		Stream:             stream,
+	}
+}
+
 func (s *Service) handleOpenResponsesSync(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -1094,19 +1177,7 @@ func (s *Service) handleOpenResponsesSync(
 				return
 			}
 			if status != http.StatusOK {
-				var parsed map[string]any
-				if json.Unmarshal(errBody, &parsed) == nil && parsed["error"] != nil {
-					w.Header().Set("Content-Type", "application/json; charset=utf-8")
-					w.WriteHeader(status)
-					_, _ = w.Write(errBody)
-					return
-				}
-				msg, code := extractUpstreamErrorMsg(status, errBody)
-				errType := "server_error"
-				if status >= 400 && status < 500 {
-					errType = "invalid_request_error"
-				}
-				writeOpenAIError(w, status, msg, errType, code)
+				writeUpstreamHTTPError(w, status, errBody)
 				return
 			}
 			rawResp, rerr := io.ReadAll(io.LimitReader(upResp.Body, 16*1024*1024))
@@ -1160,45 +1231,16 @@ func (s *Service) handleOpenResponsesSync(
 				outText = asString(respObj["output_text"])
 			}
 
-			respObj["object"] = "response"
-			if asString(respObj["id"]) == "" {
-				respObj["id"] = "resp_" + randomGatewayHex(12)
-			}
-			if respObj["created_at"] == nil {
-				respObj["created_at"] = time.Now().Unix()
-			}
-			respObj["status"] = "completed"
-			if target.displayMod != "" {
-				respObj["model"] = target.displayMod
-			}
-			respObj["output"] = finalOutput
-			respObj["output_text"] = outText
-			respObj["usage"] = map[string]any{
-				"input_tokens":  accUsage.InputTokens,
-				"output_tokens": accUsage.OutputTokens,
-				"total_tokens":  accUsage.TotalTokens,
-			}
-			if target.allowTinkMnd && lastTinkMind != nil {
-				respObj["tinkmind"] = lastTinkMind
-			} else {
-				delete(respObj, "tinkmind")
-			}
-
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(respObj)
+			finalizeResponsesEnvelope(w, respObj, *target, finalOutput, outText, accUsage, lastTinkMind)
 			return
 		}
 
 		// Execute server web_search calls
 		executedList := make([]executedWebSearch, 0, len(wsCalls))
-		var sigParts []string
 		for _, fc := range wsCalls {
-			ex := executeServerWebSearch(r.Context(), s.sandboxOpts, fc, "")
-			executedList = append(executedList, ex)
-			sigParts = append(sigParts, ex.argsSig)
+			executedList = append(executedList, executeServerWebSearch(r.Context(), s.sandboxOpts, fc, ""))
 		}
-		curSig := strings.Join(sigParts, "|")
+		curSig := webSearchArgsSignature(executedList)
 		if curSig != "" && curSig == prevToolSig {
 			forceFinalAnswer = true
 		}
@@ -1224,47 +1266,12 @@ func (s *Service) handleOpenResponsesSync(
 
 		if len(clientCalls) > 0 || roundIdx >= maxRounds {
 			// Mixed batch or max rounds reached: yield control to client harness cleanly
-			respObj["object"] = "response"
-			if asString(respObj["id"]) == "" {
-				respObj["id"] = "resp_" + randomGatewayHex(12)
-			}
-			if respObj["created_at"] == nil {
-				respObj["created_at"] = time.Now().Unix()
-			}
-			respObj["status"] = "completed"
-			if target.displayMod != "" {
-				respObj["model"] = target.displayMod
-			}
-			respObj["output"] = accumulatedOutput
-			respObj["output_text"] = extractMessageOutputText(rawOutput)
-			respObj["usage"] = map[string]any{
-				"input_tokens":  accUsage.InputTokens,
-				"output_tokens": accUsage.OutputTokens,
-				"total_tokens":  accUsage.TotalTokens,
-			}
-			if target.allowTinkMnd && lastTinkMind != nil {
-				respObj["tinkmind"] = lastTinkMind
-			} else {
-				delete(respObj, "tinkmind")
-			}
-
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(respObj)
+			finalizeResponsesEnvelope(w, respObj, *target, accumulatedOutput, extractMessageOutputText(rawOutput), accUsage, lastTinkMind)
 			return
 		}
 
 		// Continue server web_search loop: preserve exact reasoning items + function_call + function_call_output
-		nextInput := ensureInputArray(workingInput)
-		nextInput = append(nextInput, reasoningItems...)
-		for _, ex := range executedList {
-			nextInput = append(nextInput, ex.fcItem, map[string]any{
-				"type":    "function_call_output",
-				"call_id": ex.callID,
-				"output":  ex.resultJSON,
-			})
-		}
-		workingInput = nextInput
+		workingInput = appendWebSearchFollowupInput(workingInput, reasoningItems, executedList)
 	}
 
 	writeOpenAIError(w, http.StatusBadGateway, "exceeded maximum tool rounds", "server_error", "max_tool_rounds")
@@ -1282,31 +1289,7 @@ func (s *Service) dispatchRelayResponsesSync(
 	enableThinking bool,
 	earlyExit *float64,
 ) (map[string]any, int, string, error) {
-	var reasoningObj map[string]any
-	if effort != "" {
-		reasoningObj = map[string]any{"effort": effort}
-	}
-	dispatchReq := relay.ResponsesDispatchRequest{
-		Model:              target.upstreamMod,
-		Input:              sanitizedInput,
-		Instructions:       instructions,
-		Tools:              roundTools,
-		ToolChoice:         toolChoice,
-		Reasoning:          reasoningObj,
-		ReasoningEffort:    effort,
-		EnableThinking:     &enableThinking,
-		EarlyExitThreshold: earlyExit,
-		MaxOutputTokens:    req.MaxOutputTokens,
-		Temperature:        req.Temperature,
-		TopP:               req.TopP,
-		Stop:               normalizeStopSeqs(req.Stop),
-		Seed:               req.Seed,
-		RepetitionPenalty:  req.RepetitionPenalty,
-		TopK:               req.TopK,
-		NoRepeatNgramSize:  req.NoRepeatNgramSize,
-		FrequencyPenalty:   req.FrequencyPenalty,
-		Stream:             false,
-	}
+	dispatchReq := buildRelayDispatchRequest(target, req, sanitizedInput, instructions, roundTools, toolChoice, effort, enableThinking, earlyExit, false)
 
 	eventCh, cancelFn, err := s.relayHub.DispatchResponses(ctx, dispatchReq)
 	if err != nil {
@@ -1349,6 +1332,14 @@ func readNextSSEFrame(reader *bufio.Reader) (sseFrame, error) {
 	var evName string
 	var dataLines []string
 	sawField := false
+	makeFrame := func() sseFrame {
+		dataStr := strings.Join(dataLines, "\n")
+		return sseFrame{
+			event:  evName,
+			data:   dataStr,
+			isDone: strings.TrimSpace(dataStr) == "[DONE]",
+		}
+	}
 
 	for {
 		line, err := reader.ReadString('\n')
@@ -1356,12 +1347,7 @@ func readNextSSEFrame(reader *bufio.Reader) (sseFrame, error) {
 
 		if trimmed == "" {
 			if sawField {
-				dataStr := strings.Join(dataLines, "\n")
-				return sseFrame{
-					event:  evName,
-					data:   dataStr,
-					isDone: strings.TrimSpace(dataStr) == "[DONE]",
-				}, nil
+				return makeFrame(), nil
 			}
 			if err != nil {
 				return sseFrame{}, err
@@ -1372,12 +1358,7 @@ func readNextSSEFrame(reader *bufio.Reader) (sseFrame, error) {
 		if strings.HasPrefix(trimmed, ":") {
 			if err != nil {
 				if sawField {
-					dataStr := strings.Join(dataLines, "\n")
-					return sseFrame{
-						event:  evName,
-						data:   dataStr,
-						isDone: strings.TrimSpace(dataStr) == "[DONE]",
-					}, nil
+					return makeFrame(), nil
 				}
 				return sseFrame{}, err
 			}
@@ -1396,12 +1377,7 @@ func readNextSSEFrame(reader *bufio.Reader) (sseFrame, error) {
 		}
 
 		if err != nil {
-			dataStr := strings.Join(dataLines, "\n")
-			return sseFrame{
-				event:  evName,
-				data:   dataStr,
-				isDone: strings.TrimSpace(dataStr) == "[DONE]",
-			}, nil
+			return makeFrame(), nil
 		}
 	}
 }
@@ -1971,22 +1947,11 @@ func (s *Service) handleOpenResponsesStream(
 				return
 			}
 			if status != http.StatusOK {
-				msg, code := extractUpstreamErrorMsg(status, errBody)
 				if !agg.headersSent {
-					var parsed map[string]any
-					if json.Unmarshal(errBody, &parsed) == nil && parsed["error"] != nil {
-						w.Header().Set("Content-Type", "application/json; charset=utf-8")
-						w.WriteHeader(status)
-						_, _ = w.Write(errBody)
-						return
-					}
-					errType := "server_error"
-					if status >= 400 && status < 500 {
-						errType = "invalid_request_error"
-					}
-					writeOpenAIError(w, status, msg, errType, code)
+					writeUpstreamHTTPError(w, status, errBody)
 					return
 				}
+				msg, code := extractUpstreamErrorMsg(status, errBody)
 				agg.emitFailed(msg, code)
 				return
 			}
@@ -2028,26 +1993,13 @@ func (s *Service) handleOpenResponsesStream(
 			return
 		}
 
-		var sigParts []string
-		for _, ex := range agg.subTurnExecutedWS {
-			sigParts = append(sigParts, ex.argsSig)
-		}
-		curSig := strings.Join(sigParts, "|")
+		curSig := webSearchArgsSignature(agg.subTurnExecutedWS)
 		if curSig != "" && curSig == prevToolSig {
 			forceFinalAnswer = true
 		}
 		prevToolSig = curSig
 
-		nextInput := ensureInputArray(workingInput)
-		nextInput = append(nextInput, agg.subTurnReasoningItems...)
-		for _, ex := range agg.subTurnExecutedWS {
-			nextInput = append(nextInput, ex.fcItem, map[string]any{
-				"type":    "function_call_output",
-				"call_id": ex.callID,
-				"output":  ex.resultJSON,
-			})
-		}
-		workingInput = nextInput
+		workingInput = appendWebSearchFollowupInput(workingInput, agg.subTurnReasoningItems, agg.subTurnExecutedWS)
 	}
 
 	agg.emitFailed("exceeded maximum tool rounds", "max_tool_rounds")
@@ -2066,31 +2018,7 @@ func (s *Service) runRelayStreamSubTurn(
 	earlyExit *float64,
 	agg *responsesStreamAggregator,
 ) (errMsg string, errCode string, preStreamStatus int, preStreamErr error) {
-	var reasoningObj map[string]any
-	if effort != "" {
-		reasoningObj = map[string]any{"effort": effort}
-	}
-	dispatchReq := relay.ResponsesDispatchRequest{
-		Model:              target.upstreamMod,
-		Input:              sanitizedInput,
-		Instructions:       instructions,
-		Tools:              roundTools,
-		ToolChoice:         toolChoice,
-		Reasoning:          reasoningObj,
-		ReasoningEffort:    effort,
-		EnableThinking:     &enableThinking,
-		EarlyExitThreshold: earlyExit,
-		MaxOutputTokens:    req.MaxOutputTokens,
-		Temperature:        req.Temperature,
-		TopP:               req.TopP,
-		Stop:               normalizeStopSeqs(req.Stop),
-		Seed:               req.Seed,
-		RepetitionPenalty:  req.RepetitionPenalty,
-		TopK:               req.TopK,
-		NoRepeatNgramSize:  req.NoRepeatNgramSize,
-		FrequencyPenalty:   req.FrequencyPenalty,
-		Stream:             true,
-	}
+	dispatchReq := buildRelayDispatchRequest(target, req, sanitizedInput, instructions, roundTools, toolChoice, effort, enableThinking, earlyExit, true)
 
 	eventCh, cancelFn, err := s.relayHub.DispatchResponses(ctx, dispatchReq)
 	if err != nil {
