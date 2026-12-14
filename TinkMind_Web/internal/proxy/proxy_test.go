@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -786,5 +787,206 @@ func TestOpenResponsesTiersErrorsAndProviderProbe(t *testing.T) {
 	})
 	if !res.OK || probePath != "/responses" || probeBody["max_output_tokens"] != float64(16) || probeBody["input"] != "hi" {
 		t.Fatalf("TestProvider probe mismatch: res=%+v path=%q body=%+v", res, probePath, probeBody)
+	}
+}
+
+func TestParallelWebSearchGroupingAndToolFailureContinuation(t *testing.T) {
+	// 1. History passback error mentioning reasoning_text must NOT trigger omitReasoning fallback.
+	if isUnsupportedReasoningErr(http.StatusBadRequest, `{"error":{"message":"The `+"`reasoning_text`"+` in the thinking mode must be passed back to the API."}}`) {
+		t.Fatalf("reasoning_text passback error must not be treated as unsupported reasoning param")
+	}
+
+	// 2. Mock search: first query returns 1 hit, second returns HTTP 202 rate-limit (DDG) + empty others.
+	mockSearchClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			u := r.URL.String()
+			if strings.Contains(u, "duckduckgo.com") && strings.Contains(u, "second") {
+				return &http.Response{
+					StatusCode: http.StatusAccepted,
+					Header:     http.Header{"Content-Type": {"text/html"}},
+					Body:       io.NopCloser(strings.NewReader(`<html>challenge</html>`)),
+					Request:    r,
+				}, nil
+			}
+			if strings.Contains(u, "duckduckgo.com") {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/html"}},
+					Body:       io.NopCloser(strings.NewReader(`<a class='result-link' href='https://www.tinkmind.com'>TinkMind</a><td class='result-snippet'>TinkMind official site</td>`)),
+					Request:    r,
+				}, nil
+			}
+			if strings.Contains(u, "news.google.com") {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/xml"}},
+					Body:       io.NopCloser(strings.NewReader(`<rss><channel></channel></rss>`)),
+					Request:    r,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"query":{"search":[]}}`)),
+				Request:    r,
+			}, nil
+		}),
+	}
+
+	// Strict DeepSeek-like upstream: rejects if any function_call follows a function_call_output without a reasoning item in between.
+	validateThinkingGrouping := func(inp []any) error {
+		hasReasoningSinceOutput := false
+		for i, raw := range inp {
+			m, _ := raw.(map[string]any)
+			switch asString(m["type"]) {
+			case "reasoning":
+				hasReasoningSinceOutput = true
+			case "function_call":
+				if !hasReasoningSinceOutput {
+					return fmt.Errorf("item[%d] function_call lacks preceding reasoning (interleaved parallel tool calls): %+v", i, inp)
+				}
+			case "function_call_output":
+				hasReasoningSinceOutput = false
+			}
+		}
+		return nil
+	}
+
+	var capturedInputs [][]any
+	round := 0
+	mockDS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		inp, _ := payload["input"].([]any)
+		capturedInputs = append(capturedInputs, inp)
+		round++
+		isStream, _ := payload["stream"].(bool)
+
+		if round == 1 {
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_par\",\"type\":\"reasoning\",\"status\":\"in_progress\"}}\n\n")
+				_, _ = io.WriteString(w, "event: response.reasoning_text.delta\ndata: {\"type\":\"response.reasoning_text.delta\",\"item_id\":\"rs_par\",\"output_index\":0,\"delta\":\"Let me run two searches.\"}\n\n")
+				_, _ = io.WriteString(w, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_par\",\"type\":\"reasoning\",\"status\":\"completed\",\"content\":[{\"type\":\"reasoning_text\",\"text\":\"Let me run two searches.\"}],\"encrypted_content\":\"enc_par\"}}\n\n")
+				_, _ = io.WriteString(w, "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"web_search\"}}\n\n")
+				_, _ = io.WriteString(w, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"first\\\"}\"}}\n\n")
+				_, _ = io.WriteString(w, "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"web_search\"}}\n\n")
+				_, _ = io.WriteString(w, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"second\\\"}\"}}\n\n")
+				_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_par_1\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"id\":\"rs_par\",\"type\":\"reasoning\",\"content\":[{\"type\":\"reasoning_text\",\"text\":\"Let me run two searches.\"}],\"encrypted_content\":\"enc_par\"},{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"first\\\"}\"},{\"id\":\"fc_2\",\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"second\\\"}\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":8,\"total_tokens\":18}}}\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"r_par_s1","object":"response","status":"completed","output":[{"id":"rs_par","type":"reasoning","content":[{"type":"reasoning_text","text":"two searches"}],"encrypted_content":"enc_par"},{"id":"fc_1","type":"function_call","call_id":"call_1","name":"web_search","arguments":"{\"query\":\"first\"}"},{"id":"fc_2","type":"function_call","call_id":"call_2","name":"web_search","arguments":"{\"query\":\"second\"}"}],"usage":{"input_tokens":10,"output_tokens":8,"total_tokens":18}}`)
+			return
+		}
+
+		if err := validateThinkingGrouping(inp); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"The `+"`reasoning_text`"+` in the thinking mode must be passed back to the API.","type":"invalid_request_error"}}`)
+			return
+		}
+
+		if isStream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_ok\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}\n\n")
+			_, _ = io.WriteString(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_ok\",\"output_index\":0,\"delta\":\"第一条查到了，第二条受限已跳过。\"}\n\n")
+			_, _ = io.WriteString(w, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_ok\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"第一条查到了，第二条受限已跳过。\"}]}}\n\n")
+			_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_par_2\",\"object\":\"response\",\"status\":\"completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":6,\"total_tokens\":26}}}\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"r_par_s2","object":"response","status":"completed","output":[{"id":"msg_ok","type":"message","role":"assistant","content":[{"type":"output_text","text":"sync-continued-ok"}]}],"usage":{"input_tokens":20,"output_tokens":6,"total_tokens":26}}`)
+	}))
+	defer mockDS.Close()
+
+	store, err := providers.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Upsert(providers.ProviderInput{
+		Name:          "DSParallel",
+		BaseURL:       mockDS.URL,
+		APIKey:        "sk-par123456",
+		ModelID:       "deepseek-flash",
+		ContextLength: 262144,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(config.Config{}, sandbox.Options{HTTPClient: mockSearchClient}, nil, store)
+
+	// Streaming mode
+	rec := httptest.NewRecorder()
+	svc.HandleOpenResponses(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", nil), []byte(`{
+		"model":"deepseek-flash",
+		"input":"parallel search test",
+		"tools":[{"type":"web_search"}],
+		"reasoning":{"effort":"medium"},
+		"stream":true
+	}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("parallel stream status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	evs := parseOpenResponsesSSE(t, rec.Body.String())
+	var sawCompleted bool
+	var sawRateLimitMsg bool
+	for _, ev := range evs {
+		if ev.event == "response.failed" {
+			t.Fatalf("unexpected response.failed: %+v", ev.data)
+		}
+		if ev.event == "response.output_item.done" {
+			if it, ok := ev.data["item"].(map[string]any); ok && asString(it["type"]) == "web_search_call" {
+				if strings.Contains(asString(it["message"]), "202") {
+					sawRateLimitMsg = true
+				}
+			}
+		}
+		if ev.event == "response.completed" {
+			sawCompleted = true
+			respMap, _ := ev.data["response"].(map[string]any)
+			if asString(respMap["output_text"]) != "第一条查到了，第二条受限已跳过。" {
+				t.Fatalf("unexpected output_text: %v", respMap["output_text"])
+			}
+		}
+	}
+	if !sawCompleted || !sawRateLimitMsg {
+		t.Fatalf("expected completed=%v and rate-limit message in web_search_call=%v\nSSE:\n%s", sawCompleted, sawRateLimitMsg, rec.Body.String())
+	}
+	if len(capturedInputs) != 2 {
+		t.Fatalf("expected 2 sub-turns, got %d", len(capturedInputs))
+	}
+	// Verify exact item type order in sub-turn 2: [message(user), reasoning, function_call, function_call, function_call_output, function_call_output]
+	wantOrder := []string{"message", "reasoning", "function_call", "function_call", "function_call_output", "function_call_output"}
+	if len(capturedInputs[1]) != len(wantOrder) {
+		t.Fatalf("sub-turn 2 len=%d want=%d input=%+v", len(capturedInputs[1]), len(wantOrder), capturedInputs[1])
+	}
+	for i, wantType := range wantOrder {
+		gotType := asString(capturedInputs[1][i].(map[string]any)["type"])
+		if gotType != wantType {
+			t.Fatalf("sub-turn 2 item[%d] type=%q want=%q full=%+v", i, gotType, wantType, capturedInputs[1])
+		}
+	}
+	// Verify second tool's rate-limit message was handed back to model in function_call_output so model could continue
+	fco2 := capturedInputs[1][5].(map[string]any)
+	if !strings.Contains(asString(fco2["output"]), "202") {
+		t.Fatalf("expected second function_call_output to report 202 rate-limit to model, got %+v", fco2)
+	}
+
+	// Sync mode
+	round = 0
+	capturedInputs = nil
+	syncRec := httptest.NewRecorder()
+	svc.HandleOpenResponses(syncRec, httptest.NewRequest(http.MethodPost, "/v1/responses", nil), []byte(`{
+		"model":"deepseek-flash",
+		"input":"parallel search sync",
+		"tools":[{"type":"web_search"}],
+		"reasoning":{"effort":"medium"},
+		"stream":false
+	}`))
+	if syncRec.Code != http.StatusOK {
+		t.Fatalf("parallel sync status=%d body=%s", syncRec.Code, syncRec.Body.String())
+	}
+	if !strings.Contains(syncRec.Body.String(), "sync-continued-ok") {
+		t.Fatalf("unexpected sync response: %s", syncRec.Body.String())
 	}
 }

@@ -314,6 +314,9 @@ func safeReadGet(ctx context.Context, client *http.Client, targetURL string, hea
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusAccepted {
+		return nil, fmt.Errorf("upstream status 202 (rate-limited)")
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("upstream status %d", resp.StatusCode)
 	}

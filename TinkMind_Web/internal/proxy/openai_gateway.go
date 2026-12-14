@@ -574,6 +574,11 @@ func isUnsupportedReasoningErr(status int, body string) bool {
 		return false
 	}
 	low := strings.ToLower(body)
+	if strings.Contains(low, "must be passed back") ||
+		strings.Contains(low, "reasoning_text") ||
+		strings.Contains(low, "reasoning_content") {
+		return false
+	}
 	return strings.Contains(low, "reasoning") ||
 		strings.Contains(low, "unknown") ||
 		strings.Contains(low, "unrecognized") ||
@@ -881,6 +886,9 @@ func executeServerWebSearch(ctx context.Context, opts sandbox.Options, fcItem ma
 		"duration_ms": execOut.DurationMs,
 		"ok":          execOut.OK,
 	}
+	if msgVal := strings.TrimSpace(asString(execOut.Result["message"])); msgVal != "" {
+		wsItem["message"] = msgVal
+	}
 	if !execOut.OK {
 		if errVal, exists := execOut.Result["error"]; exists {
 			wsItem["error"] = errVal
@@ -1069,7 +1077,10 @@ func appendWebSearchFollowupInput(workingInput any, reasoningItems []any, execut
 	nextInput := ensureInputArray(workingInput)
 	nextInput = append(nextInput, reasoningItems...)
 	for _, ex := range executed {
-		nextInput = append(nextInput, ex.fcItem, map[string]any{
+		nextInput = append(nextInput, ex.fcItem)
+	}
+	for _, ex := range executed {
+		nextInput = append(nextInput, map[string]any{
 			"type":    "function_call_output",
 			"call_id": ex.callID,
 			"output":  ex.resultJSON,

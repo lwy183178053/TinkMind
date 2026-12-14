@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -272,5 +273,44 @@ func TestDDGLiteUnwrapAndParsing(t *testing.T) {
 	hm := reHrefAttr.FindStringSubmatch(links[0][1])
 	if len(hm) < 2 || unwrapDDGURL(hm[1]) != "https://example.com/news" {
 		t.Fatalf("href extraction failed: %v", hm)
+	}
+}
+
+type stubRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f stubRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestWebSearchHTTP202RateLimitReported(t *testing.T) {
+	client := &http.Client{
+		Transport: stubRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			u := r.URL.String()
+			if strings.Contains(u, "duckduckgo.com") {
+				return &http.Response{
+					StatusCode: http.StatusAccepted,
+					Header:     http.Header{"Content-Type": {"text/html"}},
+					Body:       io.NopCloser(strings.NewReader("<html>bot challenge</html>")),
+					Request:    r,
+				}, nil
+			}
+			if strings.Contains(u, "news.google.com") {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/xml"}},
+					Body:       io.NopCloser(strings.NewReader("<rss><channel></channel></rss>")),
+					Request:    r,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"query":{"search":[]}}`)),
+				Request:    r,
+			}, nil
+		}),
+	}
+	res := ToolWebSearchWithConfig(context.Background(), client, "tinkmind", 3, SearchConfig{})
+	msg, _ := res["message"].(string)
+	if !strings.Contains(msg, "202") {
+		t.Fatalf("expected HTTP 202 rate-limit to be reported in message, got %+v", res)
 	}
 }

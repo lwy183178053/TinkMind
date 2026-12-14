@@ -1443,12 +1443,16 @@
     }
 
     let out;
-    if (cleanName === "get_current_time") {
-      out = execLocalGetCurrentTime(normArgs);
-    } else if (cleanName === "calculator") {
-      out = execLocalCalculator(normArgs);
-    } else {
-      out = { error: "未知本地工具: " + cleanName };
+    try {
+      if (cleanName === "get_current_time") {
+        out = execLocalGetCurrentTime(normArgs);
+      } else if (cleanName === "calculator") {
+        out = execLocalCalculator(normArgs);
+      } else {
+        out = { error: "未知本地工具: " + cleanName };
+      }
+    } catch (err) {
+      out = { error: (err && err.message) ? err.message : String(err || "本地工具执行异常") };
     }
 
     const endMs = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
@@ -4817,8 +4821,12 @@
           if (q) patch.arguments = { query: q };
           if (item.results !== undefined) {
             patch.result = { source: item.source || "", results: item.results };
+            if (item.message) patch.result.message = item.message;
+            if (item.error) patch.result.error = item.error;
           } else if (item.error) {
             patch.result = { error: item.error };
+          } else if (item.message) {
+            patch.result = { message: item.message };
           }
           if (typeof item.duration_ms === "number") patch.duration_ms = item.duration_ms;
           upsertToolStep(item.id, item.id, "web_search", patch);
