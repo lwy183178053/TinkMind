@@ -315,6 +315,8 @@ def test_web_ui_chromium_layout_turn_nav_actions_and_themes() -> None:
         mock_thread.start()
 
         web_port = _find_free_port()
+        console_path = "/c-testconsolee2e123456"
+        admin_token = "e2e-admin-secret-token"
         env = os.environ.copy()
         env.update(
             {
@@ -323,6 +325,8 @@ def test_web_ui_chromium_layout_turn_nav_actions_and_themes() -> None:
                 "TINKMIND_OPENAI_BASE_URL": f"http://127.0.0.1:{mock_port}/v1",
                 "TINKMIND_OPENAI_API_KEY": "sk-mock-e2e-key",
                 "TINKMIND_API_HOST": "api.tinkmind.local",
+                "TINKMIND_CONSOLE_PATH": console_path,
+                "TINKMIND_ADMIN_TOKEN": admin_token,
                 "TINKMIND_DATA_DIR": str(data_dir),
                 "TINKMIND_RATE_LIMIT_RPS": "200",
                 "TINKMIND_RATE_LIMIT_BURST": "400",
@@ -364,6 +368,89 @@ def test_web_ui_chromium_layout_turn_nav_actions_and_themes() -> None:
                 )
 
                 page.goto(base_url, wait_until="networkidle")
+
+                # 0. Initial load checks: default light theme, SEO meta tags, removed tools button/modal, icon-only sun/moon toggle
+                init_meta = page.evaluate(
+                    """() => {
+                        const desc = document.querySelector('meta[name="description"]')?.getAttribute('content') || '';
+                        const ogDesc = document.querySelector('meta[property="og:description"]')?.getAttribute('content') || '';
+                        const btn = document.getElementById('btn-theme-toggle');
+                        const sun = btn?.querySelector('.theme-icon-sun');
+                        const moon = btn?.querySelector('.theme-icon-moon');
+                        return {
+                            theme: document.documentElement.getAttribute('data-theme'),
+                            bodyBg: getComputedStyle(document.body).backgroundColor,
+                            title: document.title,
+                            desc,
+                            ogDesc,
+                            sidebarLogo: document.getElementById('sidebar-logo-img')?.getAttribute('src') || '',
+                            welcomeLogo: document.getElementById('welcome-logo-img')?.getAttribute('src') || '',
+                            hasToolsBtn: document.getElementById('btn-tools-modal') !== null,
+                            hasToolsModal: document.getElementById('tools-modal') !== null,
+                            hasPrefsPopover: document.getElementById('prefs-popover') !== null,
+                            hasPrefsBtn: document.getElementById('btn-prefs-toggle') !== null,
+                            toggleText: (btn?.innerText || '').trim(),
+                            sunVis: sun ? getComputedStyle(sun).visibility : '',
+                            moonVis: moon ? getComputedStyle(moon).visibility : '',
+                        };
+                    }"""
+                )
+                assert init_meta["theme"] == "light", f"expected default light theme, got {init_meta}"
+                assert init_meta["bodyBg"] == "rgb(255, 255, 255)", f"expected light bg on first load: {init_meta}"
+                assert "TinkMind" in init_meta["title"] and len(init_meta["desc"]) >= 30
+                assert init_meta["ogDesc"] == init_meta["desc"]
+                assert init_meta["sidebarLogo"].endswith("/assets/tinkmind_logo_light.svg")
+                assert init_meta["welcomeLogo"].endswith("/assets/tinkmind_logo_light.svg")
+                assert not init_meta["hasToolsBtn"] and not init_meta["hasToolsModal"]
+                assert not init_meta["hasPrefsPopover"] and not init_meta["hasPrefsBtn"]
+                assert init_meta["toggleText"] == "", f"theme toggle must be icon-only, got text={init_meta['toggleText']!r}"
+                assert init_meta["sunVis"] == "visible" and init_meta["moonVis"] == "hidden"
+
+                # Single click switches directly to dark mode with moon icon; second click returns to light with sun icon
+                page.click("#btn-theme-toggle")
+                page.wait_for_function(
+                    "() => document.documentElement.getAttribute('data-theme') === 'dark' && getComputedStyle(document.body).backgroundColor === 'rgb(10, 10, 11)'",
+                    timeout=5000,
+                )
+                page.wait_for_timeout(240)
+                dark_icons = page.evaluate(
+                    """() => ({
+                        sunVis: getComputedStyle(document.querySelector('#btn-theme-toggle .theme-icon-sun')).visibility,
+                        moonVis: getComputedStyle(document.querySelector('#btn-theme-toggle .theme-icon-moon')).visibility,
+                        logo: document.getElementById('sidebar-logo-img')?.getAttribute('src') || '',
+                    })"""
+                )
+                assert dark_icons["moonVis"] == "visible" and dark_icons["sunVis"] == "hidden", f"dark icons: {dark_icons}"
+                assert dark_icons["logo"].endswith("/assets/tinkmind_logo_dark.svg")
+
+                # Reload while dark -> must persist dark theme and moon icon
+                page.reload(wait_until="networkidle")
+                reloaded_dark = page.evaluate(
+                    """() => ({
+                        theme: document.documentElement.getAttribute('data-theme'),
+                        bodyBg: getComputedStyle(document.body).backgroundColor,
+                        sunVis: getComputedStyle(document.querySelector('#btn-theme-toggle .theme-icon-sun')).visibility,
+                        moonVis: getComputedStyle(document.querySelector('#btn-theme-toggle .theme-icon-moon')).visibility,
+                        logo: document.getElementById('sidebar-logo-img')?.getAttribute('src') || '',
+                    })"""
+                )
+                assert reloaded_dark["theme"] == "dark" and reloaded_dark["bodyBg"] == "rgb(10, 10, 11)"
+                assert reloaded_dark["moonVis"] == "visible" and reloaded_dark["sunVis"] == "hidden"
+                assert reloaded_dark["logo"].endswith("/assets/tinkmind_logo_dark.svg")
+
+                page.click("#btn-theme-toggle")
+                page.wait_for_function(
+                    "() => document.documentElement.getAttribute('data-theme') === 'light' && getComputedStyle(document.body).backgroundColor === 'rgb(255, 255, 255)'",
+                    timeout=5000,
+                )
+                page.wait_for_timeout(240)
+                light_icons = page.evaluate(
+                    """() => ({
+                        sunVis: getComputedStyle(document.querySelector('#btn-theme-toggle .theme-icon-sun')).visibility,
+                        moonVis: getComputedStyle(document.querySelector('#btn-theme-toggle .theme-icon-moon')).visibility,
+                    })"""
+                )
+                assert light_icons["sunVis"] == "visible" and light_icons["moonVis"] == "hidden", f"light icons: {light_icons}"
 
                 # 1. Empty welcome screen: #turn-nav must be hidden
                 assert not page.locator("#turn-nav").is_visible(), "#turn-nav must be hidden on welcome screen"
@@ -458,12 +545,12 @@ def test_web_ui_chromium_layout_turn_nav_actions_and_themes() -> None:
                 for theme_name, expected_bg in (("dark", "rgb(10, 10, 11)"), ("light", "rgb(255, 255, 255)")):
                     page.set_viewport_size({"width": 1440, "height": 900})
                     page.wait_for_timeout(120)
-                    # Toggle theme via UI popover
-                    page.click("#btn-prefs-toggle")
-                    page.click(f"[data-theme-choice='{theme_name}']")
-                    page.keyboard.press("Escape")
+                    # Toggle theme directly via single-click icon button when needed
+                    cur_theme = page.evaluate("() => document.documentElement.getAttribute('data-theme')")
+                    if cur_theme != theme_name:
+                        page.click("#btn-theme-toggle")
                     page.wait_for_function(
-                        f"() => getComputedStyle(document.body).backgroundColor === '{expected_bg}'",
+                        f"() => document.documentElement.getAttribute('data-theme') === '{theme_name}' && getComputedStyle(document.body).backgroundColor === '{expected_bg}'",
                         timeout=5000,
                     )
 
@@ -776,6 +863,150 @@ def test_web_ui_chromium_layout_turn_nav_actions_and_themes() -> None:
                 page.wait_for_timeout(120)
                 assert not page.locator("#preview-drawer").is_visible()
                 assert page.locator("#turn-nav").is_visible()
+
+                # 9. Sidebar history list: hidden scrollbar + bottom fade mask + bottom item scrollable
+                page.evaluate(
+                    """() => {
+                        const now = Date.now();
+                        const fakeSessions = Array.from({ length: 28 }, (_, i) => ({
+                            id: 'tm_hist_' + i,
+                            title: '历史对话示例条目 #' + (i + 1),
+                            createdAt: now - i * 60000,
+                            updatedAt: now - i * 60000,
+                            messages: [{ role: 'user', content: 'hi ' + i }],
+                        }));
+                        localStorage.setItem('tinkmind_sessions_v1', JSON.stringify(fakeSessions));
+                    }"""
+                )
+                page.reload(wait_until="networkidle")
+                sidebar_metrics = page.evaluate(
+                    """() => {
+                        const list = document.getElementById('history-list');
+                        const style = getComputedStyle(list);
+                        const maskImg = style.maskImage || style.webkitMaskImage || '';
+                        const beforeTop = list.scrollTop;
+                        list.scrollTop = list.scrollHeight;
+                        const afterTop = list.scrollTop;
+                        const lastItem = list.querySelector('.history-item:last-child');
+                        const listRect = list.getBoundingClientRect();
+                        const lastRect = lastItem ? lastItem.getBoundingClientRect() : null;
+                        return {
+                            overflows: list.scrollHeight > list.clientHeight,
+                            sbWidth: list.offsetWidth - list.clientWidth,
+                            scrollbarWidthStyle: style.scrollbarWidth,
+                            maskImg,
+                            beforeTop,
+                            afterTop,
+                            lastBottomGap: lastRect ? (listRect.bottom - lastRect.bottom) : -1,
+                        };
+                    }"""
+                )
+                assert sidebar_metrics["overflows"], f"expected overflowing history list: {sidebar_metrics}"
+                assert sidebar_metrics["sbWidth"] == 0, f"history list scrollbar must be hidden (0px): {sidebar_metrics}"
+                assert sidebar_metrics["scrollbarWidthStyle"] == "none", f"expected scrollbar-width: none: {sidebar_metrics}"
+                assert "linear-gradient" in sidebar_metrics["maskImg"], f"expected bottom fade mask-image: {sidebar_metrics}"
+                assert sidebar_metrics["afterTop"] > sidebar_metrics["beforeTop"], "history list must remain scrollable"
+                assert sidebar_metrics["lastBottomGap"] >= 40, (
+                    f"last history item should clear the bottom fade zone when scrolled to bottom: {sidebar_metrics}"
+                )
+                # Last history item must remain clickable after scrolling to bottom
+                page.locator("#history-list .history-item").last.click()
+                page.wait_for_function(
+                    "() => (document.getElementById('chat-title-bar')?.textContent || '').includes('#28')",
+                    timeout=5000,
+                )
+
+                # 9b. Responsive fade clamp on short viewport & mobile drawer direct theme toggle
+                page.set_viewport_size({"width": 640, "height": 260})
+                page.wait_for_timeout(120)
+                page.click("#btn-sidebar-expand")
+                page.wait_for_timeout(260)
+                short_mask = page.evaluate(
+                    "() => getComputedStyle(document.getElementById('history-list')).maskImage || ''"
+                )
+                assert "min(" in short_mask, f"expected responsive min() fade clamp on short viewport, got {short_mask!r}"
+
+                page.set_viewport_size({"width": 390, "height": 844})
+                page.wait_for_timeout(120)
+                mob_before = page.evaluate("() => document.documentElement.getAttribute('data-theme')")
+                page.click("#btn-theme-toggle")
+                page.wait_for_timeout(260)
+                mob_after = page.evaluate(
+                    """() => ({
+                        theme: document.documentElement.getAttribute('data-theme'),
+                        drawerOpen: !document.getElementById('app').classList.contains('sidebar-collapsed'),
+                    })"""
+                )
+                assert mob_after["theme"] != mob_before, f"mobile drawer theme toggle failed: {mob_before} -> {mob_after}"
+                assert mob_after["drawerOpen"], "toggling theme inside mobile drawer should keep drawer open"
+                # Restore light mode for cleanliness
+                if mob_after["theme"] != "light":
+                    page.click("#btn-theme-toggle")
+                    page.wait_for_timeout(200)
+
+                # 10. Admin console: default light theme on fresh context + Built-in Tools tab + error/auth edge cases
+                console_ctx = browser.new_context(viewport={"width": 1280, "height": 840})
+                console_page = console_ctx.new_page()
+                console_authed = False
+                ignore_tools_fault = False
+                console_page.on(
+                    "console",
+                    lambda msg: console_errors.append("console: " + msg.text)
+                    if msg.type == "error"
+                    and (console_authed or "status of 401" not in msg.text)
+                    and not (ignore_tools_fault and ("status of 500" in msg.text or "status of 401" in msg.text))
+                    else None,
+                )
+                console_page.on("pageerror", lambda err: page_errors.append("console: " + str(err)))
+                console_page.on(
+                    "response",
+                    lambda res: bad_responses.append(f"console {res.status} {res.url}")
+                    if res.status >= 400
+                    and (console_authed or not res.url.endswith("/api/session"))
+                    and not (ignore_tools_fault and res.url.endswith("/api/tools"))
+                    else None,
+                )
+                console_page.goto(f"{base_url}{console_path}", wait_until="networkidle")
+                assert console_page.evaluate("() => document.documentElement.getAttribute('data-theme')") == "light"
+                console_page.fill("#auth-token-input", admin_token)
+                console_page.click("#btn-auth-submit")
+                console_page.wait_for_selector("#dashboard-view:not(.hidden)", timeout=5000)
+                console_authed = True
+
+                console_page.click("#tab-tools")
+                console_page.wait_for_selector("#panel-tools:not(.hidden)", timeout=5000)
+                console_page.wait_for_selector("#tools-list .tool-row", timeout=5000)
+                tools_text = console_page.locator("#panel-tools").inner_text()
+                for expected_tool in ("web_search", "get_current_time", "calculator", "python_eval", "联网搜索", "当前时间", "科学计算", "未启用", "上限"):
+                    assert expected_tool in tools_text, f"console tools panel missing {expected_tool!r}: {tools_text}"
+
+                # 10b. Transient 500 on /api/tools shows explicit error state and recovers on tab re-click
+                ignore_tools_fault = True
+                console_page.route(
+                    "**/api/tools",
+                    lambda route: route.fulfill(status=500, content_type="application/json", body='{"error":"boom"}'),
+                )
+                console_page.click("#tab-nodes")
+                console_page.click("#tab-tools")
+                console_page.wait_for_function(
+                    "() => (document.getElementById('tools-list')?.textContent || '').includes('加载失败')",
+                    timeout=5000,
+                )
+                assert "加载失败" in console_page.locator("#tools-count").inner_text()
+                console_page.unroute("**/api/tools")
+                console_page.click("#tab-tools")
+                console_page.wait_for_selector("#tools-list .tool-row", timeout=5000)
+                assert console_page.locator("#tools-list .tool-row").count() == 4
+
+                # 10c. Session expiry (401) on /api/tools redirects back to auth gate with clear message
+                console_page.route(
+                    "**/api/tools",
+                    lambda route: route.fulfill(status=401, content_type="application/json", body='{"error":"unauthorized"}'),
+                )
+                console_page.click("#tab-tools")
+                console_page.wait_for_selector("#gate-view:not(.hidden)", timeout=5000)
+                assert "会话已失效" in console_page.locator("#auth-error").inner_text()
+                console_ctx.close()
 
                 assert console_errors == [], f"Unexpected console errors: {console_errors}"
                 assert page_errors == [], f"Unexpected page errors: {page_errors}"

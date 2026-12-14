@@ -1917,3 +1917,185 @@ console.log(JSON.stringify({{ ok: true }}));
     )
     assert proc.returncode == 0, f"Preview drawer harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert json.loads(proc.stdout.strip().splitlines()[-1])["ok"] is True
+
+
+def test_app_js_default_light_theme_and_direct_toggle() -> None:
+    assert _NODE_BIN is not None
+    wrapper = f"""
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const assert = require("assert");
+
+const staticDir = {json.dumps(str(_STATIC_DIR))};
+
+function makeClassList() {{
+  const set = new Set();
+  return {{
+    add: (...a) => a.forEach((x) => set.add(x)),
+    remove: (...a) => a.forEach((x) => set.delete(x)),
+    toggle: (x, force) => {{
+      if (force === undefined) {{
+        if (set.has(x)) {{ set.delete(x); return false; }}
+        set.add(x); return true;
+      }}
+      if (force) {{ set.add(x); return true; }}
+      set.delete(x); return false;
+    }},
+    contains: (x) => set.has(x),
+  }};
+}}
+
+function makeEl(id) {{
+  const listeners = {{}};
+  const attrs = {{}};
+  return {{
+    id,
+    src: "",
+    value: "",
+    innerHTML: "",
+    textContent: "",
+    disabled: false,
+    scrollHeight: 40,
+    scrollTop: 0,
+    dataset: {{}},
+    attrs,
+    style: {{ setProperty: () => {{}} }},
+    classList: makeClassList(),
+    listeners,
+    addEventListener: (ev, fn) => {{
+      (listeners[ev] = listeners[ev] || []).push(fn);
+    }},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    closest: () => null,
+    setAttribute: (k, v) => {{ attrs[k] = String(v); }},
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    focus: () => {{}},
+    select: () => {{}},
+    appendChild: () => {{}},
+    remove: () => {{}},
+  }};
+}}
+
+const elements = {{
+  app: makeEl("app"),
+  "chat-input": makeEl("chat-input"),
+  "btn-send": makeEl("btn-send"),
+  "chat-messages": makeEl("chat-messages"),
+  main: makeEl("main"),
+  "sidebar-logo-img": makeEl("sidebar-logo-img"),
+  "welcome-logo-img": makeEl("welcome-logo-img"),
+  "btn-theme-toggle": makeEl("btn-theme-toggle"),
+}};
+
+const docAttrs = {{}};
+const storageMap = new Map();
+
+const sandbox = {{
+  console,
+  TextEncoder,
+  TextDecoder,
+  URL,
+  Intl,
+  Date,
+  Math,
+  Number,
+  String,
+  Array,
+  Object,
+  Map,
+  Set,
+  RegExp,
+  Error,
+  JSON,
+  AbortController,
+  performance: {{ now: () => Date.now() }},
+  requestAnimationFrame: (fn) => fn(),
+  setTimeout,
+  clearTimeout,
+  setInterval: () => 1,
+  clearInterval: () => {{}},
+  localStorage: {{
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: (k) => storageMap.delete(k),
+  }},
+  document: {{
+    compatMode: "CSS1Compat",
+    documentElement: {{ setAttribute: (k, v) => {{ docAttrs[k] = String(v); }} }},
+    getElementById: (id) => elements[id] || null,
+    querySelectorAll: () => [],
+    addEventListener: () => {{}},
+    createElement: (tag) => makeEl(tag),
+  }},
+  fetch: async () => ({{
+    ok: true,
+    status: 200,
+    headers: {{ get: () => "application/json" }},
+    json: async () => ({{}}),
+  }}),
+}};
+sandbox.globalThis = sandbox;
+sandbox.window = sandbox;
+sandbox.self = sandbox;
+
+const ctx = vm.createContext(sandbox);
+for (const rel of [
+  "vendor/marked.min.js",
+  "vendor/purify.min.js",
+  "vendor/katex.min.js",
+  "app.js",
+]) {{
+  const code = fs.readFileSync(path.join(staticDir, rel), "utf8");
+  vm.runInContext(code, ctx, {{ filename: rel }});
+}}
+
+const hooks = ctx.__tinkmindTestHooks;
+const btn = elements["btn-theme-toggle"];
+
+// 1. Fresh load defaults to light theme
+assert.strictEqual(hooks.state.theme, "light");
+assert.strictEqual(docAttrs["data-theme"], "light");
+assert.strictEqual(elements["sidebar-logo-img"].src, "/assets/tinkmind_logo_light.svg");
+assert.strictEqual(elements["welcome-logo-img"].src, "/assets/tinkmind_logo_light.svg");
+assert.strictEqual(btn.attrs["aria-pressed"], "false");
+assert.strictEqual(btn.attrs["data-theme-state"], "light");
+
+// 2. Single click directly toggles to dark mode
+assert.strictEqual((btn.listeners.click || []).length, 1);
+btn.listeners.click[0]();
+assert.strictEqual(hooks.state.theme, "dark");
+assert.strictEqual(docAttrs["data-theme"], "dark");
+assert.strictEqual(elements["sidebar-logo-img"].src, "/assets/tinkmind_logo_dark.svg");
+assert.strictEqual(elements["welcome-logo-img"].src, "/assets/tinkmind_logo_dark.svg");
+assert.strictEqual(btn.attrs["aria-pressed"], "true");
+assert.strictEqual(btn.attrs["data-theme-state"], "dark");
+assert.strictEqual(storageMap.get("tinkmind_theme_v1"), "dark");
+
+// 3. Second click toggles right back to light mode
+btn.listeners.click[0]();
+assert.strictEqual(hooks.state.theme, "light");
+assert.strictEqual(docAttrs["data-theme"], "light");
+assert.strictEqual(elements["sidebar-logo-img"].src, "/assets/tinkmind_logo_light.svg");
+assert.strictEqual(btn.attrs["aria-pressed"], "false");
+assert.strictEqual(btn.attrs["data-theme-state"], "light");
+assert.strictEqual(storageMap.get("tinkmind_theme_v1"), "light");
+
+// 4. Invalid theme value falls back safely to light
+hooks.applyTheme("invalid-theme");
+assert.strictEqual(hooks.state.theme, "light");
+assert.strictEqual(docAttrs["data-theme"], "light");
+
+console.log(JSON.stringify({{ ok: true }}));
+"""
+    proc = subprocess.run(
+        [_NODE_BIN, "-e", wrapper],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Theme toggle harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert json.loads(proc.stdout.strip().splitlines()[-1])["ok"] is True

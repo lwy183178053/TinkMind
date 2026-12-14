@@ -44,13 +44,6 @@
     python_eval: "Python 沙箱",
   };
 
-  const TOOL_ICONS = {
-    web_search: "⌕",
-    get_current_time: "◷",
-    calculator: "∑",
-    python_eval: "λ",
-  };
-
   const LOCAL_CLIENT_TOOL_NAMES = new Set(["get_current_time", "calculator"]);
 
   const CLIENT_TOOL_DEFINITIONS = [
@@ -104,7 +97,7 @@
   ];
 
   const state = {
-    theme: "dark",
+    theme: "light",
     sessions: [],
     activeSessionId: null,
     renameSessionId: null,
@@ -131,7 +124,6 @@
       model_loaded: false,
       model_admin_enabled: false,
     },
-    sandboxTools: [],
     previewCode: "",
     previewSource: "",
     previewLang: "html",
@@ -161,9 +153,7 @@
     searchInput: $("sidebar-search-input"),
     historyList: $("history-list"),
 
-    btnPrefsToggle: $("btn-prefs-toggle"),
-    btnToolsModal: $("btn-tools-modal"),
-    prefsPopover: $("prefs-popover"),
+    btnThemeToggle: $("btn-theme-toggle"),
 
     main: $("main"),
     chatTitleBar: $("chat-title-bar"),
@@ -214,10 +204,6 @@
     btnPreviewRefresh: $("btn-preview-refresh"),
     btnPreviewClose: $("btn-preview-close"),
     previewIframe: $("preview-iframe"),
-
-    toolsModal: $("tools-modal"),
-    btnCloseToolsModal: $("btn-close-tools-modal"),
-    toolsInfoList: $("tools-info-list"),
 
     renameModal: $("rename-modal"),
     renameModalInput: $("rename-modal-input"),
@@ -377,7 +363,6 @@
   // ==================== Popover Controller ====================
 
   const popoverRegistry = [
-    { pop: () => el.prefsPopover, btn: () => el.btnPrefsToggle },
     { pop: () => el.quickPopover, btn: () => null },
     { pop: () => el.effortPopover, btn: () => el.btnEffortTrigger },
     { pop: () => el.vialPopover, btn: () => el.btnVialTrigger },
@@ -418,17 +403,22 @@
   }
 
   function applyTheme(theme) {
-    state.theme = theme === "light" ? "light" : "dark";
+    state.theme = theme === "dark" ? "dark" : "light";
     if (typeof document !== "undefined" && document.documentElement) {
       document.documentElement.setAttribute("data-theme", state.theme);
     }
-    const logoSrc = state.theme === "dark" ? "/assets/tinkmind_logo_dark.svg" : "/assets/tinkmind_logo_light.svg";
+    const isDark = state.theme === "dark";
+    const logoSrc = isDark ? "/assets/tinkmind_logo_dark.svg" : "/assets/tinkmind_logo_light.svg";
     if (el.sidebarLogoImg) el.sidebarLogoImg.src = logoSrc;
     if (el.welcomeLogoImg) el.welcomeLogoImg.src = logoSrc;
-    if (typeof document !== "undefined" && document.querySelectorAll) {
-      document.querySelectorAll("[data-theme-choice]").forEach((b) => {
-        b.classList.toggle("active", b.dataset.themeChoice === state.theme);
-      });
+    if (el.btnThemeToggle && typeof el.btnThemeToggle.setAttribute === "function") {
+      el.btnThemeToggle.setAttribute("title", isDark ? "切换到浅色模式" : "切换到深色模式");
+      el.btnThemeToggle.setAttribute(
+        "aria-label",
+        isDark ? "当前深色模式，点击切换到浅色模式" : "当前浅色模式，点击切换到深色模式"
+      );
+      el.btnThemeToggle.setAttribute("aria-pressed", isDark ? "true" : "false");
+      el.btnThemeToggle.setAttribute("data-theme-state", state.theme);
     }
     try {
       localStorage.setItem(STORAGE_KEY_THEME, state.theme);
@@ -551,6 +541,8 @@
       const savedTheme = localStorage.getItem(STORAGE_KEY_THEME);
       if (savedTheme === "dark" || savedTheme === "light") {
         state.theme = savedTheme;
+      } else {
+        state.theme = "light";
       }
       state.desktopSidebarCollapsed = localStorage.getItem(STORAGE_KEY_SIDEBAR) === "1";
       state.sidebarCollapsed = state.desktopSidebarCollapsed;
@@ -5449,36 +5441,6 @@
     return Array.from(byName.values());
   }
 
-  async function loadSandboxTools() {
-    let serverTools = [];
-    try {
-      const data = await apiJson("/api/sandbox/tools");
-      serverTools = Array.isArray(data && data.tools) ? data.tools : [];
-      state.sandboxTools = serverTools;
-    } catch (_) {
-      serverTools = [
-        { name: "web_search", label: "联网搜索", description: "实时联网检索新闻、百科与公开事实", enabled: true },
-      ];
-    }
-
-    if (!el.toolsInfoList) return;
-    const merged = buildMergedToolsList(serverTools);
-    el.toolsInfoList.innerHTML = merged
-      .map((t) =>
-        '<div class="tool-info-row">' +
-          '<span class="tool-info-icon">' + escapeHtml(TOOL_ICONS[t.name] || "⚙") + "</span>" +
-          '<div class="tool-info-meta">' +
-            '<div class="tool-info-head">' +
-              '<span class="tool-info-name">' + escapeHtml(t.label || t.name) + "</span>" +
-              '<span class="tool-info-scope">' + escapeHtml(t.scope || "服务端执行") + "</span>" +
-            "</div>" +
-            '<div class="tool-info-desc">' + escapeHtml(t.description || "") + "</div>" +
-          "</div>" +
-        "</div>"
-      )
-      .join("");
-  }
-
   // ==================== Event Bindings ====================
 
   function bindEvents() {
@@ -5549,24 +5511,9 @@
       });
     }
 
-    if (el.btnPrefsToggle) {
-      el.btnPrefsToggle.addEventListener("click", (e) => {
-        e.stopPropagation();
-        togglePopover(el.prefsPopover, el.btnPrefsToggle);
-      });
-    }
-    if (el.btnToolsModal && el.toolsModal) {
-      el.btnToolsModal.addEventListener("click", () => {
-        closeAllPopovers(null);
-        closeNarrowSidebarIfOpen();
-        loadSandboxTools();
-        el.toolsModal.classList.remove("hidden");
-      });
-    }
-    if (el.btnCloseToolsModal && el.toolsModal) {
-      el.btnCloseToolsModal.addEventListener("click", () => el.toolsModal.classList.add("hidden"));
-      el.toolsModal.addEventListener("click", (e) => {
-        if (e.target === el.toolsModal) el.toolsModal.classList.add("hidden");
+    if (el.btnThemeToggle) {
+      el.btnThemeToggle.addEventListener("click", () => {
+        applyTheme(state.theme === "dark" ? "light" : "dark");
       });
     }
 
@@ -5614,7 +5561,6 @@
       document.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
           const hadModal =
-            Boolean(el.toolsModal && !el.toolsModal.classList.contains("hidden")) ||
             Boolean(el.renameModal && !el.renameModal.classList.contains("hidden"));
           const hadPopover =
             popoverRegistry.some(({ pop }) => {
@@ -5629,7 +5575,6 @@
           );
           closeAllPopovers(null);
           closeTurnNavPopover();
-          if (el.toolsModal) el.toolsModal.classList.add("hidden");
           closeRenameModal();
           if (!hadModal && !hadPopover && !hadSearchText && state.isNarrowViewport && state.narrowSidebarOpen) {
             setSidebarCollapsed(true);
@@ -5638,9 +5583,6 @@
             }
           }
         }
-      });
-      document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
-        btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
       });
       document.querySelectorAll(".effort-tick").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -6101,7 +6043,6 @@
     updateSendButtonState();
     bindEvents();
     refreshHealth();
-    loadSandboxTools();
     hydrateServerSessions();
     setInterval(refreshHealth, 15000);
   }
@@ -6128,6 +6069,7 @@
       buildLocalExtractiveSummary,
       buildClientToolsPayload,
       buildMergedToolsList,
+      applyTheme,
       sanitizeSafeUrl,
       state,
       refreshHealth,

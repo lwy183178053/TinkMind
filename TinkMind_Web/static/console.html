@@ -1,10 +1,11 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="robots" content="noindex, nofollow" />
   <title>TinkMind · 控制台</title>
+  <script>try{var t=localStorage.getItem("tinkmind_theme_v1")||localStorage.getItem("tinkmind_theme");if(t==="dark"||t==="light")document.documentElement.setAttribute("data-theme",t);}catch(_){}</script>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <style>
     :root {
@@ -13,25 +14,6 @@
     }
 
     :root,
-    [data-theme="dark"] {
-      --bg-page: #0A0A0B;
-      --bg-sidebar: #111112;
-      --bg-subtle: #111112;
-      --bg-surface: #161618;
-      --bg-hover: #202024;
-      --bg-active: #26262A;
-      --border: #26262A;
-      --border-strong: #36363C;
-      --text-primary: #F4F4F5;
-      --text-secondary: #A1A1AA;
-      --text-muted: #71717A;
-      --accent: #2563EB;
-      --accent-soft: rgba(37, 99, 235, 0.14);
-      --accent-text: #60A5FA;
-      --success: #22C55E;
-      --danger: #EF4444;
-    }
-
     [data-theme="light"] {
       --bg-page: #FFFFFF;
       --bg-sidebar: #F7F7F8;
@@ -49,6 +31,25 @@
       --accent-text: #2563EB;
       --success: #16A34A;
       --danger: #DC2626;
+    }
+
+    [data-theme="dark"] {
+      --bg-page: #0A0A0B;
+      --bg-sidebar: #111112;
+      --bg-subtle: #111112;
+      --bg-surface: #161618;
+      --bg-hover: #202024;
+      --bg-active: #26262A;
+      --border: #26262A;
+      --border-strong: #36363C;
+      --text-primary: #F4F4F5;
+      --text-secondary: #A1A1AA;
+      --text-muted: #71717A;
+      --accent: #2563EB;
+      --accent-soft: rgba(37, 99, 235, 0.14);
+      --accent-text: #60A5FA;
+      --success: #22C55E;
+      --danger: #EF4444;
     }
 
     *,
@@ -522,6 +523,91 @@
       color: var(--text-muted);
     }
 
+    /* ==================== Built-in Tools ==================== */
+
+    .tools-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .tool-row {
+      padding: 11px 12px;
+      border-radius: 10px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: flex-start;
+      gap: 11px;
+    }
+
+    .tool-icon {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      font-size: 14px;
+      font-family: var(--font-mono);
+      margin-top: 1px;
+    }
+
+    .tool-main {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .tool-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .tool-title-group {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .tool-name {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .tool-badges {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .tool-status-on {
+      border-color: var(--success);
+      color: var(--success);
+    }
+
+    .tool-status-off {
+      color: var(--text-muted);
+    }
+
+    .tool-desc {
+      font-size: 12px;
+      color: var(--text-secondary);
+      line-height: 1.45;
+    }
+
     /* ==================== Providers & Forms ==================== */
 
     .provider-list {
@@ -751,7 +837,7 @@
     <section class="gate-card" aria-label="控制台验证">
       <div class="gate-head">
         <h1 class="gate-title">TinkMind · 管理验证</h1>
-        <button id="btn-theme-gate" class="btn" type="button">浅色</button>
+        <button id="btn-theme-gate" class="btn" type="button">深色</button>
       </div>
       <form id="auth-form" class="gate-form" autocomplete="off">
         <input id="auth-token-input" class="field-input" type="password" placeholder="Admin Token" autocomplete="off" required />
@@ -786,11 +872,15 @@
           <button type="button" id="tab-agent" class="console-nav-btn" role="tab" aria-selected="false" aria-controls="panel-agent" data-console-tab="agent">
             <span>搜索与 Agent</span>
           </button>
+          <button type="button" id="tab-tools" class="console-nav-btn" role="tab" aria-selected="false" aria-controls="panel-tools" data-console-tab="tools">
+            <span>内置工具</span>
+            <span id="tools-count-nav" class="nav-count-badge">0</span>
+          </button>
         </nav>
       </div>
 
       <div class="console-sidebar-foot">
-        <button id="btn-theme-dash" class="btn" type="button">浅色</button>
+        <button id="btn-theme-dash" class="btn" type="button">深色</button>
         <button id="btn-logout" class="btn" type="button">退出登录</button>
       </div>
     </aside>
@@ -902,6 +992,14 @@
             </div>
           </form>
         </section>
+
+        <section id="panel-tools" class="panel hidden" role="tabpanel" aria-labelledby="tab-tools" data-console-section="tools" aria-label="内置工具">
+          <div class="panel-head">
+            <h2 class="panel-title">内置工具</h2>
+            <span id="tools-count" class="panel-meta">0 个工具</span>
+          </div>
+          <div id="tools-list" class="tools-list"></div>
+        </section>
       </div>
     </main>
   </div>
@@ -957,15 +1055,37 @@
 
       const THEME_STORAGE_KEY = "tinkmind_theme_v1";
       const TAB_STORAGE_KEY = "tinkmind_console_tab_v1";
-      const VALID_TABS = ["nodes", "providers", "keys", "prompt", "agent"];
+      const VALID_TABS = ["nodes", "providers", "keys", "prompt", "agent", "tools"];
       const DEFAULT_CTX_LEN = 131072;
       const DEFAULT_CTX_K = 128;
+      const TOOL_ICONS = {
+        web_search: "⌕",
+        get_current_time: "◷",
+        calculator: "∑",
+        python_eval: "λ",
+      };
+      const LOCAL_TOOL_META = [
+        {
+          name: "get_current_time",
+          label: "当前时间",
+          description: "浏览器本地读取设备时钟与 IANA 时区（API 端同步支持服务端执行）",
+          enabled: true,
+          scope: "浏览器本地执行",
+        },
+        {
+          name: "calculator",
+          label: "科学计算",
+          description: "浏览器本地纯 JS 数学解析器计算（零 eval，API 端同步支持 Go AST 沙箱）",
+          enabled: true,
+          scope: "浏览器本地执行",
+        },
+      ];
       const basePath = window.location.pathname.replace(/\/+$/, "");
       const apiKeySecretMap = new Map();
       const providerMap = new Map();
 
       let pollTimer = null;
-      let currentTheme = "dark";
+      let currentTheme = "light";
       let currentTab = "nodes";
 
       const $ = (id) => document.getElementById(id);
@@ -1027,6 +1147,9 @@
         btnSearchTest: $("btn-search-test"),
         btnAgentSave: $("btn-agent-save"),
         agentStatusMsg: $("agent-status-msg"),
+        toolsCountNav: $("tools-count-nav"),
+        toolsCount: $("tools-count"),
+        toolsList: $("tools-list"),
       };
 
       const navButtons = Array.from(document.querySelectorAll("button[data-console-tab]"));
@@ -1053,6 +1176,11 @@
           const isMatch = btn.dataset.consoleTab === currentTab;
           btn.classList.toggle("active", isMatch);
           btn.setAttribute("aria-selected", isMatch ? "true" : "false");
+          if (isMatch && typeof btn.scrollIntoView === "function") {
+            try {
+              btn.scrollIntoView({ block: "nearest", inline: "nearest" });
+            } catch (_) {}
+          }
         });
         sectionPanels.forEach((sec) => {
           const isMatch = sec.dataset.consoleSection === currentTab;
@@ -1072,7 +1200,7 @@
       }
 
       function applyTheme(theme) {
-        currentTheme = theme === "light" ? "light" : "dark";
+        currentTheme = theme === "dark" ? "dark" : "light";
         document.documentElement.setAttribute("data-theme", currentTheme);
         const label = currentTheme === "dark" ? "浅色" : "深色";
         if (el.btnThemeGate) el.btnThemeGate.textContent = label;
@@ -1087,7 +1215,7 @@
         try {
           saved = localStorage.getItem(THEME_STORAGE_KEY) || localStorage.getItem("tinkmind_theme") || "";
         } catch (_) {}
-        applyTheme(saved === "light" ? "light" : "dark");
+        applyTheme(saved === "dark" ? "dark" : "light");
       }
 
       function stopPolling() {
@@ -1106,6 +1234,9 @@
         if (el.keysCount) el.keysCount.textContent = "0 个密钥";
         if (el.keysCountNav) el.keysCountNav.textContent = "0";
         if (el.keyStatusMsg) setKeyStatus("", "");
+        if (el.toolsList) el.toolsList.innerHTML = "";
+        if (el.toolsCount) el.toolsCount.textContent = "0 个工具";
+        if (el.toolsCountNav) el.toolsCountNav.textContent = "0";
         el.dashboardView.classList.add("hidden");
         el.gateView.classList.remove("hidden");
         el.authError.textContent = errMsg || "";
@@ -1121,6 +1252,7 @@
         loadProviders();
         loadKeys();
         loadSettings();
+        loadTools();
         stopPolling();
         pollTimer = setInterval(loadNodes, 5000);
       }
@@ -1203,6 +1335,93 @@
           if (!res.ok || !data) return;
           applySettingsPayload(data);
         } catch (_) {}
+      }
+
+      function mergeBuiltinTools(serverTools) {
+        const byName = new Map();
+        LOCAL_TOOL_META.forEach((lt) => {
+          byName.set(String(lt.name).toLowerCase(), Object.assign({}, lt));
+        });
+        (Array.isArray(serverTools) ? serverTools : []).forEach((st) => {
+          if (!st || !st.name) return;
+          const key = String(st.name).toLowerCase();
+          if (byName.has(key)) return;
+          byName.set(key, {
+            name: String(st.name),
+            label: st.label || String(st.name),
+            description: st.description || "",
+            enabled: Boolean(st.enabled),
+            scope: "服务端执行",
+          });
+        });
+        return Array.from(byName.values());
+      }
+
+      function renderToolsError(message) {
+        if (el.toolsCount) el.toolsCount.textContent = "加载失败";
+        if (el.toolsList) {
+          el.toolsList.innerHTML = '<div class="empty-row">' + escapeHtml(message || "工具列表加载失败，请切换或刷新重试") + "</div>";
+        }
+      }
+
+      function renderToolsList(tools, maxRounds) {
+        if (!el.toolsList) return;
+        const list = Array.isArray(tools) ? tools : [];
+        const enabledCount = list.filter((t) => t && t.enabled).length;
+        if (el.toolsCountNav) el.toolsCountNav.textContent = String(enabledCount);
+        if (el.toolsCount) {
+          const roundsVal = Number(maxRounds);
+          const roundsSuffix = Number.isFinite(roundsVal) && roundsVal > 0 ? " · 上限 " + Math.round(roundsVal) + " 轮" : "";
+          el.toolsCount.textContent = enabledCount + " 已启用 · 共 " + list.length + " 个" + roundsSuffix;
+        }
+        if (list.length === 0) {
+          el.toolsList.innerHTML = '<div class="empty-row">暂无内置工具</div>';
+          return;
+        }
+        el.toolsList.innerHTML = list
+          .map((t) => {
+            const name = String(t.name || "");
+            const icon = TOOL_ICONS[name.toLowerCase()] || "⚙";
+            const statusCls = t.enabled ? "tool-status-on" : "tool-status-off";
+            const statusLabel = t.enabled ? "已启用" : "未启用";
+            return (
+              '<div class="tool-row" data-tool-name="' + escapeHtml(name) + '">' +
+                '<span class="tool-icon" aria-hidden="true">' + escapeHtml(icon) + "</span>" +
+                '<div class="tool-main">' +
+                  '<div class="tool-head">' +
+                    '<div class="tool-title-group">' +
+                      '<span class="tool-name">' + escapeHtml(t.label || name) + "</span>" +
+                      '<span class="mono-badge">' + escapeHtml(name) + "</span>" +
+                    "</div>" +
+                    '<div class="tool-badges">' +
+                      '<span class="mono-badge">' + escapeHtml(t.scope || "服务端执行") + "</span>" +
+                      '<span class="mono-badge ' + statusCls + '">' + statusLabel + "</span>" +
+                    "</div>" +
+                  "</div>" +
+                  '<div class="tool-desc">' + escapeHtml(t.description || "") + "</div>" +
+                "</div>" +
+              "</div>"
+            );
+          })
+          .join("");
+      }
+
+      async function loadTools() {
+        try {
+          const { res, data } = await apiFetch("/api/tools");
+          if (res.status === 401 || res.status === 403) {
+            showGate("会话已失效，请重新验证");
+            return;
+          }
+          if (!res.ok) {
+            renderToolsError("工具列表加载失败（HTTP " + res.status + "）");
+            return;
+          }
+          const serverTools = Array.isArray(data && data.tools) ? data.tools : [];
+          renderToolsList(mergeBuiltinTools(serverTools), data && data.max_rounds);
+        } catch (_) {
+          renderToolsError("工具列表加载失败，请检查网络后重试");
+        }
       }
 
       async function apiFetch(subPath, options) {
@@ -1468,7 +1687,9 @@
 
       navButtons.forEach((btn) => {
         btn.addEventListener("click", () => {
-          setActiveTab(btn.dataset.consoleTab);
+          const nextTab = btn.dataset.consoleTab;
+          setActiveTab(nextTab);
+          if (nextTab === "tools") loadTools();
         });
       });
 

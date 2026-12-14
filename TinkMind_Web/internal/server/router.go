@@ -397,6 +397,7 @@ func NewRouter(cfg config.Config, staticFS fs.FS, sandboxOpts sandbox.Options) *
 		consoleAuthed.GET("/session", func(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{"authenticated": true})
 		})
+		consoleAuthed.GET("/tools", toolsPayload)
 		consoleAuthed.GET("/nodes", func(c *gin.Context) {
 			nodes := relayHub.ListNodes()
 			c.JSON(http.StatusOK, gin.H{

@@ -33,7 +33,16 @@ func TestStaticUIMinimalistFlatGuards(t *testing.T) {
 	consoleHTML := fetch(cfg.ConsolePath)
 
 	// Public index.html guards
-	for _, reqHTML := range []string{"外观", "工具", "/compact", "TinkMind-1.3B · Medium", "Low", "Medium", "High", "luminous-slider", "rename-modal", "重命名对话"} {
+	for _, reqHTML := range []string{
+		`data-theme="light"`,
+		`<meta name="description"`,
+		`property="og:description"`,
+		`id="btn-theme-toggle"`,
+		`theme-icon-sun`,
+		`theme-icon-moon`,
+		`/assets/tinkmind_logo_light.svg`,
+		"/compact", "TinkMind-1.3B · Medium", "Low", "Medium", "High", "luminous-slider", "rename-modal", "重命名对话",
+	} {
 		if !strings.Contains(html, reqHTML) {
 			t.Fatalf("index.html missing required UI element %q", reqHTML)
 		}
@@ -44,7 +53,9 @@ func TestStaticUIMinimalistFlatGuards(t *testing.T) {
 		"/new", "/clear", "64k",
 		"relay", "online", "openai",
 		"effort-engine-tag", "vial-ready-badge", "vial-state-label",
-		"btn-quick-insert", `id="btn-tools"`, "btn-deep-think", "深度思考",
+		"btn-quick-insert", `id="btn-tools"`, "btn-tools-modal", "tools-modal", "tools-info-list", "内置工具",
+		"btn-prefs-toggle", "prefs-popover", "theme-segmented", "data-theme-choice", ">外观<",
+		"btn-deep-think", "深度思考",
 		"mode-capsule", "optical-aura",
 		"json_format", "text_stats",
 		"http://", "https://", "loopmind", "灵环",
@@ -112,11 +123,18 @@ func TestStaticUIMinimalistFlatGuards(t *testing.T) {
 		t.Fatalf("index.html .effort-ticks must not contain legacy effort label \"深度\":\n%s", effortTicksHTML)
 	}
 
-	// styles.css guards (flat page/sidebar/topbar/composer + strictly scoped optical signature widgets)
+	// styles.css guards (flat page/sidebar/topbar/composer + strictly scoped optical signature widgets & history fade mask)
 	for _, reqCSS := range []string{
 		".luminous-slider",
 		".vial-glass",
 		".vial-liquid",
+		".theme-toggle-btn",
+		".theme-icon-sun",
+		".theme-icon-moon",
+		"scrollbar-width: none;",
+		"mask-image:",
+		"/* === SCOPED MASK: SIDEBAR HISTORY BOTTOM FADE === */",
+		"/* === END SCOPED MASK === */",
 		"/* === SIGNATURE WIDGET 1: LUMINOUS EFFORT SLIDER === */",
 		"/* === END SIGNATURE WIDGET 1 === */",
 		"/* === SIGNATURE WIDGET 2: 3D GLASS CONTEXT VIAL === */",
@@ -134,21 +152,22 @@ func TestStaticUIMinimalistFlatGuards(t *testing.T) {
 		}
 		return src[:s] + src[e+len(endMarker):]
 	}
-	strippedCSS := stripScopedWidget(css, "/* === SIGNATURE WIDGET 1: LUMINOUS EFFORT SLIDER === */", "/* === END SIGNATURE WIDGET 1 === */")
+	strippedCSS := stripScopedWidget(css, "/* === SCOPED MASK: SIDEBAR HISTORY BOTTOM FADE === */", "/* === END SCOPED MASK === */")
+	strippedCSS = stripScopedWidget(strippedCSS, "/* === SIGNATURE WIDGET 1: LUMINOUS EFFORT SLIDER === */", "/* === END SIGNATURE WIDGET 1 === */")
 	strippedCSS = stripScopedWidget(strippedCSS, "/* === SIGNATURE WIDGET 2: 3D GLASS CONTEXT VIAL === */", "/* === END SIGNATURE WIDGET 2 === */")
 	for _, badGrad := range []string{"linear-gradient", "radial-gradient"} {
 		if strings.Contains(strings.ToLower(strippedCSS), badGrad) {
-			t.Fatalf("styles.css outside the two scoped signature widgets must not contain %q", badGrad)
+			t.Fatalf("styles.css outside the scoped signature widgets/history fade mask must not contain %q", badGrad)
 		}
 	}
-	for _, badCSS := range []string{".optical-aura", ".mode-capsule", "btn-deep-think", "深度思考", "64k", "http://", "https://", "loopmind", "灵环"} {
+	for _, badCSS := range []string{".optical-aura", ".mode-capsule", ".tools-modal-card", ".prefs-popover", "btn-deep-think", "深度思考", "64k", "http://", "https://", "loopmind", "灵环"} {
 		if strings.Contains(strings.ToLower(css), strings.ToLower(badCSS)) {
 			t.Fatalf("styles.css must not contain %q", badCSS)
 		}
 	}
 
 	// app.js guards
-	for _, reqJS := range []string{"EFFORT_STOPS", "insertSlashCommand", "/compact", `"Low"`, `"Medium"`, `"High"`} {
+	for _, reqJS := range []string{"EFFORT_STOPS", "insertSlashCommand", "/compact", `"Low"`, `"Medium"`, `"High"`, `theme: "light"`, `"btn-theme-toggle"`} {
 		if !strings.Contains(js, reqJS) {
 			t.Fatalf("app.js missing %q", reqJS)
 		}
@@ -158,7 +177,8 @@ func TestStaticUIMinimalistFlatGuards(t *testing.T) {
 		"window.prompt", `data-action="pin"`, "置顶",
 		"节点", "nodes-modal", "/api/nodes", "/api/providers",
 		"/new", "/clear", "64k",
-		`"btn-quick-insert"`, `"btn-tools"`, "btn-deep-think", "深度思考",
+		`"btn-quick-insert"`, `"btn-tools"`, `"btn-tools-modal"`, `"tools-modal"`, `"btn-prefs-toggle"`, `"prefs-popover"`,
+		"btn-deep-think", "深度思考",
 		"json_format", "text_stats",
 		"http://", "https://", "ws://", "wss://", "loopmind", "灵环",
 	} {
@@ -178,7 +198,12 @@ func TestStaticUIMinimalistFlatGuards(t *testing.T) {
 	}
 
 	// console.html guards
-	for _, reqCon := range []string{"/api/auth", "/api/keys", "算力节点", "外部 OpenAI 模型", "API 密钥", "tinkmind_theme_v1", "apiKeySecretMap"} {
+	for _, reqCon := range []string{
+		`data-theme="light"`,
+		"/api/auth", "/api/keys", "/api/tools",
+		"算力节点", "外部 OpenAI 模型", "API 密钥", "内置工具",
+		"tinkmind_theme_v1", "apiKeySecretMap",
+	} {
 		if !strings.Contains(consoleHTML, reqCon) {
 			t.Fatalf("console.html missing %q", reqCon)
 		}
@@ -207,7 +232,7 @@ func TestConsoleSidebarTabsAndSingleActivePanel(t *testing.T) {
 		t.Fatalf("console.html missing role=\"tablist\" sidebar navigation")
 	}
 
-	tabs := []string{"nodes", "providers", "keys", "prompt", "agent"}
+	tabs := []string{"nodes", "providers", "keys", "prompt", "agent", "tools"}
 	for _, tab := range tabs {
 		wantTabAttrs := []string{
 			`id="tab-` + tab + `"`,
@@ -241,7 +266,7 @@ func TestConsoleSidebarTabsAndSingleActivePanel(t *testing.T) {
 	if !strings.Contains(html, `id="panel-nodes" class="panel" role="tabpanel"`) {
 		t.Fatalf("console.html panel-nodes must be initially visible without .hidden")
 	}
-	for _, inactive := range []string{"providers", "keys", "prompt", "agent"} {
+	for _, inactive := range []string{"providers", "keys", "prompt", "agent", "tools"} {
 		if !strings.Contains(html, `id="tab-`+inactive+`" class="console-nav-btn" role="tab" aria-selected="false"`) {
 			t.Fatalf("console.html tab-%s must be inactive with aria-selected=\"false\"", inactive)
 		}
@@ -266,9 +291,14 @@ func TestConsoleSidebarTabsAndSingleActivePanel(t *testing.T) {
 		`id="key-name"`,
 		`id="key-status-msg"`,
 		`id="btn-key-create"`,
-		`VALID_TABS = ["nodes", "providers", "keys", "prompt", "agent"]`,
+		`id="tab-tools"`,
+		`id="tools-count-nav"`,
+		`id="panel-tools"`,
+		`id="tools-list"`,
+		`VALID_TABS = ["nodes", "providers", "keys", "prompt", "agent", "tools"]`,
 		`apiKeySecretMap`,
 		`loadKeys()`,
+		`loadTools()`,
 		`data-key-copy`,
 		`data-key-del`,
 		`data-prov-edit`,
@@ -382,6 +412,7 @@ func TestHiddenConsoleAuthNodesAndProviders(t *testing.T) {
 	// 2. Unauthenticated API calls -> 401
 	for _, ep := range []struct{ method, path string }{
 		{http.MethodGet, "/api/session"},
+		{http.MethodGet, "/api/tools"},
 		{http.MethodGet, "/api/nodes"},
 		{http.MethodGet, "/api/providers"},
 		{http.MethodPost, "/api/providers"},
@@ -453,6 +484,58 @@ func TestHiddenConsoleAuthNodesAndProviders(t *testing.T) {
 	sessResp, _ := doAuthed(http.MethodGet, "/api/session", "")
 	if sessResp.StatusCode != http.StatusOK {
 		t.Fatalf("cookie /api/session got %d", sessResp.StatusCode)
+	}
+
+	toolsResp, toolsRaw := doAuthed(http.MethodGet, "/api/tools", "")
+	if toolsResp.StatusCode != http.StatusOK || !strings.Contains(string(toolsRaw), `"web_search"`) || !strings.Contains(string(toolsRaw), `"python_eval"`) {
+		t.Fatalf("console /api/tools got %d %s", toolsResp.StatusCode, string(toolsRaw))
+	}
+	var toolsObj struct {
+		Tools []struct {
+			Name    string `json:"name"`
+			Enabled bool   `json:"enabled"`
+		} `json:"tools"`
+		MaxRounds int `json:"max_rounds"`
+	}
+	if err := json.Unmarshal(toolsRaw, &toolsObj); err != nil || toolsObj.MaxRounds <= 0 {
+		t.Fatalf("console /api/tools invalid JSON or max_rounds: err=%v raw=%s", err, string(toolsRaw))
+	}
+	for _, tm := range toolsObj.Tools {
+		if tm.Name == "python_eval" && tm.Enabled {
+			t.Fatalf("expected python_eval disabled by default in console /api/tools, got %+v", tm)
+		}
+	}
+
+	// Verify EnablePySandbox=true reflects enabled=true for python_eval on console /api/tools
+	pyCfg := baseTestConfig()
+	pyCfg.ConsolePath = cfg.ConsolePath
+	pyCfg.AdminToken = cfg.AdminToken
+	pyCfg.EnablePySandbox = true
+	pyRouter := newTestRouter(t, pyCfg)
+	pyReq := httptest.NewRequest(http.MethodGet, pyCfg.ConsolePath+"/api/tools", nil)
+	pyReq.Header.Set("X-Admin-Token", pyCfg.AdminToken)
+	pyRec := httptest.NewRecorder()
+	pyRouter.ServeHTTP(pyRec, pyReq)
+	if pyRec.Code != http.StatusOK {
+		t.Fatalf("py-enabled console /api/tools got %d %s", pyRec.Code, pyRec.Body.String())
+	}
+	var pyToolsObj struct {
+		Tools []struct {
+			Name    string `json:"name"`
+			Enabled bool   `json:"enabled"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(pyRec.Body.Bytes(), &pyToolsObj); err != nil {
+		t.Fatalf("py-enabled /api/tools JSON err=%v", err)
+	}
+	pyEnabledSeen := false
+	for _, tm := range pyToolsObj.Tools {
+		if tm.Name == "python_eval" && tm.Enabled {
+			pyEnabledSeen = true
+		}
+	}
+	if !pyEnabledSeen {
+		t.Fatalf("expected python_eval enabled=true when EnablePySandbox=true, got %+v", pyToolsObj.Tools)
 	}
 
 	// Connect worker & inspect via <ConsolePath>/api/nodes

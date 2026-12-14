@@ -794,4 +794,94 @@ func TestDedicatedAPIHostIsolation(t *testing.T) {
 	if apiCookieRec.Code != http.StatusUnauthorized || !strings.Contains(apiCookieRec.Body.String(), `"invalid_api_key"`) {
 		t.Fatalf("api.tinkmind.com web cookie got %d %s, want 401 invalid_api_key", apiCookieRec.Code, apiCookieRec.Body.String())
 	}
+
+	// 5. Multi-domain parity: root & .cn web domains behave identically to www.tinkmind.com
+	for _, webHost := range []string{"tinkmind.com", "www.tinkmind.com", "tinkmind.cn", "www.tinkmind.cn"} {
+		hReq := httptest.NewRequest(http.MethodGet, "/", nil)
+		hReq.Host = webHost
+		hReq.Header.Set("X-Forwarded-Proto", "https")
+		hRec := httptest.NewRecorder()
+		r.ServeHTTP(hRec, hReq)
+		if hRec.Code != http.StatusOK || !strings.Contains(hRec.Body.String(), `<meta name="description"`) {
+			t.Fatalf("%s GET / got %d", webHost, hRec.Code)
+		}
+		var hostSid *http.Cookie
+		for _, ck := range hRec.Result().Cookies() {
+			if ck.Name == WebSessionCookieName {
+				hostSid = ck
+			}
+		}
+		if hostSid == nil || hostSid.Domain != "" {
+			t.Fatalf("%s expected host-only %s cookie, got %+v", webHost, WebSessionCookieName, hostSid)
+		}
+
+		// Same-origin web chat succeeds on each domain
+		chatReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"TinkMind-1.3B","input":"multi-domain"}`))
+		chatReq.Host = webHost
+		chatReq.Header.Set("Content-Type", "application/json")
+		chatReq.Header.Set("X-Forwarded-Proto", "https")
+		chatReq.Header.Set("Origin", "https://"+webHost)
+		chatReq.AddCookie(hostSid)
+		chatRec := httptest.NewRecorder()
+		r.ServeHTTP(chatRec, chatReq)
+		if chatRec.Code != http.StatusOK || !strings.Contains(chatRec.Body.String(), "host ok") {
+			t.Fatalf("%s same-origin POST /v1/responses got %d: %s", webHost, chatRec.Code, chatRec.Body.String())
+		}
+
+		// External API key call on web domain is still rejected in favor of api.tinkmind.com
+		extReq := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		extReq.Host = webHost
+		extReq.Header.Set("Authorization", "Bearer "+validKey)
+		extRec := httptest.NewRecorder()
+		r.ServeHTTP(extRec, extReq)
+		if extRec.Code != http.StatusNotFound || !strings.Contains(extRec.Body.String(), `"api_host_required"`) {
+			t.Fatalf("%s external API GET /v1/models got %d %s, want 404 api_host_required", webHost, extRec.Code, extRec.Body.String())
+		}
+
+		// Cross-domain Origin between .com and .cn MUST be rejected
+		otherOrigin := "https://tinkmind.cn"
+		if webHost == "tinkmind.cn" {
+			otherOrigin = "https://www.tinkmind.com"
+		}
+		crossReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"TinkMind-1.3B","input":"cross-domain"}`))
+		crossReq.Host = webHost
+		crossReq.Header.Set("Content-Type", "application/json")
+		crossReq.Header.Set("X-Forwarded-Proto", "https")
+		crossReq.Header.Set("Origin", otherOrigin)
+		crossReq.AddCookie(hostSid)
+		crossRec := httptest.NewRecorder()
+		r.ServeHTTP(crossRec, crossReq)
+		if crossRec.Code != http.StatusNotFound || !strings.Contains(crossRec.Body.String(), `"api_host_required"`) {
+			t.Fatalf("%s cross-domain Origin=%s got %d %s, want 404 api_host_required", webHost, otherOrigin, crossRec.Code, crossRec.Body.String())
+		}
+
+		// Hidden console auth + /api/tools works identically with host-only console cookie
+		cAuthReq := httptest.NewRequest(http.MethodPost, cfg.ConsolePath+"/api/auth", strings.NewReader(`{"token":"`+cfg.AdminToken+`"}`))
+		cAuthReq.Host = webHost
+		cAuthReq.Header.Set("Content-Type", "application/json")
+		cAuthReq.Header.Set("X-Forwarded-Proto", "https")
+		cAuthRec := httptest.NewRecorder()
+		r.ServeHTTP(cAuthRec, cAuthReq)
+		if cAuthRec.Code != http.StatusOK {
+			t.Fatalf("%s console auth got %d: %s", webHost, cAuthRec.Code, cAuthRec.Body.String())
+		}
+		var consoleCk *http.Cookie
+		for _, ck := range cAuthRec.Result().Cookies() {
+			if ck.Name == ConsoleCookieName {
+				consoleCk = ck
+			}
+		}
+		if consoleCk == nil || consoleCk.Domain != "" || !consoleCk.Secure || !consoleCk.HttpOnly {
+			t.Fatalf("%s expected host-only Secure HttpOnly %s cookie, got %+v", webHost, ConsoleCookieName, consoleCk)
+		}
+		cToolsReq := httptest.NewRequest(http.MethodGet, cfg.ConsolePath+"/api/tools", nil)
+		cToolsReq.Host = webHost
+		cToolsReq.Header.Set("X-Forwarded-Proto", "https")
+		cToolsReq.AddCookie(consoleCk)
+		cToolsRec := httptest.NewRecorder()
+		r.ServeHTTP(cToolsRec, cToolsReq)
+		if cToolsRec.Code != http.StatusOK || !strings.Contains(cToolsRec.Body.String(), `"web_search"`) {
+			t.Fatalf("%s console /api/tools got %d: %s", webHost, cToolsRec.Code, cToolsRec.Body.String())
+		}
+	}
 }
