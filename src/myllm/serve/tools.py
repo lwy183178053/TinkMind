@@ -1,21 +1,21 @@
 """
 Built-in lightweight Agent Tools for TinkMind Web UI & Chat API.
 
-Keeps the schema deliberately compact (~200 tokens total across 3 high-value tools) so
-context overhead stays minimal at 4K/8K and negligible across TinkMind-1.3B's 64K/128K context:
+Keeps the schema deliberately compact across 3 production tools so context overhead
+stays minimal at 4K/8K and negligible across TinkMind-1.3B's 64K/128K context:
   1. `web_search`        — Live web search matching TinkMind-1.3B Search-Agent training schema (`query`, `top_k`)
   2. `get_current_time`  — Exact local/timezone date, time, weekday, and unix timestamp
-  3. `calculator`        — Safe Python AST math evaluator (no `eval()`)
+  3. `code_sandbox`      — Isolated Node.js VM JavaScript sandbox (`return`, `console.log`, `BigInt`, `Math`, `Date`, `JSON`, `RegExp`)
 """
 
 from __future__ import annotations
 
-import ast
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 import json
-import math
 import re
+import shutil
+import subprocess
 import time
 from typing import Any, Dict, List, Optional, Sequence
 import urllib.parse
@@ -25,6 +25,9 @@ from zoneinfo import ZoneInfo
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 
+_SANDBOX_MAX_CODE_CHARS = 16384
+_SANDBOX_TIMEOUT_MS = 3000
+
 BUILTIN_TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "name": "web_search",
@@ -33,7 +36,7 @@ BUILTIN_TOOL_SCHEMAS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "搜索关键词"},
-                "top_k": {"type": "integer", "description": "返回条数（1-5，默认 3）"},
+                "top_k": {"type": "integer", "description": "返回条数（1-8，默认 5）"},
             },
             "required": ["query"],
         },
@@ -50,14 +53,17 @@ BUILTIN_TOOL_SCHEMAS: List[Dict[str, Any]] = [
         },
     },
     {
-        "name": "calculator",
-        "description": "精确数学与科学计算（支持四则、幂次、sqrt/sin/cos/log 等）。",
+        "name": "code_sandbox",
+        "description": "安全JS沙箱：执行数学、BigInt、正则、日期、JSON处理，用return或console.log输出",
         "parameters": {
             "type": "object",
             "properties": {
-                "expression": {"type": "string", "description": "数学表达式，如 (128*64)+sqrt(256)"},
+                "code": {
+                    "type": "string",
+                    "description": "JavaScript代码（支持return、console.log、Math、BigInt、Date、JSON、RegExp）",
+                },
             },
-            "required": ["expression"],
+            "required": ["code"],
         },
     },
 ]
@@ -65,7 +71,7 @@ BUILTIN_TOOL_SCHEMAS: List[Dict[str, Any]] = [
 BUILTIN_TOOL_META: List[Dict[str, str]] = [
     {"name": "web_search", "label": "联网搜索", "description": "实时联网检索新闻、天气与百科事实"},
     {"name": "get_current_time", "label": "当前时间", "description": "获取精确日期、时间、星期与时区"},
-    {"name": "calculator", "label": "科学计算", "description": "安全沙箱高精度数学与函数计算"},
+    {"name": "code_sandbox", "label": "代码沙箱", "description": "安全 JS 沙箱：精确计算、BigInt、正则、日期与数据处理"},
 ]
 
 
@@ -151,113 +157,258 @@ def extract_visible_answer(raw_text: str, fallback_text: str = "") -> str:
     return strip_tool_call_blocks(cleaned)
 
 
-# ==================== Tool 1: Safe AST Calculator ====================
+# ==================== Tool 1: Isolated Node.js VM Code Sandbox ====================
 
-_SAFE_FUNCS: Dict[str, Any] = {
-    "abs": abs,
-    "round": round,
-    "min": min,
-    "max": max,
-    "pow": pow,
-    "sqrt": math.sqrt,
-    "floor": math.floor,
-    "ceil": math.ceil,
-    "sin": math.sin,
-    "cos": math.cos,
-    "tan": math.tan,
-    "asin": math.asin,
-    "acos": math.acos,
-    "atan": math.atan,
-    "log": math.log,
-    "log10": math.log10,
-    "log2": math.log2,
-    "exp": math.exp,
-    "factorial": lambda n: math.factorial(int(n)) if 0 <= int(n) <= 170 and int(n) == n else (_ for _ in ()).throw(ValueError("factorial range 0..170")),
+_NODE_SANDBOX_RUNNER = r"""
+"use strict";
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const MAX_OUT = 8192;
+const MAX_RES = 16384;
+const TIMEOUT_MS = 3000;
+let stdout = "";
+let stdoutTrunc = false;
+
+function safeVal(val, depth, seen) {
+  if (val === null || val === undefined) return val;
+  const t = typeof val;
+  if (t === "boolean" || t === "string") return val;
+  if (t === "bigint") return val.toString();
+  if (t === "number") return Number.isFinite(val) ? val : String(val);
+  if (t === "symbol" || t === "function") return String(val);
+
+  const tag = Object.prototype.toString.call(val);
+  if (tag === "[object Date]") {
+    return Number.isNaN(val.getTime()) ? "Invalid Date" : val.toISOString();
+  }
+  if (tag === "[object RegExp]") return val.toString();
+  if (tag === "[object Error]") {
+    return { name: String(val.name || "Error"), message: String(val.message || "") };
+  }
+  if (depth >= 6) return "[MaxDepth]";
+  if (!seen) seen = new Set();
+  if (seen.has(val)) return "[Circular]";
+  seen.add(val);
+  try {
+    if (tag === "[object Set]") {
+      const arr = [];
+      let idx = 0;
+      for (const item of val) {
+        if (idx++ >= 200) { arr.push("...(共 " + val.size + " 项)"); break; }
+        arr.push(safeVal(item, depth + 1, seen));
+      }
+      return arr;
+    }
+    if (tag === "[object Map]") {
+      const obj = {};
+      let idx = 0;
+      for (const [k, v] of val) {
+        if (idx++ >= 100) { obj["..."] = "共 " + val.size + " 项"; break; }
+        obj[String(k)] = safeVal(v, depth + 1, seen);
+      }
+      return obj;
+    }
+    if (Array.isArray(val) || ArrayBuffer.isView(val)) {
+      const len = val.length;
+      const lim = Math.min(len, 200);
+      const arr = new Array(lim);
+      for (let i = 0; i < lim; i++) arr[i] = safeVal(val[i], depth + 1, seen);
+      if (len > 200) arr.push("...(共 " + len + " 项)");
+      return arr;
+    }
+    const keys = Object.keys(val);
+    const lim = Math.min(keys.length, 100);
+    const obj = {};
+    for (let i = 0; i < lim; i++) obj[keys[i]] = safeVal(val[keys[i]], depth + 1, seen);
+    if (keys.length > 100) obj["..."] = "共 " + keys.length + " 项";
+    return obj;
+  } finally {
+    seen.delete(val);
+  }
 }
-_SAFE_CONSTS: Dict[str, float] = {
-    "pi": math.pi,
-    "e": math.e,
-    "tau": math.tau,
+
+function fmtArg(a) {
+  if (typeof a === "string") return a;
+  if (typeof a === "bigint") return a.toString();
+  if (a === null || a === undefined) return String(a);
+  try { return JSON.stringify(safeVal(a, 0)); } catch (_) { return String(a); }
 }
 
+function logFn() {
+  if (stdoutTrunc) return;
+  const parts = [];
+  for (let i = 0; i < arguments.length; i++) parts.push(fmtArg(arguments[i]));
+  const next = (stdout ? stdout + "\n" : "") + parts.join(" ");
+  if (next.length > MAX_OUT) {
+    stdout = next.slice(0, MAX_OUT) + "\n...(stdout 已截断)";
+    stdoutTrunc = true;
+  } else {
+    stdout = next;
+  }
+}
 
-def _eval_ast_node(node: ast.AST) -> float | int:
-    if isinstance(node, ast.Expression):
-        return _eval_ast_node(node.body)
-    if isinstance(node, ast.Constant):
-        if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
-            return node.value
-        raise ValueError("Unsupported literal in expression")
-    if isinstance(node, ast.Name):
-        key = node.id.lower()
-        if key in _SAFE_CONSTS:
-            return _SAFE_CONSTS[key]
-        raise ValueError(f"Unknown identifier: {node.id}")
-    if isinstance(node, ast.UnaryOp):
-        val = _eval_ast_node(node.operand)
-        if isinstance(node.op, ast.UAdd):
-            return +val
-        if isinstance(node.op, ast.USub):
-            return -val
-        raise ValueError("Unsupported unary operator")
-    if isinstance(node, ast.BinOp):
-        left = _eval_ast_node(node.left)
-        right = _eval_ast_node(node.right)
-        if isinstance(node.op, ast.Add):
-            return left + right
-        if isinstance(node.op, ast.Sub):
-            return left - right
-        if isinstance(node.op, ast.Mult):
-            return left * right
-        if isinstance(node.op, ast.Div):
-            return left / right
-        if isinstance(node.op, ast.FloorDiv):
-            return left // right
-        if isinstance(node.op, ast.Mod):
-            return left % right
-        if isinstance(node.op, ast.Pow):
-            if abs(float(right)) > 1000.0:
-                raise ValueError("Exponent too large (max |exp| <= 1000)")
-            return left ** right
-        raise ValueError("Unsupported binary operator")
-    if isinstance(node, ast.Call):
-        if not isinstance(node.func, ast.Name):
-            raise ValueError("Unsupported call target")
-        fname = node.func.id.lower()
-        if fname not in _SAFE_FUNCS:
-            raise ValueError(f"Unsupported function: {node.func.id}")
-        if node.keywords:
-            raise ValueError("Keyword arguments not supported in calculator")
-        args = [_eval_ast_node(a) for a in node.args]
-        return _SAFE_FUNCS[fname](*args)
-    raise ValueError(f"Disallowed syntax: {type(node).__name__}")
+const safeConsole = Object.freeze({ log: logFn, info: logFn, warn: logFn, error: logFn });
+const sandbox = {
+  Math,
+  Number,
+  BigInt,
+  String,
+  Boolean,
+  Array,
+  Object,
+  JSON,
+  Date,
+  RegExp,
+  Map,
+  Set,
+  parseInt,
+  parseFloat,
+  isNaN,
+  isFinite,
+  console: safeConsole,
+};
+
+function emitPayload(payload) {
+  process.stdout.write(JSON.stringify(payload));
+}
+
+function finalizeOk(val) {
+  const hasResult = val !== undefined;
+  if (!hasResult && !stdout) {
+    emitPayload({
+      result: null,
+      stdout: "",
+      note: "代码已执行但无输出，请使用 return 返回结果或 console.log() 打印",
+    });
+    return;
+  }
+  let safeRes = null;
+  if (hasResult) {
+    safeRes = safeVal(val, 0);
+    try {
+      const encoded = JSON.stringify(safeRes);
+      if (encoded && encoded.length > MAX_RES) {
+        safeRes = encoded.slice(0, MAX_RES) + "...(结果已截断)";
+      }
+    } catch (_) {
+      safeRes = String(val).slice(0, MAX_RES);
+    }
+  }
+  emitPayload({ result: safeRes, stdout });
+}
+
+function formatErr(err) {
+  if (err && typeof err === "object") {
+    const name = err.name ? String(err.name) : "Error";
+    const msg = err.message ? String(err.message) : String(err);
+    return msg.startsWith(name + ":") ? msg : (name + ": " + msg);
+  }
+  return "Error: " + String(err);
+}
+
+try {
+  const code = fs.readFileSync(0, "utf8");
+  const ctx = vm.createContext(sandbox, {
+    codeGeneration: { strings: false, wasm: false },
+  });
+  let val;
+  try {
+    val = vm.runInContext(
+      "(() => {\n\"use strict\";\nreturn (\n" + code + "\n);\n})()",
+      ctx,
+      { timeout: TIMEOUT_MS }
+    );
+  } catch (exprErr) {
+    if (exprErr && exprErr.name === "SyntaxError") {
+      val = vm.runInContext(
+        "(() => {\n\"use strict\";\n" + code + "\n})()",
+        ctx,
+        { timeout: TIMEOUT_MS }
+      );
+    } else {
+      throw exprErr;
+    }
+  }
+
+  if (val && typeof val.then === "function") {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const out = { error: "Error: Script execution timed out" };
+      if (stdout) out.stdout = stdout;
+      emitPayload(out);
+    }, TIMEOUT_MS);
+    Promise.resolve(val).then(
+      (resolved) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        finalizeOk(resolved);
+      },
+      (rejErr) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const out = { error: formatErr(rejErr) };
+        if (stdout) out.stdout = stdout;
+        emitPayload(out);
+      }
+    );
+  } else {
+    finalizeOk(val);
+  }
+} catch (err) {
+  const out = { error: formatErr(err) };
+  if (stdout) out.stdout = stdout;
+  emitPayload(out);
+}
+""".strip()
 
 
-def tool_calculator(expression: str) -> Dict[str, Any]:
-    expr = str(expression or "").strip()
-    if not expr or len(expr) > 256:
-        return {"expression": expr, "error": "表达式为空或过长（上限 256 字符）"}
-    # Normalize common unicode math symbols (`×`, `÷`, `^`, full-width parens)
-    norm = (
-        expr.replace("×", "*")
-        .replace("÷", "/")
-        .replace("（", "(")
-        .replace("）", ")")
-        .replace("^", "**")
-    )
+def tool_code_sandbox(code: str) -> Dict[str, Any]:
+    """Execute untrusted JavaScript inside an isolated `node:vm` sandbox (no fs/process/fetch)."""
+    src = str(code or "")
+    if not src.strip():
+        return {"error": "Empty code"}
+    if len(src) > _SANDBOX_MAX_CODE_CHARS:
+        return {"error": f"代码过长（上限 {_SANDBOX_MAX_CODE_CHARS} 字符）"}
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return {"error": "Node.js runtime unavailable"}
+
     try:
-        tree = ast.parse(norm, mode="eval")
-        val = _eval_ast_node(tree)
-        if isinstance(val, float):
-            if not math.isfinite(val):
-                return {"expression": expr, "error": "计算结果溢出或无定义"}
-            if val.is_integer() and abs(val) < 1e15:
-                val = int(val)
-            else:
-                val = round(val, 10)
-        return {"expression": expr, "result": val}
+        proc = subprocess.run(
+            [node_bin, "--disallow-code-generation-from-strings", "-e", _NODE_SANDBOX_RUNNER],
+            input=src,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=(_SANDBOX_TIMEOUT_MS / 1000.0) + 1.5,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"error": "Error: Sandbox execution timed out"}
+    except OSError:
+        return {"error": "Node.js runtime unavailable"}
     except Exception as exc:
-        return {"expression": expr, "error": str(exc)}
+        return {"error": f"Error: {exc}"}
+
+    raw_out = (proc.stdout or "").strip()
+    if raw_out:
+        try:
+            parsed = json.loads(raw_out)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+
+    err_tail = (proc.stderr or "").strip()
+    if err_tail:
+        return {"error": err_tail[:500]}
+    return {"error": f"Error: Sandbox exited with code {proc.returncode}"}
 
 
 # ==================== Tool 2: Current Time ====================
@@ -405,11 +556,11 @@ def _search_wikipedia(query: str, top_k: int, timeout: float = 7.0) -> List[Dict
     return out
 
 
-def tool_web_search(query: str, top_k: int = 3) -> Dict[str, Any]:
+def tool_web_search(query: str, top_k: int = 5) -> Dict[str, Any]:
     q = str(query or "").strip()
     if not q:
         return {"query": q, "results": [], "error": "搜索关键词为空"}
-    k = max(1, min(5, int(top_k or 3)))
+    k = max(1, min(8, int(top_k or 5)))
 
     errors: List[str] = []
     for source_name, fn in (
@@ -440,14 +591,15 @@ def execute_tool_call(name: str, arguments: Optional[Dict[str, Any]] = None) -> 
     if tool_name == "web_search":
         res = tool_web_search(
             query=str(args.get("query", "")),
-            top_k=int(args.get("top_k", 3) or 3),
+            top_k=int(args.get("top_k", 5) or 5),
         )
     elif tool_name == "get_current_time":
         res = tool_get_current_time(tz_name=args.get("timezone"))
-    elif tool_name == "calculator":
-        res = tool_calculator(expression=str(args.get("expression", "")))
+    elif tool_name == "code_sandbox":
+        raw_code = args.get("code") if "code" in args else args.get("script", "")
+        res = tool_code_sandbox(code=str(raw_code if raw_code is not None else ""))
     else:
-        res = {"error": f"未知工具：{tool_name}（可用工具：web_search, get_current_time, calculator）"}
+        res = {"error": f"未知工具：{tool_name}（可用工具：web_search, get_current_time, code_sandbox）"}
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     ok = "error" not in res or (tool_name == "web_search" and bool(res.get("results")))
@@ -460,14 +612,20 @@ def execute_tool_call(name: str, arguments: Optional[Dict[str, Any]] = None) -> 
     }
 
 
+def format_parallel_tool_responses(tool_outputs: Sequence[Dict[str, Any]]) -> str:
+    """Wrap one or more executed tool results into consecutive `<tool_response>` blocks."""
+    blocks: List[str] = []
+    for item in tool_outputs:
+        payload: Any = (
+            item["result"]
+            if (isinstance(item, dict) and "name" in item and "result" in item)
+            else item
+        )
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        blocks.append(f"<tool_response>\n{body}\n</tool_response>")
+    return "\n".join(blocks)
+
+
 def format_tool_response_message(tool_outputs: Sequence[Dict[str, Any]]) -> str:
     """Wrap one or more executed tool results into TinkMind's `<tool_response>` user message."""
-    if len(tool_outputs) == 1:
-        payload: Any = tool_outputs[0]["result"]
-    else:
-        payload = [
-            {"name": o["name"], "result": o["result"]}
-            for o in tool_outputs
-        ]
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    return f"<tool_response>\n{body}\n</tool_response>"
+    return format_parallel_tool_responses(tool_outputs)

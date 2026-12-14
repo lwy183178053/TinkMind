@@ -28,8 +28,10 @@ from myllm.serve.tools import (
     build_tools_system_prompt,
     format_tool_response_message,
     parse_tool_calls,
-    tool_calculator,
+    tool_code_sandbox,
 )
+
+_TOOL_RESP_BLOCK_RE = re.compile(r"<tool_response>\n(.*?)\n</tool_response>", re.DOTALL)
 
 
 def _user_turn_count(messages: List[Dict[str, str]]) -> int:
@@ -67,14 +69,16 @@ def test_sft_scenarios_format_parity_and_multiturn_tiers() -> None:
         "A", "B", "C", "D_tool", "D_topic_switch",
         "D_deep_multiturn", "D_ultra_deep_multiturn",
         "E_neg", "E_err", "identity", "long_context",
+        "P1_parallel", "P1_retry", "P1_tora_bpe",
+        "P1_effort_elastic", "P1_compact", "P1_hierarchy",
     }
     assert expected_scenarios.issubset(set(stats["by_scenario"].keys()))
 
     seen_keys: set[str] = set()
     round2_with_think = 0
-    round2_direct = 0
-    calc_verified = 0
+    sandbox_verified = 0
     ultra_deep_checked = 0
+    parallel_checked = 0
 
     for r in rows:
         msgs = r["messages"]
@@ -82,18 +86,25 @@ def test_sft_scenarios_format_parity_and_multiturn_tiers() -> None:
         assert key not in seen_keys, f"Duplicate SFT row found in {r['source']}"
         seen_keys.add(key)
 
-        if msgs[0]["role"] == "system":
+        if msgs[0]["role"] == "system" and r["scenario"] not in ("P1_effort_elastic", "P1_compact", "P1_hierarchy"):
             assert msgs[0]["content"] == tool_sys
+        if r["scenario"] == "P1_effort_elastic":
+            assert msgs[0]["role"] == "system"
+            assert re.search(r"(?:^|\n)Reasoning effort: (?:low|medium|high)$", msgs[0]["content"])
 
-        # Check multi-turn prior assistant history has zero <think> leakage
-        # (Round-0 <tool_call> in A/B/D_tool may include <think> to train enable_thinking=True;
-        # all conversational prior turns and all D_topic_switch/deep/ultra_deep prior turns strip <think>)
+        # Cross-turn <think> stripped before last real user turn; intra-turn <think> retained after it
+        last_real_user_idx = max(
+            i for i, m in enumerate(msgs)
+            if m["role"] == "user" and "<tool_response>" not in m["content"]
+        )
         asst_indices = [i for i, m in enumerate(msgs) if m["role"] == "assistant"]
         assert len(asst_indices) >= 1
-        for i in asst_indices[:-1]:
+        for i in asst_indices:
             c = msgs[i]["content"]
-            if "<tool_call>" not in c or r["scenario"] in ("D_topic_switch", "D_deep_multiturn", "D_ultra_deep_multiturn"):
-                assert "<think>" not in c and "</think>" not in c, f"Stale <think> in prior turn: {c}"
+            if i < last_real_user_idx:
+                assert "<think>" not in c and "</think>" not in c, f"Stale <think> in prior user turn: {c}"
+            else:
+                assert c.startswith("<think>\n") and "</think>\n" in c, f"Missing intra-turn <think> in {r['scenario']}: {c[:120]}"
 
         # Tool round bound check (per user turn <= MAX_TOOL_ROUNDS)
         tool_resp_indices = [i for i, m in enumerate(msgs) if m["role"] == "user" and "<tool_response>" in m["content"]]
@@ -113,7 +124,9 @@ def test_sft_scenarios_format_parity_and_multiturn_tiers() -> None:
             if role == "assistant":
                 assert not contains_refusal_cliche(content)
                 is_code = ("```" in content) or (r["source"] == "long_context_code_log")
-                assert compute_repetition_ratio(content) <= (0.75 if is_code else 0.25)
+                is_multi_tc = content.count("<tool_call>") >= 2
+                max_rep = 0.75 if is_code else (0.40 if is_multi_tc else 0.25)
+                assert compute_repetition_ratio(content) <= max_rep
 
                 if "<think>" in content or "</think>" in content:
                     m_th = re.match(r"^<think>\n(.*?)\n</think>\n(.+)$", content, re.DOTALL)
@@ -125,30 +138,43 @@ def test_sft_scenarios_format_parity_and_multiturn_tiers() -> None:
 
                 if "<tool_call>" in content:
                     calls = parse_tool_calls(content)
-                    assert len(calls) == 1
-                    call = calls[0]
-                    assert call["name"] in ("get_current_time", "calculator", "web_search")
-                    # Next message must be compact <tool_response>
+                    assert len(calls) >= 1
+                    if len(calls) > 1:
+                        parallel_checked += 1
+                    for call in calls:
+                        assert call["name"] in ("get_current_time", "code_sandbox", "web_search")
+                    # Next message must be consecutive compact <tool_response> blocks
                     assert i + 1 < len(msgs)
                     next_content = msgs[i + 1]["content"]
-                    assert next_content.startswith("<tool_response>\n") and next_content.endswith("\n</tool_response>")
-                    payload_str = next_content[len("<tool_response>\n") : -len("\n</tool_response>")]
-                    parsed_payload = json.loads(payload_str)
-                    expected_msg = format_tool_response_message([{"name": call["name"], "result": parsed_payload}])
+                    resp_bodies = _TOOL_RESP_BLOCK_RE.findall(next_content)
+                    assert len(resp_bodies) == len(calls)
+                    parsed_payloads = [json.loads(b) for b in resp_bodies]
+                    for payload in parsed_payloads:
+                        assert "ok" not in payload
+                    expected_msg = format_tool_response_message(
+                        [{"name": c["name"], "result": p} for c, p in zip(calls, parsed_payloads)]
+                    )
                     assert next_content == expected_msg
 
-                    if call["name"] == "calculator":
-                        calc_res = tool_calculator(call["arguments"]["expression"])
-                        assert parsed_payload == calc_res
-                        calc_verified += 1
+                    for call, parsed_payload in zip(calls, parsed_payloads):
+                        if (
+                            call["name"] == "code_sandbox"
+                            and "error" not in parsed_payload
+                            and "note" not in parsed_payload
+                            and r["scenario"] != "P1_retry"
+                        ):
+                            sb_res = tool_code_sandbox(call["arguments"]["code"])
+                            if "result" in parsed_payload and parsed_payload["result"] is not None:
+                                assert sb_res.get("result") == parsed_payload["result"]
+                            elif "stdout" in parsed_payload:
+                                assert sb_res.get("stdout") == parsed_payload["stdout"]
+                            sandbox_verified += 1
 
-        # Round-2 after <tool_response> parity check
+        # Round-2 after <tool_response> always-on <think> check
         if r["scenario"] in ("A", "B", "C") and tool_resp_indices:
             final_asst = msgs[-1]["content"]
-            if "<think>" in final_asst:
-                round2_with_think += 1
-            else:
-                round2_direct += 1
+            assert final_asst.startswith("<think>\n") and "</think>\n" in final_asst
+            round2_with_think += 1
 
         # Scenario E_neg must NEVER call tools or echo system prompt
         if r["scenario"] == "E_neg":
@@ -160,7 +186,6 @@ def test_sft_scenarios_format_parity_and_multiturn_tiers() -> None:
         if r["scenario"] == "D_ultra_deep_multiturn":
             u_turns = _user_turn_count(msgs)
             assert 13 <= u_turns <= 24
-            # Check Turn-1 project codename / port appears in the final recall answer
             t1_user = next(m["content"] for m in msgs if m["role"] == "user")
             final_asst = msgs[-1]["content"]
             m_port = re.search(r"\b([89]\d{3})\b", t1_user)
@@ -168,8 +193,9 @@ def test_sft_scenarios_format_parity_and_multiturn_tiers() -> None:
             assert m_port.group(1) in final_asst
             ultra_deep_checked += 1
 
-    assert round2_with_think > 0 and round2_direct > 0
-    assert calc_verified > 100
+    assert round2_with_think > 0
+    assert sandbox_verified > 100
+    assert parallel_checked > 30
     assert ultra_deep_checked > 50
 
 
@@ -281,21 +307,33 @@ def test_fullchain_dpo_categories_and_round2_parity() -> None:
     expected_cats = {
         "round1_tool", "round2_faithful", "tool_error",
         "anti_echo_trigger", "topic_switch", "anti_cliche",
+        "p1_parallel", "p1_retry", "p1_hierarchy",
     }
     assert set(stats["by_category"].keys()) == expected_cats
 
     seen: set[str] = set()
     loop_rej = 0
+    intra_turn_think_prompts = 0
     for r in rows:
         key = json.dumps({"p": r["prompt"], "c": r["chosen"], "r": r["rejected"]}, ensure_ascii=False, sort_keys=True)
         assert key not in seen
         seen.add(key)
 
-        for m in r["prompt"]:
+        prompt = r["prompt"]
+        last_real_user_idx = max(
+            i for i, m in enumerate(prompt)
+            if m["role"] == "user" and "<tool_response>" not in m["content"]
+        )
+        for idx_p, m in enumerate(prompt):
             if m["role"] == "assistant":
-                assert "<think>" not in m["content"] and "</think>" not in m["content"]
+                if idx_p < last_real_user_idx:
+                    assert "<think>" not in m["content"] and "</think>" not in m["content"]
+                else:
+                    assert "<think>" in m["content"] and "</think>" in m["content"]
+                    intra_turn_think_prompts += 1
             if m["role"] == "system":
-                assert m["content"] == tool_sys
+                if r["dpo_category"] != "p1_hierarchy":
+                    assert m["content"] == tool_sys
             else:
                 assert not contains_identity_contamination(m["content"])
 
@@ -305,10 +343,11 @@ def test_fullchain_dpo_categories_and_round2_parity() -> None:
         assert r["chosen"] != r["rejected"]
 
         if r["dpo_category"] == "round2_faithful":
-            assert any("<tool_response>" in m["content"] for m in r["prompt"])
+            assert any("<tool_response>" in m["content"] for m in prompt)
             if "<tool_call>" in r["rejected"]:
                 loop_rej += 1
 
+    assert intra_turn_think_prompts > 200
     assert loop_rej > 30
 
 
@@ -324,9 +363,15 @@ def test_full_scale_generation_counts_and_uniqueness() -> None:
     assert sft_stats["by_scenario"]["D_ultra_deep_multiturn"] == 1100
     assert sft_stats["by_scenario"]["E_neg"] == 700
     assert sft_stats["by_scenario"]["E_err"] == 500
-    assert sft_stats["by_scenario"]["identity"] == 300
+    assert sft_stats["by_scenario"]["identity"] == 220
+    assert sft_stats["by_scenario"]["P1_parallel"] == 450
+    assert sft_stats["by_scenario"]["P1_retry"] == 450
+    assert sft_stats["by_scenario"]["P1_tora_bpe"] == 550
+    assert sft_stats["by_scenario"]["P1_effort_elastic"] == 300
+    assert sft_stats["by_scenario"]["P1_compact"] == 450
+    assert sft_stats["by_scenario"]["P1_hierarchy"] == 400
     assert sft_stats["by_scenario"]["long_context"] == 3000
-    assert len(sft_rows) == 14800
+    assert len(sft_rows) == 17320
 
     dpo_rows, dpo_stats = generate_fullchain_dpo(seed=42, scale=1.0)
     assert dpo_stats["exact_dup_rows"] == 0
@@ -336,11 +381,14 @@ def test_full_scale_generation_counts_and_uniqueness() -> None:
     assert dpo_stats["by_category"]["anti_echo_trigger"] == 500
     assert dpo_stats["by_category"]["topic_switch"] == 500
     assert dpo_stats["by_category"]["anti_cliche"] == 300
+    assert dpo_stats["by_category"]["p1_parallel"] == 150
+    assert dpo_stats["by_category"]["p1_retry"] == 150
+    assert dpo_stats["by_category"]["p1_hierarchy"] == 200
     assert dpo_stats["prompt_has_tool_resp"] >= 900
-    assert len(dpo_rows) == 3300
+    assert len(dpo_rows) == 3800
 
-    # Verify zero canned <think>, 100% unique <think> blocks, and <= 5 sentence repeats across full set
-    assert 800 <= sft_stats["think_count"] <= 1450
+    # Always-on <think>: every SFT row has <think> on its current/final turn, zero canned phrases, <= 5 sentence repeats
+    assert sft_stats["think_count"] == len(sft_rows)
     canned_phrases = (
         "这是基础常识",
         "日常问候，无需调用",
@@ -356,6 +404,8 @@ def test_full_scale_generation_counts_and_uniqueness() -> None:
         "用户继续围绕",
         "直接清晰介绍 TinkMind",
         "直接自然回复",
+        "这个问题涉及具体的专有事实细节",
+        "这个问题不需要实时联网检索",
     )
     think_blocks: List[str] = []
     sent_counts: Counter[str] = Counter()
@@ -375,9 +425,6 @@ def test_full_scale_generation_counts_and_uniqueness() -> None:
                 sent_counts[ns] += 1
 
     for r in sft_rows:
-        # Chit-chat / identity / E_neg / E_err / D_topic_switch / D_tool / D_deep_multiturn must NOT have <think>
-        if r["scenario"] in ("E_neg", "E_err", "identity", "D_topic_switch", "D_tool", "D_deep_multiturn"):
-            assert not any("<think>" in m["content"] for m in r["messages"])
         for m in r["messages"]:
             if m["role"] == "assistant":
                 _collect_think(m["content"])
@@ -400,10 +447,14 @@ def test_tool_rlvr_generator_and_verifiers() -> None:
     assert stats["by_verifier_type"]["tool_response_faithful"] > 200
     assert stats["by_verifier_type"]["no_tool_call"] > 100
     assert stats["by_tool"]["get_current_time"] > 150
-    assert stats["by_tool"]["calculator"] > 150
+    assert stats["by_tool"]["code_sandbox"] > 150
+    assert stats["by_tool"].get("calculator", 0) == 0
     assert stats["by_tool"]["web_search"] > 100
 
     seen_ids: set[str] = set()
+    effort_rows = 0
+    retry_rows = 0
+    parallel_rows = 0
     for idx, r in enumerate(rows):
         assert r["id"] == f"grpo_tool_{idx:05d}"
         assert r["id"] not in seen_ids
@@ -412,23 +463,39 @@ def test_tool_rlvr_generator_and_verifiers() -> None:
         assert r["source"] == "rlvr_tool"
 
         prompt = r["prompt"]
-        assert prompt[0] == {"role": "system", "content": tool_sys}
-        for m in prompt:
+        assert prompt[0]["role"] == "system"
+        assert prompt[0]["content"].startswith(tool_sys)
+        last_real_user_idx = max(
+            i for i, m in enumerate(prompt)
+            if m["role"] == "user" and "<tool_response>" not in m["content"]
+        )
+        for idx_p, m in enumerate(prompt):
             if m["role"] == "assistant":
-                assert "<think>" not in m["content"] and "</think>" not in m["content"]
+                if idx_p < last_real_user_idx:
+                    assert "<think>" not in m["content"] and "</think>" not in m["content"]
+                else:
+                    assert "<think>" in m["content"] and "</think>" in m["content"]
             if m["role"] != "system":
                 assert not contains_identity_contamination(m["content"])
 
         ver = r["verifier"]
+        if ver.get("reasoning_effort"):
+            effort_rows += 1
+            assert prompt[0]["content"].endswith(f"\nReasoning effort: {ver['reasoning_effort']}")
+        if ver.get("allow_retry"):
+            retry_rows += 1
+        if ver.get("expected_tools"):
+            parallel_rows += 1
+
         vtype = ver["type"]
         if vtype == "tool_call":
             gt_obj = json.loads(r["ground_truth"])
             assert gt_obj["name"] == ver["expected_tool"]
-            for req in ver["required_arg_values"]:
-                assert req in json.dumps(gt_obj["arguments"], ensure_ascii=False)
-            if gt_obj["name"] == "calculator":
-                calc = tool_calculator(gt_obj["arguments"]["expression"])
-                assert calc["result"] == gt_obj["result"]
+            for req in ver.get("required_arg_values") or []:
+                assert req in r["ground_truth"]
+            if gt_obj["name"] == "code_sandbox" and not ver.get("expected_tools"):
+                sb = tool_code_sandbox(gt_obj["arguments"]["code"])
+                assert sb.get("result") == gt_obj["result"]
         elif vtype == "tool_response_faithful":
             assert any("<tool_response>" in m["content"] for m in prompt)
             for req in ver["required_values"]:
@@ -442,3 +509,5 @@ def test_tool_rlvr_generator_and_verifiers() -> None:
                 assert fb not in r["ground_truth"]
         else:
             pytest.fail(f"Unexpected verifier type: {vtype}")
+
+    assert effort_rows > 0 and retry_rows > 0 and parallel_rows > 0

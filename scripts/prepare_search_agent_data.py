@@ -321,11 +321,29 @@ def _build_cmrc2018_samples(max_samples: int, seed: int) -> List[Dict]:
         ans = str(ans_list[0]).strip() if ans_list else ""
         if len(q) < 6 or len(ctx) < 40 or not ans:
             continue
+        title = str(row.get("title", "中文百科资料")).strip()[:40] or "中文百科资料"
         snippet = ctx[:550].replace("\n", " ")
         query = q.rstrip("？?。.")[:48]
+        q_short = q[:36]
         tool_resp = json.dumps(
-            {"results": [{"title": str(row.get("title", "中文百科资料"))[:40], "snippet": snippet}]},
+            {"results": [{"title": title, "snippet": snippet}]},
             ensure_ascii=False,
+        )
+        r1_think = rng.choice(
+            [
+                f"用户询问「{q_short}」，属于具体百科事实核查，先检索关键词「{query[:28]}」确认原文依据。",
+                f"针对「{q_short}」涉及的特定条目信息，需调用 `web_search` 查询「{query[:28]}」以核对确切答案。",
+                f"为确保回答「{q_short}」的准确性，先通过 `web_search` 搜索「{query[:28]}」核实相关背景。",
+                f"需要查证「{q_short}」对应的具体出处，用 `web_search` 检索「{query[:28]}」。",
+            ]
+        )
+        r2_think = rng.choice(
+            [
+                f"《{title}》条目摘要中已明确提到「{ans}」，可据此直接给出针对「{q_short}」的准确答复。",
+                f"核对检索返回的《{title}》内容，确认问题「{q_short}」对应的答案要点为「{ans}」。",
+                f"从「{query[:24]}」的搜索结果中提取到关键事实「{ans}」，信息充分且与提问匹配。",
+                f"已从《{title}》片段核实结论「{ans}」，无需二次检索，直接整理输出。",
+            ]
         )
         out.append(
             {
@@ -336,7 +354,7 @@ def _build_cmrc2018_samples(max_samples: int, seed: int) -> List[Dict]:
                     {
                         "role": "assistant",
                         "content": (
-                            f"<think>\n这个问题涉及具体的专有事实细节，我需要先调用 `web_search` 核实准确资料，避免凭印象误答。\n</think>\n"
+                            f"<think>\n{r1_think}\n</think>\n"
                             f'<tool_call>\n{json.dumps({"name": "web_search", "arguments": {"query": query, "top_k": 3}}, ensure_ascii=False)}\n</tool_call>'
                         ),
                     },
@@ -344,7 +362,7 @@ def _build_cmrc2018_samples(max_samples: int, seed: int) -> List[Dict]:
                     {
                         "role": "assistant",
                         "content": (
-                            f"<think>\n检索到的资料已经给出了明确依据，答案是“{ans}”。下面基于检索结果直接准确回复。\n</think>\n"
+                            f"<think>\n{r2_think}\n</think>\n"
                             f"根据检索到的资料，答案是：**{ans}**。"
                         ),
                     },
@@ -391,14 +409,36 @@ def _build_hotpotqa_multihop_samples(max_samples: int, seed: int) -> List[Dict]:
         r1 = json.dumps({"results": [{"title": t1, "snippet": s1}]}, ensure_ascii=False)
         r2 = json.dumps({"results": [{"title": t2, "snippet": s2}]}, ensure_ascii=False)
         use_zh_wrapper = rng.random() < 0.35
+        q_short = q[:48]
         if use_zh_wrapper:
+            th1 = rng.choice(
+                [
+                    f"问题「{q_short}」需要分步核验实体关系，先检索「{t1}」获取第一段线索。",
+                    f"为解答「{q_short}」，先用 `web_search` 查明「{t1}」的关联信息。",
+                    f"拆解问题「{q_short}」：第一步先搜索「{t1}」定位桥接事实。",
+                ]
+            )
+            th2 = rng.choice(
+                [
+                    f"根据「{t1}」返回的资料，进一步需要核实「{t2}」的具体细节才能得出最终结论。",
+                    f"第一轮检索已定位到关联条目，继续调用 `web_search` 查询「{t2}」补全证据链。",
+                    f"已掌握「{t1}」相关信息，接下来检索「{t2}」以确认「{q_short}」所需的第二环事实。",
+                ]
+            )
+            th3 = rng.choice(
+                [
+                    f"结合「{t1}」与「{t2}」两份检索片段，证据已对应清晰，最终答案确认为 {ans}。",
+                    f"对比「{t1}」和「{t2}」的查证内容，可以准确回答「{q_short}」的答案为 {ans}。",
+                    f"两轮检索结果互为印证（{t1} → {t2}），直接汇总输出结论 {ans}。",
+                ]
+            )
             messages = [
                 {"role": "system", "content": SYSTEM_WITH_SEARCH_ZH},
                 {"role": "user", "content": f"请查证并回答这个问题：{q}"},
                 {
                     "role": "assistant",
                     "content": (
-                        f"<think>\n这是一个需要串联多条外部事实才能确认的问题，我先调用 `web_search` 检索「{t1}」。\n</think>\n"
+                        f"<think>\n{th1}\n</think>\n"
                         f'<tool_call>\n{json.dumps({"name": "web_search", "arguments": {"query": t1, "top_k": 3}}, ensure_ascii=False)}\n</tool_call>'
                     ),
                 },
@@ -406,7 +446,7 @@ def _build_hotpotqa_multihop_samples(max_samples: int, seed: int) -> List[Dict]:
                 {
                     "role": "assistant",
                     "content": (
-                        f"<think>\n第一条检索定位到了关联线索，接下来再调用一次 `web_search` 核实「{t2}」以补齐完整证据。\n</think>\n"
+                        f"<think>\n{th2}\n</think>\n"
                         f'<tool_call>\n{json.dumps({"name": "web_search", "arguments": {"query": t2, "top_k": 3}}, ensure_ascii=False)}\n</tool_call>'
                     ),
                 },
@@ -414,19 +454,40 @@ def _build_hotpotqa_multihop_samples(max_samples: int, seed: int) -> List[Dict]:
                 {
                     "role": "assistant",
                     "content": (
-                        f"<think>\n综合两轮检索结果，两条事实线索已经闭环，确切答案是 {ans}。\n</think>\n"
+                        f"<think>\n{th3}\n</think>\n"
                         f"综合两轮联网核验结果（来源：《{t1}》与《{t2}》），答案是：**{ans}**。"
                     ),
                 },
             ]
         else:
+            th1 = rng.choice(
+                [
+                    f"To answer '{q_short}', I first need factual context on '{t1}' via web_search.",
+                    f"This multi-hop question involves '{t1}' first; let me search for '{t1}' before drawing conclusions.",
+                    f"Step 1 for '{q_short}': query web_search for '{t1}' to uncover the bridge fact.",
+                ]
+            )
+            th2 = rng.choice(
+                [
+                    f"The '{t1}' snippet points toward '{t2}'. Now search for '{t2}' to verify the second hop.",
+                    f"With '{t1}' reviewed, I still need specifics from '{t2}' to answer '{q_short}'.",
+                    f"Hop 1 on '{t1}' gives the link; next call web_search on '{t2}' to complete the evidence.",
+                ]
+            )
+            th3 = rng.choice(
+                [
+                    f"Synthesizing evidence from '{t1}' and '{t2}' confirms the exact answer is {ans}.",
+                    f"Both '{t1}' and '{t2}' align on the answer '{ans}' for '{q_short}'.",
+                    f"Verified from '{t1}' followed by '{t2}' that the answer is {ans}.",
+                ]
+            )
             messages = [
                 {"role": "system", "content": SYSTEM_WITH_SEARCH_EN},
                 {"role": "user", "content": q},
                 {
                     "role": "assistant",
                     "content": (
-                        f"<think>\nThis requires verifying specific multi-hop facts. I should search for '{t1}' first rather than guessing.\n</think>\n"
+                        f"<think>\n{th1}\n</think>\n"
                         f'<tool_call>\n{json.dumps({"name": "web_search", "arguments": {"query": t1, "top_k": 3}}, ensure_ascii=False)}\n</tool_call>'
                     ),
                 },
@@ -434,7 +495,7 @@ def _build_hotpotqa_multihop_samples(max_samples: int, seed: int) -> List[Dict]:
                 {
                     "role": "assistant",
                     "content": (
-                        f"<think>\nNow I need the second piece of evidence regarding '{t2}' to answer accurately.\n</think>\n"
+                        f"<think>\n{th2}\n</think>\n"
                         f'<tool_call>\n{json.dumps({"name": "web_search", "arguments": {"query": t2, "top_k": 3}}, ensure_ascii=False)}\n</tool_call>'
                     ),
                 },
@@ -442,7 +503,7 @@ def _build_hotpotqa_multihop_samples(max_samples: int, seed: int) -> List[Dict]:
                 {
                     "role": "assistant",
                     "content": (
-                        f"<think>\nCombining both verified search snippets gives the exact answer: {ans}.\n</think>\n"
+                        f"<think>\n{th3}\n</think>\n"
                         f"Based on the verified search results for **{t1}** and **{t2}**, the answer is **{ans}**."
                     ),
                 },
@@ -481,6 +542,15 @@ def _build_direct_answer_calibration(max_samples: int, seed: int) -> List[Dict]:
 
     rng.shuffle(pool)
     for u, a in pool[:max_samples]:
+        u_snip = u.replace("\n", " ")[:32]
+        th = rng.choice(
+            [
+                f"用户围绕「{u_snip}」进行创作或常规交流，无需外部搜索，直接组织清晰回复。",
+                f"针对「{u_snip}」这类常识与表达请求，依托已有语言能力直接作答即可。",
+                f"「{u_snip}」不涉及实时动态数据查询，直接给出自然贴切的回答。",
+                f"分析请求「{u_snip}」，属于直接问答/写作范畴，无需调用联网检索工具。",
+            ]
+        )
         out.append(
             {
                 "regime": "direct_no_search",
@@ -489,7 +559,7 @@ def _build_direct_answer_calibration(max_samples: int, seed: int) -> List[Dict]:
                     {"role": "user", "content": u},
                     {
                         "role": "assistant",
-                        "content": f"<think>\n这个问题不需要实时联网检索，可直接作答。\n</think>\n{a}",
+                        "content": f"<think>\n{th}\n</think>\n{a}",
                     },
                 ],
             }

@@ -182,14 +182,14 @@ def test_relay_worker_chat_stream_and_non_stream() -> None:
             {"type": "delta", "delta": "</think>\nHi ", "exit_step": 2},
             {
                 "type": "delta",
-                "delta": '<tool_call>\n{"name":"calculator","arguments":{"expression":"6*7"}}\n</tool_call>',
+                "delta": '<tool_call>\n{"name":"code_sandbox","arguments":{"code":"return 6*7;"}}\n</tool_call>',
                 "exit_step": 2,
             },
             {
                 "type": "done",
                 "prompt_tokens": 25,
                 "completion_tokens": 18,
-                "raw_text": 'step1</think>\nHi <tool_call>\n{"name":"calculator","arguments":{"expression":"6*7"}}\n</tool_call>',
+                "raw_text": 'step1</think>\nHi <tool_call>\n{"name":"code_sandbox","arguments":{"code":"return 6*7;"}}\n</tool_call>',
                 "finish_reason": "stop",
                 "avg_exit_steps": 1.75,
                 "exit_distribution": [0.25, 0.75],
@@ -273,8 +273,8 @@ def test_relay_worker_chat_stream_and_non_stream() -> None:
         tc_chunks = [c for c in s_chunks if "tool_calls" in c]
         assert len(tc_chunks) == 1
         assert tc_chunks[0]["tool_calls"][0]["index"] == 0
-        assert tc_chunks[0]["tool_calls"][0]["function"]["name"] == "calculator"
-        assert json.loads(tc_chunks[0]["tool_calls"][0]["function"]["arguments"]) == {"expression": "6*7"}
+        assert tc_chunks[0]["tool_calls"][0]["function"]["name"] == "code_sandbox"
+        assert json.loads(tc_chunks[0]["tool_calls"][0]["function"]["arguments"]) == {"code": "return 6*7;"}
 
         done = s_done[0]
         assert done["finish_reason"] == "tool_calls"
@@ -662,14 +662,14 @@ def test_relay_worker_responses_req_stream_nonstream_tools_and_errors() -> None:
             {"type": "delta", "delta": "</think>\n", "exit_step": 2},
             {
                 "type": "delta",
-                "delta": '<tool_call>\n{"name":"calculator","arguments":{"expression":"6*7"}}\n</tool_call>',
+                "delta": '<tool_call>\n{"name":"code_sandbox","arguments":{"code":"return 6*7;"}}\n</tool_call>',
                 "exit_step": 1,
             },
             {
                 "type": "done",
                 "prompt_tokens": 30,
                 "completion_tokens": 12,
-                "raw_text": 'think step1</think>\n<tool_call>\n{"name":"calculator","arguments":{"expression":"6*7"}}\n</tool_call>',
+                "raw_text": 'think step1</think>\n<tool_call>\n{"name":"code_sandbox","arguments":{"code":"return 6*7;"}}\n</tool_call>',
                 "finish_reason": "stop",
                 "avg_exit_steps": 1.6,
                 "exit_distribution": [0.4, 0.6],
@@ -701,8 +701,8 @@ def test_relay_worker_responses_req_stream_nonstream_tools_and_errors() -> None:
                                 "tools": [
                                     {
                                         "type": "function",
-                                        "name": "calculator",
-                                        "description": "calc",
+                                        "name": "code_sandbox",
+                                        "description": "sandbox",
                                         "parameters": {"type": "object"},
                                     }
                                 ],
@@ -803,7 +803,7 @@ def test_relay_worker_responses_req_stream_nonstream_tools_and_errors() -> None:
         assert done_resp["tinkmind"]["avg_exit_steps"] == 1.6
         assert done_resp["tinkmind"]["early_exit_threshold"] == 0.92
         assert [it["type"] for it in done_resp["output"]] == ["reasoning", "function_call"]
-        assert done_resp["output"][1]["name"] == "calculator"
+        assert done_resp["output"][1]["name"] == "code_sandbox"
 
         # Non-streaming assertions: ONLY responses_done, zero responses_event frames
         assert [f["type"] for f in non_stream_frames] == ["responses_done"]

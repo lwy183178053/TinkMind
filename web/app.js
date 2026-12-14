@@ -16,7 +16,7 @@
   const TOOL_LABELS = {
     web_search: "联网搜索",
     get_current_time: "当前时间",
-    calculator: "科学计算",
+    code_sandbox: "代码沙箱",
   };
 
   const BASE_EXAMPLE_PROMPTS = [
@@ -352,7 +352,7 @@
   function formatToolPreview(name, args) {
     if (!args || typeof args !== "object") return "";
     if (name === "web_search" && args.query) return String(args.query);
-    if (name === "calculator" && args.expression) return String(args.expression);
+    if (name === "code_sandbox" && args.code) return String(args.code).slice(0, 80);
     if (name === "get_current_time") return String(args.timezone || "Asia/Shanghai");
     const keys = Object.keys(args);
     if (keys.length === 0) return "";

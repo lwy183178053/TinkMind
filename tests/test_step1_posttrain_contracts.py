@@ -581,15 +581,20 @@ def test_generate_tool_rlvr_difficulty_error_recovery_and_ground_truths() -> Non
         vtype = ver["type"]
         if vtype == "tool_call":
             gt_obj = json.loads(r["ground_truth"])
-            completion = "<tool_call>\n" + json.dumps(
-                {"name": gt_obj["name"], "arguments": gt_obj["arguments"]},
-                ensure_ascii=False,
-            ) + "\n</tool_call>"
+            calls_list = gt_obj.get("parallel_calls") or [
+                {"name": gt_obj["name"], "arguments": gt_obj["arguments"]}
+            ]
+            tc_str = "\n".join(
+                "<tool_call>\n" + json.dumps({"name": c["name"], "arguments": c["arguments"]}, ensure_ascii=False) + "\n</tool_call>"
+                for c in calls_list
+            )
+            completion = "<think>\nAnalyze the request and invoke the required tool(s) accurately.\n</think>\n" + tc_str
         else:
-            completion = r["ground_truth"]
+            completion = "<think>\nReview the provided context and synthesize an accurate answer.\n</think>\n" + r["ground_truth"]
 
-        _, task_r, _ = verify_rlvr_completion(completion, ver)
+        _, task_r, fmt_r = verify_rlvr_completion(completion, ver)
         assert task_r == 1.0, f"Ground truth failed verifier for {r['id']} ({vtype}): {r}"
+        assert fmt_r == 1.0, f"Always-on <think> format failed for {r['id']}"
 
         # Detect tool-error-recovery prompts and assert refusal slop scores 0.0
         prompt_text = "\n".join(m.get("content", "") for m in r["prompt"])
@@ -605,11 +610,13 @@ def test_generate_tool_rlvr_difficulty_error_recovery_and_ground_truths() -> Non
     assert diff_counts["hard"] > 0
     assert stats["by_difficulty"] == diff_counts
     assert error_recovery_rows > 0
+    assert stats["by_tool"].get("calculator", 0) == 0
+    assert stats["by_tool"].get("code_sandbox", 0) > 0
 
 
 def test_generate_fullchain_dpo_has_think_chosen_and_passes_hygiene() -> None:
     rows, stats = generate_fullchain_dpo(seed=42, scale=1.0)
-    assert len(rows) == stats["total"] == 3300
+    assert len(rows) == stats["total"] == 3800
 
     think_c = 0
     for r in rows:

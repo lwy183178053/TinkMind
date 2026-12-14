@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from functools import partial
+import json
 import logging
 from pathlib import Path
 import time
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 from torch.utils.data import DataLoader, Dataset
@@ -72,6 +73,99 @@ def _pack_sorted_microbatches(
     if cur:
         groups.append(cur)
     return groups
+
+
+def _resolve_pretrain_replay_dataset(
+    proc_dir: Path,
+) -> Tuple[Optional[Dataset], Optional[str], List[Path]]:
+    """
+    Discover pretrain replay data for Stage 2 SFT.
+
+    Searches `proc_dir` completely first (`pretrain_train_meta.json`, bucket manifests,
+    `bucket_*/pretrain_train_meta.json`) before falling back to `proc_dir.parent` (`data/`).
+    """
+    repo_root = Path(__file__).resolve().parents[3]
+    search_roots: List[Path] = [proc_dir]
+    if proc_dir.parent != proc_dir:
+        search_roots.append(proc_dir.parent)
+
+    searched_paths: List[Path] = []
+    for root in search_roots:
+        pre_meta = root / "pretrain_train_meta.json"
+        searched_paths.append(pre_meta)
+        if pre_meta.is_file():
+            ds = open_pretrain_dataset(root, split="train")
+            if ds is not None:
+                return ds, str(root), searched_paths
+
+        for cand_name in ("pretrain_buckets.json", "replay_buckets.json", "buckets.json"):
+            cand_json = root / cand_name
+            searched_paths.append(cand_json)
+            if not cand_json.is_file():
+                continue
+            try:
+                manifest = json.loads(cand_json.read_text(encoding="utf-8"))
+                raw_buckets = manifest.get("buckets") if isinstance(manifest, dict) else manifest
+            except Exception as exc:
+                logger.warning("[SFT] Failed to parse pretrain manifest %s: %s", cand_json, exc)
+                continue
+            if not isinstance(raw_buckets, list) or not raw_buckets:
+                continue
+
+            resolved_dirs: List[Path] = []
+            seen_dirs: set[str] = set()
+            for entry in raw_buckets:
+                raw_entry = (
+                    entry.get("path") or entry.get("dir")
+                    if isinstance(entry, dict)
+                    else str(entry)
+                )
+                if not raw_entry:
+                    continue
+                b_path = Path(str(raw_entry))
+                cands = (
+                    [b_path]
+                    if b_path.is_absolute()
+                    else [
+                        cand_json.parent / b_path,
+                        repo_root / b_path,
+                        Path.cwd() / b_path,
+                        cand_json.parent / b_path.name,
+                    ]
+                )
+                for cand_dir in cands:
+                    if (cand_dir / "pretrain_train_meta.json").is_file():
+                        key = str(cand_dir.resolve()).lower()
+                        if key not in seen_dirs:
+                            seen_dirs.add(key)
+                            resolved_dirs.append(cand_dir)
+                        break
+
+            if resolved_dirs:
+                # Prefer bucket_4k / bucket_8k ordering first when concatenating multiple shards
+                def _bucket_rank(p: Path) -> Tuple[int, str]:
+                    n = p.name.lower()
+                    if "4k" in n:
+                        return (0, n)
+                    if "8k" in n:
+                        return (1, n)
+                    return (2, n)
+
+                resolved_dirs.sort(key=_bucket_rank)
+                ds = open_pretrain_dataset(resolved_dirs, split="train")
+                if ds is not None:
+                    desc = f"{cand_json} ({', '.join(d.name for d in resolved_dirs)})"
+                    return ds, desc, searched_paths
+
+        bucket_pattern = root / "bucket_*" / "pretrain_train_meta.json"
+        searched_paths.append(bucket_pattern)
+        bucket_metas = sorted(root.glob("bucket_*/pretrain_train_meta.json"), key=lambda p: p.parent.name)
+        if bucket_metas:
+            ds = open_pretrain_dataset(root, split="train")
+            if ds is not None:
+                return ds, str(root), searched_paths
+
+    return None, None, searched_paths
 
 
 def build_full_param_groups(
@@ -226,22 +320,20 @@ class SFTTrainer:
                 pad_to_max_len=False,
                 tokenizer=self.tokenizer,
             )
-            pre_ds: Optional[Dataset] = None
-            pre_meta = proc_dir / "pretrain_train_meta.json"
-            if pre_meta.exists() or any(proc_dir.glob("bucket_*/pretrain_train_meta.json")):
-                pre_ds = open_pretrain_dataset(proc_dir, split="train")
-            else:
-                for cand_name in ("pretrain_buckets.json", "replay_buckets.json", "buckets.json"):
-                    cand_json = proc_dir / cand_name
-                    if cand_json.is_file():
-                        pre_ds = open_pretrain_dataset(cand_json, split="train")
-                        break
-            if float(self.tcfg.sft_replay_ratio) > 0.0 and pre_ds is None:
-                logger.warning(
-                    "[SFT] sft_replay_ratio=%.4f > 0, but no pretrain replay dataset/buckets were found under %s; "
-                    "pretrain replay is disabled (0%% replay).",
+            pre_ds, replay_src, searched_paths = _resolve_pretrain_replay_dataset(proc_dir)
+            if pre_ds is not None:
+                logger.info(
+                    "[SFT] Loaded pretrain replay source: %s (total_seqs=%d, replay_ratio=%.4f)",
+                    replay_src,
+                    len(pre_ds),
                     float(self.tcfg.sft_replay_ratio),
-                    proc_dir,
+                )
+            elif float(self.tcfg.sft_replay_ratio) > 0.0:
+                logger.warning(
+                    "[SFT] sft_replay_ratio=%.4f > 0, but no pretrain replay dataset/buckets were found "
+                    "(searched: %s); pretrain replay is disabled (0%% replay).",
+                    float(self.tcfg.sft_replay_ratio),
+                    ", ".join(str(p) for p in searched_paths),
                 )
             train_dataset = SFTReplayDataset(
                 sft_dataset=sft_ds,

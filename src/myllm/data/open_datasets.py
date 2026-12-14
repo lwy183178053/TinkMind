@@ -1192,7 +1192,7 @@ def collect_open_sft(
             extractor = _extract_smoltalk_messages
             src_tag = "hf_smoltalk"
             base_cat = "chat"
-            max_scan = max(target * 12, 120000) if offline_sources is None else None
+            max_scan = max(target * 25, 250000) if offline_sources is None else None
         elif src_key == "code_sft":
             extractor = _extract_code_messages
             src_tag = "hf_code_sft"
@@ -1214,11 +1214,19 @@ def collect_open_sft(
         b_2_5: List[Dict[str, Any]] = []
         b_long: List[Dict[str, Any]] = []
         b_std: List[Dict[str, Any]] = []
-        seen_counts = {"13plus": 0, "6_12": 0, "2_5": 0, "long": 0, "std": 0}
+        b_syschat: List[Dict[str, Any]] = []
+        b_summarize: List[Dict[str, Any]] = []
+        seen_counts = {"13plus": 0, "6_12": 0, "2_5": 0, "long": 0, "std": 0, "syschat": 0, "summarize": 0}
+        syschat_quota = min(int(round(target * 0.24)), 2500) if (src_key == "smoltalk" and target >= 4) else 0
+        summarize_quota = min(int(round(target * 0.19)), 2000) if (src_key == "smoltalk" and target >= 4) else 0
 
         try:
             for raw_row in _open_sft_source_iter(src_key, cache_path, offline_sources, max_scan=max_scan):
                 st["seen"] += 1
+                raw_subsource = str(raw_row.get("source") or "").strip().lower() if src_key == "smoltalk" else ""
+                if src_key == "smoltalk" and raw_subsource == "apigen-80k":
+                    st["dropped_invalid"] += 1
+                    continue
                 msgs = extractor(raw_row)
                 if not msgs:
                     st["dropped_invalid"] += 1
@@ -1275,7 +1283,13 @@ def collect_open_sft(
                     st["dropped_near_dup"] += 1
                     continue
 
-                if n_user >= 13:
+                if src_key == "smoltalk" and raw_subsource == "systemchats-30k" and syschat_quota > 0:
+                    seen_counts["syschat"] += 1
+                    _reservoir_add(b_syschat, rec, max(syschat_quota * 2, syschat_quota), seen_counts["syschat"], rng)
+                elif src_key == "smoltalk" and raw_subsource == "smol-summarize" and summarize_quota > 0:
+                    seen_counts["summarize"] += 1
+                    _reservoir_add(b_summarize, rec, max(summarize_quota * 2, summarize_quota), seen_counts["summarize"], rng)
+                elif n_user >= 13:
                     seen_counts["13plus"] += 1
                     _reservoir_add(b_13plus, rec, target, seen_counts["13plus"], rng)
                 elif n_user >= 6:
@@ -1305,9 +1319,11 @@ def collect_open_sft(
                             break
                     elif src_key == "smoltalk":
                         if (
-                            len(b_13plus) + len(b_6_12) >= int(target * 0.35)
-                            and len(b_2_5) >= int(target * 0.50)
-                            and len(b_std) >= int(target * 0.30)
+                            len(b_syschat) >= syschat_quota
+                            and len(b_summarize) >= summarize_quota
+                            and len(b_13plus) + len(b_6_12) >= int(target * 0.25)
+                            and len(b_2_5) >= int(target * 0.30)
+                            and len(b_std) >= int(target * 0.15)
                         ):
                             break
                     elif src_key == "code_sft":
@@ -1322,9 +1338,24 @@ def collect_open_sft(
             st["error"] = str(exc)[:200]
 
         # Assemble up to `target` respecting priority:
-        # 1) Deep multi-turn (13+, 6-12), 2) 2-5 turn,
-        # 3) For CoT: balanced concise (<=3K) & medium (3K-18K); for others: long + std
+        # 1) Reserved smoltalk sub-pools (`systemchats-30k`, `smol-summarize`)
+        # 2) Deep multi-turn (13+, 6-12), 3) 2-5 turn,
+        # 4) For CoT: balanced concise (<=3K) & medium (3K-18K); for others: long + std
         picked: List[Dict[str, Any]] = []
+        used_sys = 0
+        used_sum = 0
+        if src_key == "smoltalk":
+            if syschat_quota > 0 and b_syschat:
+                # Prioritize multi-turn systemchats-30k first
+                b_syschat.sort(key=lambda r: _count_user_turns(r["messages"]), reverse=True)
+                take_sys = b_syschat[: min(syschat_quota, target - len(picked))]
+                picked.extend(take_sys)
+                used_sys = len(take_sys)
+            if summarize_quota > 0 and b_summarize and len(picked) < target:
+                take_sum = b_summarize[: min(summarize_quota, target - len(picked))]
+                picked.extend(take_sum)
+                used_sum = len(take_sum)
+
         for pool in (b_13plus, b_6_12, b_2_5):
             if len(picked) >= target:
                 break
@@ -1357,6 +1388,22 @@ def collect_open_sft(
                 # Top up with any remaining b_long if b_std wasn't enough
                 already_long = min(len(b_long), target if src_key == "longalign" else max(1, int(round(target * 0.45))))
                 picked.extend(b_long[already_long : already_long + (target - len(picked))])
+
+            if src_key == "smoltalk":
+                if len(picked) < target and len(b_syschat) > used_sys:
+                    extra_sys = b_syschat[used_sys : used_sys + (target - len(picked))]
+                    picked.extend(extra_sys)
+                    used_sys += len(extra_sys)
+                if len(picked) < target and len(b_summarize) > used_sum:
+                    extra_sum = b_summarize[used_sum : used_sum + (target - len(picked))]
+                    picked.extend(extra_sum)
+                    used_sum += len(extra_sum)
+                st["sub_pools"] = {
+                    "systemchats-30k": used_sys,
+                    "smol-summarize": used_sum,
+                    "systemchats_seen": seen_counts["syschat"],
+                    "summarize_seen": seen_counts["summarize"],
+                }
 
         st["kept"] = len(picked)
         per_source_stats[src_key] = st

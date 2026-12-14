@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import ast
+from collections import Counter
 from fractions import Fraction
+import functools
 import json
 import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,7 +17,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from torch.utils.data import Dataset
 
-from ..serve.tools import parse_tool_calls, tool_calculator
+from ..serve.tools import parse_tool_calls
 from .tokenizer import BilingualTokenizer
 
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
@@ -81,12 +85,10 @@ def strip_think_tags(text: str) -> str:
 
 def score_think_format(completion: str, verifier_type: str = "") -> float:
     """
-    Score `<think>...</think>` structural validity in `[0.0, 1.0]`.
-      - Malformed / unclosed / nested `<think>` tags -> `0.0`
-      - Clean leading balanced `<think>...</think>` with >= 12-char reasoning and non-empty
+    Score always-on `<think>...</think>` structural validity in `[0.0, 1.0]`.
+      - Missing `<think>`/`</think>`, malformed/unclosed/nested tags, or `<tool_call>` inside `<think>` -> `0.0`
+      - Clean leading balanced `<think>...</think>` with `>= 15`-char reasoning and non-empty
         visible answer (or valid `<tool_call>`) -> `1.0`
-      - Clean direct answer without `<think>` tags -> `1.0` for `tool_call`/`no_tool_call`,
-        else `0.5` (valid fast response, gently preferring structured reasoning on math/code).
     """
     text = str(completion or "").strip()
     if not text:
@@ -94,9 +96,7 @@ def score_think_format(completion: str, verifier_type: str = "") -> float:
     n_open = text.count("<think>")
     n_close = text.count("</think>")
     if n_open == 0 and n_close == 0:
-        if verifier_type in ("tool_call", "no_tool_call", "tool_response_faithful"):
-            return 1.0
-        return 0.5
+        return 0.0
     if n_open != 1 or n_close != 1:
         return 0.0
     if not text.startswith("<think>"):
@@ -104,11 +104,52 @@ def score_think_format(completion: str, verifier_type: str = "") -> float:
     end_idx = text.find("</think>")
     think_body = text[len("<think>") : end_idx].strip()
     post_body = text[end_idx + len("</think>") :].strip()
-    if len(think_body) < 12 or not post_body:
+    if len(think_body) < 15 or not post_body:
+        return 0.0
+    if "<tool_call>" in think_body or "</tool_call>" in think_body:
         return 0.0
     if "<think>" in post_body or "</think>" in post_body:
         return 0.0
     return 1.0
+
+
+def score_effort_length(completion: str, effort: str) -> float:
+    """
+    Bounded effort-aware length shaping in `[-0.15, +0.15]` applied ONLY when `task_r > 0`.
+      - `low`: rewards concise `<think>` (`<= 400` chars), gently penalizes verbose `> 800` chars
+      - `medium`: rewards balanced `<think>` (`150..1200` chars)
+      - `high`: rewards thorough `<think>` (`>= 300` chars), penalizes ultra-short `< 100` chars
+    """
+    eff = str(effort or "").strip().lower()
+    if eff not in ("low", "medium", "high"):
+        return 0.0
+    text = str(completion or "").strip()
+    m = _THINK_BLOCK_RE.search(text)
+    if not m:
+        return 0.0
+    n_chars = len(m.group(1).strip())
+    if eff == "low":
+        if n_chars <= 400:
+            return 0.10
+        if n_chars <= 800:
+            return 0.0
+        if n_chars <= 1200:
+            return -0.08
+        return -0.15
+    if eff == "medium":
+        if 150 <= n_chars <= 1200:
+            return 0.05
+        if n_chars < 60:
+            return -0.05
+        if n_chars > 2500:
+            return -0.10
+        return 0.0
+    # high
+    if n_chars >= 300:
+        return 0.10
+    if n_chars >= 100:
+        return 0.0
+    return -0.15
 
 
 def _extract_last_boxed(text: str) -> Optional[str]:
@@ -557,6 +598,274 @@ def _verify_python_unittest(completion: str, verifier: Dict[str, Any], timeout_s
     return 0.0
 
 
+_NODE_SANDBOX_RUNNER = r"""
+const vm = require("node:vm");
+const fs = require("node:fs");
+const code = fs.readFileSync(0, "utf8");
+const logs = [];
+const fmtArg = (v) => {
+  if (typeof v === "bigint") return v.toString();
+  if (typeof v === "string") return v;
+  if (v === undefined) return "undefined";
+  try {
+    return JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x));
+  } catch {
+    return String(v);
+  }
+};
+const safeVal = (v, seen = new WeakSet()) => {
+  if (v === null || v === undefined) return v;
+  const t = typeof v;
+  if (t === "boolean" || t === "string") return v;
+  if (t === "number") return Number.isFinite(v) ? v : String(v);
+  if (t === "bigint") return v.toString();
+  if (t === "function") return "[Function]";
+  if (t === "symbol") return String(v);
+  if (t === "object") {
+    if (seen.has(v)) return "[Circular]";
+    seen.add(v);
+    if (Array.isArray(v)) return v.map((x) => safeVal(x, seen));
+    if (v instanceof Date) return v.toISOString();
+    if (v instanceof RegExp) return String(v);
+    const out = {};
+    for (const k of Object.keys(v)) out[k] = safeVal(v[k], seen);
+    return out;
+  }
+  return String(v);
+};
+const sandbox = {
+  Math, Number, BigInt, String, Boolean, Array, Object, JSON, Date, RegExp, Map, Set,
+  parseInt, parseFloat, isNaN, isFinite,
+  console: {
+    log: (...a) => { logs.push(a.map(fmtArg).join(" ")); },
+    warn: (...a) => { logs.push(a.map(fmtArg).join(" ")); },
+    error: (...a) => { logs.push(a.map(fmtArg).join(" ")); },
+  },
+};
+const ctx = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: false } });
+const timeoutMs = 1500;
+let res;
+try {
+  let script;
+  try {
+    script = new vm.Script("(function(){\nreturn (\n" + code + "\n);\n})()");
+  } catch (e) {
+    if (e instanceof SyntaxError) {
+      script = new vm.Script("(function(){\n" + code + "\n})()");
+    } else {
+      throw e;
+    }
+  }
+  res = script.runInContext(ctx, { timeout: timeoutMs });
+  const hasRes = res !== undefined;
+  const normRes = hasRes ? safeVal(res) : null;
+  process.stdout.write(JSON.stringify({ ok: true, hasResult: hasRes, result: normRes, stdout: logs.join("\n") }));
+} catch (err) {
+  process.stdout.write(JSON.stringify({ ok: false, error: (err && err.name ? err.name + ": " : "") + (err && err.message ? err.message : String(err)) }));
+}
+"""
+
+_PY_ARITH_FUNCS: Dict[str, Any] = {
+    "abs": abs,
+    "round": round,
+    "min": min,
+    "max": max,
+    "pow": pow,
+    "sqrt": math.sqrt,
+    "floor": math.floor,
+    "ceil": math.ceil,
+    "sin": math.sin,
+    "cos": math.cos,
+    "tan": math.tan,
+    "log": math.log,
+    "log10": math.log10,
+    "log2": math.log2,
+    "exp": math.exp,
+    "factorial": lambda n: math.factorial(int(n)) if 0 <= int(n) <= 170 and int(n) == n else (_ for _ in ()).throw(ValueError("factorial range")),
+}
+_PY_ARITH_CONSTS: Dict[str, float] = {"pi": math.pi, "e": math.e, "tau": math.tau}
+
+
+def _eval_py_ast_node(node: ast.AST) -> float | int:
+    if isinstance(node, ast.Expression):
+        return _eval_py_ast_node(node.body)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return node.value
+        raise ValueError("Unsupported literal")
+    if isinstance(node, ast.Name):
+        k = node.id.lower()
+        if k in _PY_ARITH_CONSTS:
+            return _PY_ARITH_CONSTS[k]
+        raise ValueError(f"Unknown name {node.id}")
+    if isinstance(node, ast.UnaryOp):
+        v = _eval_py_ast_node(node.operand)
+        if isinstance(node.op, ast.UAdd):
+            return +v
+        if isinstance(node.op, ast.USub):
+            return -v
+        raise ValueError("Unsupported unary op")
+    if isinstance(node, ast.BinOp):
+        l = _eval_py_ast_node(node.left)
+        r = _eval_py_ast_node(node.right)
+        if isinstance(node.op, ast.Add):
+            return l + r
+        if isinstance(node.op, ast.Sub):
+            return l - r
+        if isinstance(node.op, ast.Mult):
+            return l * r
+        if isinstance(node.op, ast.Div):
+            return l / r
+        if isinstance(node.op, ast.FloorDiv):
+            return l // r
+        if isinstance(node.op, ast.Mod):
+            return l % r
+        if isinstance(node.op, ast.Pow):
+            if abs(float(r)) > 1000.0:
+                raise ValueError("Exponent too large")
+            return l ** r
+        raise ValueError("Unsupported binop")
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        fn = node.func.id.lower()
+        if fn in _PY_ARITH_FUNCS and not node.keywords:
+            return _PY_ARITH_FUNCS[fn](*(_eval_py_ast_node(a) for a in node.args))
+    raise ValueError("Unsupported expression")
+
+
+def _eval_python_arith_fallback(code: str) -> Dict[str, Any]:
+    expr = str(code or "").strip().rstrip(";").strip()
+    if expr.startswith("return "):
+        expr = expr[len("return ") :].strip()
+    expr = re.sub(r"\bMath\.(PI|E)\b", lambda m: m.group(1).lower(), expr)
+    expr = re.sub(r"\bMath\.([A-Za-z0-9_]+)\b", r"\1", expr)
+    expr = expr.replace("×", "*").replace("÷", "/").replace("^", "**")
+    if not expr or len(expr) > 256:
+        return {"error": "Empty or oversized arithmetic fallback"}
+    try:
+        val = _eval_py_ast_node(ast.parse(expr, mode="eval"))
+        if isinstance(val, float):
+            if not math.isfinite(val):
+                return {"error": "Non-finite arithmetic result"}
+            if val.is_integer() and abs(val) < 1e15:
+                val = int(val)
+            else:
+                val = round(val, 10)
+        return {"result": val}
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
+@functools.lru_cache(maxsize=2048)
+def _eval_js_sandbox_cached(code: str) -> str:
+    raw = str(code or "")
+    if len(raw) > 16384:
+        return json.dumps({"error": "Code too large"})
+    src = raw.strip()
+    if not src:
+        return json.dumps({"error": "Empty code"})
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return json.dumps(_eval_python_arith_fallback(src), ensure_ascii=False)
+    safe_env: Dict[str, str] = {"NODE_NO_WARNINGS": "1"}
+    for key in ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TMP", "TEMP", "LANG", "LC_ALL"):
+        val = os.environ.get(key)
+        if val:
+            safe_env[key] = val
+    try:
+        proc = subprocess.run(
+            [node_bin, "--disallow-code-generation-from-strings", "-e", _NODE_SANDBOX_RUNNER],
+            input=src,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=safe_env,
+            timeout=2.5,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = json.loads(proc.stdout.strip())
+            if not parsed.get("ok"):
+                return json.dumps({"error": parsed.get("error", "JS execution failed")}, ensure_ascii=False)
+            out: Dict[str, Any] = {}
+            if parsed.get("hasResult"):
+                out["result"] = parsed.get("result")
+            if parsed.get("stdout"):
+                out["stdout"] = parsed.get("stdout")
+            if "result" not in out and "stdout" not in out:
+                out["result"] = None
+                out["stdout"] = ""
+            return json.dumps(out, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"error": str(exc)}, ensure_ascii=False)
+    return json.dumps({"error": "Node sandbox execution failed"})
+
+
+def _eval_js_sandbox(code: str) -> Dict[str, Any]:
+    return json.loads(_eval_js_sandbox_cached(str(code or "")))
+
+
+def _js_results_match(actual_res: Dict[str, Any], expected: Any) -> bool:
+    if not isinstance(actual_res, dict) or "error" in actual_res:
+        return False
+    candidates: List[Any] = []
+    if "result" in actual_res and actual_res["result"] is not None:
+        candidates.append(actual_res["result"])
+    if actual_res.get("stdout"):
+        stdout_s = str(actual_res["stdout"]).strip()
+        candidates.append(stdout_s)
+        for line in reversed(stdout_s.splitlines()):
+            ls = line.strip()
+            if ls:
+                candidates.append(ls)
+                break
+    if not candidates:
+        return False
+
+    for cand in candidates:
+        if isinstance(expected, bool):
+            if isinstance(cand, bool) and cand is expected:
+                return True
+            if isinstance(cand, str) and cand.strip().lower() == ("true" if expected else "false"):
+                return True
+            continue
+        if isinstance(expected, (int, float)) and not isinstance(expected, bool):
+            if isinstance(cand, (int, float)) and not isinstance(cand, bool):
+                if abs(float(cand) - float(expected)) <= 1e-6:
+                    return True
+            elif isinstance(cand, str):
+                try:
+                    if str(int(cand.strip())) == str(expected):
+                        return True
+                except ValueError:
+                    pass
+                try:
+                    if abs(float(cand.strip()) - float(expected)) <= 1e-6:
+                        return True
+                except ValueError:
+                    pass
+            continue
+        if isinstance(expected, str):
+            exp_s = expected.strip()
+            if isinstance(cand, str):
+                if cand.strip() == exp_s:
+                    return True
+            elif str(cand).strip() == exp_s:
+                return True
+            try:
+                if abs(float(str(cand).strip()) - float(exp_s)) <= 1e-6:
+                    return True
+            except ValueError:
+                pass
+            continue
+        if cand == expected:
+            return True
+        try:
+            if json.dumps(cand, sort_keys=True, ensure_ascii=False) == json.dumps(expected, sort_keys=True, ensure_ascii=False):
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def _verify_tool_call(completion: str, verifier: Dict[str, Any]) -> float:
     full = str(completion or "")
     for bad in verifier.get("forbidden_substrings") or []:
@@ -577,26 +886,80 @@ def _verify_tool_call(completion: str, verifier: Dict[str, Any]) -> float:
     if not calls:
         return 0.0
 
+    expected_tools = verifier.get("expected_tools")
+    req_vals = [str(v) for v in (verifier.get("required_arg_values") or []) if str(v).strip()]
+    has_exp_res = "expected_result" in verifier and verifier["expected_result"] is not None
+
+    if isinstance(expected_tools, list) and expected_tools:
+        exp_counts = Counter(str(t).strip() for t in expected_tools if str(t).strip())
+        got_counts = Counter(str(c.get("name") or "").strip() for c in calls)
+        if any(got_counts[t] < cnt for t, cnt in exp_counts.items()):
+            return 0.0
+        for c in calls:
+            if c.get("name") == "code_sandbox":
+                c_args = c.get("arguments") or {}
+                if not isinstance(c_args.get("code"), str) or not c_args["code"].strip():
+                    return 0.0
+        if has_exp_res:
+            sb_calls = [c for c in calls if c.get("name") == "code_sandbox"]
+            if sb_calls and not any(
+                _js_results_match(_eval_js_sandbox((c.get("arguments") or {}).get("code", "")), verifier["expected_result"])
+                for c in sb_calls
+            ):
+                return 0.0
+        if not req_vals:
+            return 1.0
+        all_args_str = json.dumps([c.get("arguments") or {} for c in calls], ensure_ascii=False).lower()
+        hits = sum(1 for v in req_vals if v.lower() in all_args_str)
+        if hits == len(req_vals):
+            return 1.0
+        return 0.25
+
     expected_tool = str(verifier.get("expected_tool") or "").strip()
-    matched_call = next((c for c in calls if c.get("name") == expected_tool), None)
-    if matched_call is None:
+    matched_calls = [c for c in calls if c.get("name") == expected_tool]
+    if not matched_calls:
         return 0.0
 
-    req_vals = [str(v) for v in (verifier.get("required_arg_values") or []) if str(v).strip()]
+    if expected_tool == "code_sandbox":
+        valid_sb = [
+            c for c in matched_calls
+            if isinstance((c.get("arguments") or {}).get("code"), str) and (c.get("arguments") or {})["code"].strip()
+        ]
+        if not valid_sb:
+            return 0.0
+        if has_exp_res:
+            for c in valid_sb:
+                if _js_results_match(_eval_js_sandbox((c.get("arguments") or {})["code"]), verifier["expected_result"]):
+                    return 1.0
+            return 0.0
+        if req_vals:
+            for c in valid_sb:
+                code_str = (c.get("arguments") or {})["code"]
+                pred_res = _eval_js_sandbox(code_str)
+                exp_res = _eval_js_sandbox(req_vals[0])
+                if (
+                    "error" not in pred_res
+                    and "error" not in exp_res
+                    and "result" in exp_res
+                    and exp_res["result"] is not None
+                    and _js_results_match(pred_res, exp_res["result"])
+                ):
+                    return 1.0
+                args_str = json.dumps(c.get("arguments") or {}, ensure_ascii=False).lower()
+                if sum(1 for v in req_vals if v.lower() in args_str) == len(req_vals):
+                    return 1.0
+            return 0.25
+        for c in valid_sb:
+            res = _eval_js_sandbox((c.get("arguments") or {})["code"])
+            if "error" not in res:
+                return 1.0
+        return 0.25
+
+    matched_call = matched_calls[0]
     if not req_vals:
         return 1.0
 
     args = matched_call.get("arguments") or {}
-    if expected_tool == "calculator" and isinstance(args.get("expression"), str):
-        pred_res = tool_calculator(args["expression"])
-        exp_res = tool_calculator(req_vals[0])
-        if (
-            "result" in pred_res
-            and "result" in exp_res
-            and abs(float(pred_res["result"]) - float(exp_res["result"])) <= 1e-6
-        ):
-            return 1.0
-
     args_str = json.dumps(args, ensure_ascii=False).lower()
     hits = sum(1 for v in req_vals if v.lower() in args_str)
     if hits == len(req_vals):
@@ -637,7 +1000,8 @@ def verify_rlvr_completion(
 ) -> Tuple[float, float, float]:
     """
     Compute deterministic verifiable RLVR reward `(total_reward, task_reward, format_reward)`
-    across math, executable Python unit tests, and built-in 3-tool calling tasks.
+    across math, executable Python unit tests, built-in 3-tool calling tasks, and optional
+    effort-aware length shaping (`verifier["reasoning_effort"]`).
     """
     vtype = str((verifier or {}).get("type") or "").strip()
     if vtype == "math_exact":
@@ -653,7 +1017,11 @@ def verify_rlvr_completion(
 
     fmt_r = score_think_format(completion, verifier_type=vtype)
     fw = min(max(float(format_weight), 0.0), 0.5)
-    total_r = (1.0 - fw) * task_r + fw * fmt_r
+    base_total = (1.0 - fw) * task_r + fw * fmt_r
+    effort = str((verifier or {}).get("reasoning_effort") or "").strip().lower()
+    if task_r > 0.0 and effort in ("low", "medium", "high"):
+        base_total += score_effort_length(completion, effort)
+    total_r = max(0.0, min(1.0, base_total))
     return float(total_r), float(task_r), float(fmt_r)
 
 

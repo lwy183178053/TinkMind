@@ -14,7 +14,11 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..config import AppConfig
-from .model_manager import ModelManager, resolve_early_exit_threshold
+from .model_manager import (
+    ModelManager,
+    inject_reasoning_effort_signal,
+    resolve_early_exit_threshold,
+)
 from .tools import BUILTIN_TOOL_SCHEMAS, parse_tool_call_payload
 
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
@@ -164,7 +168,7 @@ def _get_builtin_web_search_schema() -> Dict[str, Any]:
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "搜索关键词"},
-                "top_k": {"type": "integer", "description": "返回条数（1-5，默认 3）"},
+                "top_k": {"type": "integer", "description": "返回条数（1-8，默认 5）"},
             },
             "required": ["query"],
         },
@@ -253,15 +257,21 @@ def _inject_tools_into_messages(
 
 def _convert_chat_messages(raw_messages: Sequence[OpenAIMessage]) -> List[Dict[str, str]]:
     converted: List[Dict[str, str]] = []
+    prev_was_tool = False
     for m in raw_messages:
         role = m.role.strip().lower()
         text = _extract_text_content(m.content)
         if role == "developer":
             role = "system"
         elif role == "tool":
-            # Map OpenAI tool output into TinkMind's masked user `<tool_response>` turn
+            # Map OpenAI tool output into TinkMind's masked user `<tool_response>` turn,
+            # merging consecutive tool outputs into a single `user` turn.
             wrapped = text if "<tool_response>" in text else f"<tool_response>\n{text}\n</tool_response>"
-            converted.append({"role": "user", "content": wrapped})
+            if prev_was_tool and converted and converted[-1]["role"] == "user":
+                converted[-1]["content"] = f"{converted[-1]['content']}\n{wrapped}"
+            else:
+                converted.append({"role": "user", "content": wrapped})
+            prev_was_tool = True
             continue
         elif role == "assistant" and m.tool_calls:
             tc_blocks: List[str] = []
@@ -278,6 +288,7 @@ def _convert_chat_messages(raw_messages: Sequence[OpenAIMessage]) -> List[Dict[s
                     )
             if tc_blocks:
                 text = f"{text}\n" + "\n".join(tc_blocks) if text else "\n".join(tc_blocks)
+        prev_was_tool = False
         converted.append({"role": role, "content": text})
     return converted
 
@@ -325,6 +336,26 @@ def _format_web_search_call_summary(item: Dict[str, Any]) -> Optional[str]:
     return header
 
 
+def _extract_reasoning_text(item: Dict[str, Any]) -> str:
+    summary = item.get("summary")
+    if isinstance(summary, list):
+        parts: List[str] = []
+        for s in summary:
+            if isinstance(s, str) and s.strip():
+                parts.append(s.strip())
+            elif isinstance(s, dict):
+                t = str(s.get("text") or "").strip()
+                if t:
+                    parts.append(t)
+        if parts:
+            return "\n".join(parts)
+    content = _extract_text_content(item.get("content"))
+    if content.strip():
+        return content.strip()
+    raw_txt = item.get("text")
+    return str(raw_txt).strip() if raw_txt else ""
+
+
 def _convert_responses_input(
     inp: Union[str, List[Any]],
     instructions: Optional[str],
@@ -337,28 +368,58 @@ def _convert_responses_input(
         messages.append({"role": "user", "content": inp})
         return messages
 
-    for item in inp:
+    last_real_user_idx = -1
+    for idx, item in enumerate(inp):
         if isinstance(item, str):
+            last_real_user_idx = idx
+            continue
+        if not isinstance(item, dict):
+            continue
+        itype = str(item.get("type", "")).lower()
+        if itype in ("reasoning", "web_search_call", "function_call", "function_call_output"):
+            continue
+        role = str(item.get("role", "user")).strip().lower()
+        text = _extract_text_content(item.get("content", ""))
+        if role == "user" and not text.lstrip().startswith("<tool_response>"):
+            last_real_user_idx = idx
+
+    pending_reasoning: List[str] = []
+    prev_kind: Optional[str] = None  # "tool_call_assistant" | "assistant_msg" | "tool_output_user" | "other"
+
+    for idx, item in enumerate(inp):
+        if isinstance(item, str):
+            pending_reasoning.clear()
             messages.append({"role": "user", "content": item})
+            prev_kind = "other"
             continue
         if not isinstance(item, dict):
             continue
         itype = str(item.get("type", "")).lower()
         if itype == "reasoning":
+            if last_real_user_idx == -1 or idx > last_real_user_idx:
+                r_txt = _extract_reasoning_text(item)
+                if r_txt:
+                    pending_reasoning.append(r_txt)
             continue
         if itype == "web_search_call":
             ws_summary = _format_web_search_call_summary(item)
             if ws_summary:
                 messages.append({"role": "assistant", "content": ws_summary})
+                prev_kind = "other"
             continue
         if itype == "function_call_output":
+            pending_reasoning.clear()
             out_val = str(item.get("output", ""))
             wrapped = (
                 out_val
                 if "<tool_response>" in out_val
                 else f"<tool_response>\n{out_val}\n</tool_response>"
             )
-            messages.append({"role": "user", "content": wrapped})
+            if prev_kind == "tool_output_user" and messages and messages[-1]["role"] == "user":
+                messages[-1]["content"] = f"{messages[-1]['content']}\n{wrapped}"
+            else:
+                messages.append({"role": "user", "content": wrapped})
+                prev_kind = "tool_output_user"
             continue
         if itype == "function_call":
             name = str(item.get("name", ""))
@@ -367,12 +428,25 @@ def _convert_responses_input(
                 args_obj = json.loads(args_raw) if isinstance(args_raw, str) else args_raw
             except Exception:
                 args_obj = {"raw": str(args_raw)}
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": f"<tool_call>\n{json.dumps({'name': name, 'arguments': args_obj}, ensure_ascii=False)}\n</tool_call>",
-                }
-            )
+            tc_block = f"<tool_call>\n{json.dumps({'name': name, 'arguments': args_obj}, ensure_ascii=False)}\n</tool_call>"
+            if prev_kind == "tool_call_assistant" and messages and messages[-1]["role"] == "assistant":
+                messages[-1]["content"] = f"{messages[-1]['content']}\n{tc_block}"
+            elif prev_kind == "assistant_msg" and messages and messages[-1]["role"] == "assistant":
+                if pending_reasoning:
+                    r_block = "\n\n".join(pending_reasoning)
+                    pending_reasoning.clear()
+                    messages[-1]["content"] = f"{messages[-1]['content']}\n<think>\n{r_block}\n</think>\n{tc_block}".strip()
+                else:
+                    messages[-1]["content"] = f"{messages[-1]['content']}\n{tc_block}".strip()
+                prev_kind = "tool_call_assistant"
+            else:
+                prefix = ""
+                if pending_reasoning:
+                    r_block = "\n\n".join(pending_reasoning)
+                    pending_reasoning.clear()
+                    prefix = f"<think>\n{r_block}\n</think>\n"
+                messages.append({"role": "assistant", "content": f"{prefix}{tc_block}"})
+                prev_kind = "tool_call_assistant"
             continue
 
         role = str(item.get("role", "user")).strip().lower()
@@ -380,10 +454,26 @@ def _convert_responses_input(
             role = "system"
         text = _extract_text_content(item.get("content", ""))
         if role == "tool":
+            pending_reasoning.clear()
             wrapped = text if "<tool_response>" in text else f"<tool_response>\n{text}\n</tool_response>"
-            messages.append({"role": "user", "content": wrapped})
+            if prev_kind == "tool_output_user" and messages and messages[-1]["role"] == "user":
+                messages[-1]["content"] = f"{messages[-1]['content']}\n{wrapped}"
+            else:
+                messages.append({"role": "user", "content": wrapped})
+                prev_kind = "tool_output_user"
+        elif role == "assistant":
+            prefix = ""
+            if pending_reasoning:
+                r_block = "\n\n".join(pending_reasoning)
+                pending_reasoning.clear()
+                if not text.lstrip().startswith("<think>"):
+                    prefix = f"<think>\n{r_block}\n</think>\n"
+            messages.append({"role": "assistant", "content": f"{prefix}{text}"})
+            prev_kind = "assistant_msg"
         else:
+            pending_reasoning.clear()
             messages.append({"role": role, "content": text})
+            prev_kind = "other"
 
     if not any(m["role"] != "system" for m in messages):
         messages.append({"role": "user", "content": ""})
@@ -416,6 +506,12 @@ def parse_structured_output(raw_text: str) -> Tuple[str, Optional[str], List[Dic
         return ""
 
     text = _THINK_BLOCK_RE.sub(_collect_think, text)
+    open_think_idx = text.find("<think>")
+    if open_think_idx != -1:
+        unclosed_tail = text[open_think_idx + len("<think>") :].strip()
+        if unclosed_tail:
+            reasoning_parts.append(unclosed_tail)
+        text = text[:open_think_idx]
     reasoning = "\n\n".join(reasoning_parts) if reasoning_parts else None
 
     tool_calls: List[Dict[str, Any]] = []
@@ -1110,6 +1206,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
             )
 
         msgs = _inject_tools_into_messages(_convert_chat_messages(req.messages), req.tools)
+        msgs = inject_reasoning_effort_signal(msgs, req.reasoning_effort)
         max_new = req.max_completion_tokens or req.max_tokens
         stop_seqs = _resolve_stop_with_tools(req.stop, req.tools)
         resolved, effort_label = mm.resolve_inference_params(
@@ -1414,14 +1511,15 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                 code="invalid_request",
             )
 
+        raw_effort = req.reasoning_effort or (
+            req.reasoning.get("effort") if isinstance(req.reasoning, dict) else None
+        )
         msgs = _inject_tools_into_messages(
             _convert_responses_input(req.input, req.instructions),
             req.tools,
         )
+        msgs = inject_reasoning_effort_signal(msgs, raw_effort)
         stop_seqs = _resolve_stop_with_tools(req.stop, req.tools)
-        raw_effort = req.reasoning_effort or (
-            req.reasoning.get("effort") if isinstance(req.reasoning, dict) else None
-        )
         resolved, effort_label = mm.resolve_inference_params(
             reasoning_effort=raw_effort,
             early_exit_threshold=req.early_exit_threshold,

@@ -32,18 +32,102 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from tokenizers import Tokenizer
+
 from myllm.config import AppConfig, ModelConfig, load_config  # noqa: E402
+from myllm.data.tokenizer import RESERVED_SPECIAL_TOKENS, SPECIAL_TOKENS  # noqa: E402
 
 HF_TEMPLATES_DIR = SRC_DIR / "myllm" / "hf_export"
 
-# Standard ChatML + <think> + tools Jinja2 template matching TinkMind's exact training format
+# Standard ChatML + <think> + tools + intra-turn <think> retention Jinja2 template
 TINKMIND_CHAT_TEMPLATE = (
+    "{%- set ns = namespace(last_user_idx=-1) -%}"
+    "{%- for m in messages -%}"
+    "{%- if m['role'] == 'user' and not ((m['content'] is string) and (m['content'].lstrip().startswith('<tool_response>'))) -%}"
+    "{%- set ns.last_user_idx = loop.index0 -%}"
+    "{%- endif -%}"
+    "{%- endfor -%}"
+    "{%- set has_tools = tools is defined and tools is not none and (tools | length) > 0 -%}"
+    "{%- if has_tools and ((messages | length) == 0 or messages[0]['role'] != 'system') -%}"
+    "{{- '<|im_start|>system\\n<|tool_list_start|>\\n' -}}"
+    "{{- tools | tojson -}}"
+    "{{- '\\n<|tool_list_end|><|im_end|>\\n' -}}"
+    "{%- endif -%}"
     "{%- for message in messages -%}"
-    "{{ '<|im_start|>' + message['role'] + '\\n' + (message['content'] or '') + '<|im_end|>\\n' }}"
+    "{%- set role = message['role'] -%}"
+    "{%- set content = message['content'] if (message['content'] is defined and message['content'] is not none) else '' -%}"
+    "{%- if role == 'system' -%}"
+    "{{- '<|im_start|>system\\n' + content -}}"
+    "{%- if loop.first and has_tools -%}"
+    "{%- if content -%}{{- '\\n\\n' -}}{%- endif -%}"
+    "{{- '<|tool_list_start|>\\n' -}}"
+    "{{- tools | tojson -}}"
+    "{{- '\\n<|tool_list_end|>' -}}"
+    "{%- endif -%}"
+    "{{- '<|im_end|>\\n' -}}"
+    "{%- elif role == 'tool' -%}"
+    "{%- if loop.first or messages[loop.index0 - 1]['role'] != 'tool' -%}"
+    "{{- '<|im_start|>user\\n' -}}"
+    "{%- endif -%}"
+    "{%- if '<tool_response>' in content -%}"
+    "{{- content -}}"
+    "{%- else -%}"
+    "{{- '<tool_response>\\n' + content + '\\n</tool_response>' -}}"
+    "{%- endif -%}"
+    "{%- if loop.last or messages[loop.index0 + 1]['role'] != 'tool' -%}"
+    "{{- '<|im_end|>\\n' -}}"
+    "{%- else -%}"
+    "{{- '\\n' -}}"
+    "{%- endif -%}"
+    "{%- elif role == 'assistant' -%}"
+    "{%- set is_current_turn = (ns.last_user_idx != -1 and loop.index0 > ns.last_user_idx) -%}"
+    "{%- if not is_current_turn and ('<think>' in content or '</think>' in content) -%}"
+    "{%- set clean = namespace(out='') -%}"
+    "{%- for seg in content.split('<think>') -%}"
+    "{%- if '</think>' in seg -%}"
+    "{%- set clean.out = clean.out + seg.split('</think>', 1)[1] -%}"
+    "{%- elif loop.first -%}"
+    "{%- set clean.out = clean.out + seg -%}"
+    "{%- endif -%}"
+    "{%- endfor -%}"
+    "{%- set body = clean.out.lstrip() -%}"
+    "{%- else -%}"
+    "{%- set body = content -%}"
+    "{%- if is_current_turn and message['reasoning_content'] is defined and message['reasoning_content'] and ('<think>' not in body) -%}"
+    "{%- set body = '<think>\\n' + (message['reasoning_content'] | trim) + '\\n</think>\\n' + body -%}"
+    "{%- endif -%}"
+    "{%- endif -%}"
+    "{%- set has_tool_calls = message['tool_calls'] is defined and message['tool_calls'] -%}"
+    "{{- '<|im_start|>assistant\\n' -}}"
+    "{%- if has_tool_calls -%}"
+    "{%- if body -%}"
+    "{{- body.rstrip() + '\\n' -}}"
+    "{%- endif -%}"
+    "{%- for tc in message['tool_calls'] -%}"
+    "{%- if not loop.first -%}{{- '\\n' -}}{%- endif -%}"
+    "{%- set fn = tc['function'] if (tc['function'] is defined and tc['function']) else tc -%}"
+    "{%- set raw_args = fn['arguments'] if (fn['arguments'] is defined and fn['arguments'] is not none) else '{}' -%}"
+    "{{- '<tool_call>\\n{\"name\": ' -}}"
+    "{{- fn['name'] | tojson -}}"
+    "{{- ', \"arguments\": ' -}}"
+    "{%- if raw_args is string -%}"
+    "{{- raw_args if raw_args else '{}' -}}"
+    "{%- else -%}"
+    "{{- raw_args | tojson -}}"
+    "{%- endif -%}"
+    "{{- '}\\n</tool_call>' -}}"
+    "{%- endfor -%}"
+    "{%- else -%}"
+    "{{- body -}}"
+    "{%- endif -%}"
+    "{{- '<|im_end|>\\n' -}}"
+    "{%- else -%}"
+    "{{- '<|im_start|>' + role + '\\n' + content + '<|im_end|>\\n' -}}"
+    "{%- endif -%}"
     "{%- endfor -%}"
     "{%- if add_generation_prompt -%}"
-    "{{ '<|im_start|>assistant\\n' }}"
-    "{%- if enable_thinking is defined and enable_thinking -%}{{ '<think>\\n' }}{%- endif -%}"
+    "{{- '<|im_start|>assistant\\n' -}}"
+    "{%- if enable_thinking is defined and enable_thinking -%}{{- '<think>\\n' -}}{%- endif -%}"
     "{%- endif -%}"
 )
 
@@ -162,6 +246,7 @@ def export_hf_model(
     dtype: str = "bfloat16",
     yarn_factor: Optional[float] = None,
     max_position_embeddings: Optional[int] = None,
+    preset: Optional[str] = None,
 ) -> Path:
     """Export a TinkMind checkpoint directory into a self-contained HuggingFace `transformers` directory."""
     ckpt_dir = Path(checkpoint_dir)
@@ -175,6 +260,20 @@ def export_hf_model(
         raise ValueError(f"Unsupported dtype={dtype!r}; expected one of {sorted(_DTYPE_MAP)}")
 
     mcfg = _resolve_model_config(ckpt_dir, Path(config_path) if config_path else None)
+    if preset:
+        p_norm = str(preset).strip().lower()
+        if p_norm in ("long_context_128k", "128k"):
+            if yarn_factor is None:
+                yarn_factor = 2.0
+            if max_position_embeddings is None:
+                max_position_embeddings = 131072
+        elif p_norm in ("native_64k", "64k"):
+            if yarn_factor is None:
+                yarn_factor = 1.0
+            if max_position_embeddings is None:
+                max_position_embeddings = 65536
+        else:
+            raise ValueError(f"Unsupported preset={preset!r}; expected one of ('native_64k', 'long_context_128k', '64k', '128k')")
     if yarn_factor is not None:
         mcfg.yarn_factor = float(yarn_factor)
     if max_position_embeddings is not None:
@@ -256,33 +355,39 @@ def export_hf_model(
     tok_json = tok_src / "tokenizer.json"
     if tok_json.is_file():
         shutil.copy2(tok_json, out_dir / "tokenizer.json")
+        tok_obj = Tokenizer.from_file(str(tok_json))
+        added_tokens_decoder: Dict[str, Dict[str, Any]] = {}
+        additional_special_tokens: list[str] = []
+        base_core_tokens = {"<|pad|>", "<|bos|>", "<|unk|>"}
+        for tok_str in [*SPECIAL_TOKENS, *RESERVED_SPECIAL_TOKENS]:
+            tid = tok_obj.token_to_id(tok_str)
+            if tid is None:
+                continue
+            added_tokens_decoder[str(int(tid))] = {
+                "content": tok_str,
+                "lstrip": False,
+                "normalized": False,
+                "rstrip": False,
+                "single_word": False,
+                "special": True,
+            }
+            if tok_str not in base_core_tokens:
+                additional_special_tokens.append(tok_str)
+        added_tokens_decoder = dict(
+            sorted(added_tokens_decoder.items(), key=lambda kv: int(kv[0]))
+        )
+
         special_map = {
             "bos_token": "<|bos|>",
             "eos_token": "<|im_end|>",
             "pad_token": "<|pad|>",
             "unk_token": "<|unk|>",
-            "additional_special_tokens": [
-                "<|eos|>",
-                "<|im_start|>",
-                "<|im_end|>",
-                "<think>",
-                "</think>",
-            ],
+            "additional_special_tokens": additional_special_tokens,
         }
         (out_dir / "special_tokens_map.json").write_text(
             json.dumps(special_map, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
-        added_tokens_decoder = {
-            str(int(mcfg.pad_token_id)): {"content": "<|pad|>", "lstrip": False, "normalized": False, "rstrip": False, "single_word": False, "special": True},
-            str(int(mcfg.bos_token_id)): {"content": "<|bos|>", "lstrip": False, "normalized": False, "rstrip": False, "single_word": False, "special": True},
-            str(int(mcfg.eos_token_id)): {"content": "<|eos|>", "lstrip": False, "normalized": False, "rstrip": False, "single_word": False, "special": True},
-            str(int(mcfg.im_start_token_id)): {"content": "<|im_start|>", "lstrip": False, "normalized": False, "rstrip": False, "single_word": False, "special": True},
-            str(int(mcfg.im_end_token_id)): {"content": "<|im_end|>", "lstrip": False, "normalized": False, "rstrip": False, "single_word": False, "special": True},
-            str(int(mcfg.unk_token_id)): {"content": "<|unk|>", "lstrip": False, "normalized": False, "rstrip": False, "single_word": False, "special": True},
-            str(int(mcfg.think_start_token_id)): {"content": "<think>", "lstrip": False, "normalized": False, "rstrip": False, "single_word": False, "special": True},
-            str(int(mcfg.think_end_token_id)): {"content": "</think>", "lstrip": False, "normalized": False, "rstrip": False, "single_word": False, "special": True},
-        }
         tok_cfg = {
             "tokenizer_class": "PreTrainedTokenizerFast",
             "model_max_length": int(mcfg.max_seq_len),
@@ -352,6 +457,7 @@ def main() -> None:
     parser.add_argument("--dtype", type=str, default="bfloat16", choices=sorted(_DTYPE_MAP.keys()))
     parser.add_argument("--yarn-factor", type=float, default=None, help="Optional YaRN scaling factor (e.g. 2.0 for 128K)")
     parser.add_argument("--max-position-embeddings", type=int, default=None, help="Optional max_position_embeddings override (e.g. 131072)")
+    parser.add_argument("--preset", type=str, default=None, choices=["native_64k", "long_context_128k", "64k", "128k"], help="Optional context preset (e.g. long_context_128k sets yarn_factor=2.0 and max_position_embeddings=131072)")
     parser.add_argument("--verify", action="store_true", help="Reload via AutoModelForCausalLM(trust_remote_code=True) and verify logit parity")
     args = parser.parse_args()
 
@@ -363,6 +469,7 @@ def main() -> None:
         dtype=args.dtype,
         yarn_factor=args.yarn_factor,
         max_position_embeddings=args.max_position_embeddings,
+        preset=args.preset,
     )
     print(f"[export_hf] Exported standalone HuggingFace model to: {out_dir}")
     if args.verify:

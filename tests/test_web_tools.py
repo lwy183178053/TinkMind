@@ -19,30 +19,44 @@ from myllm.serve.tools import (
     format_tool_response_message,
     parse_tool_calls,
     strip_tool_call_blocks,
-    tool_calculator,
+    tool_code_sandbox,
     tool_get_current_time,
     tool_web_search,
 )
 
 
-def test_calculator_valid_and_sandbox_security() -> None:
-    assert tool_calculator("(128 * 64) + sqrt(256)")["result"] == 8208
-    assert tool_calculator("（10 × 5）÷ 2 + 2^3")["result"] == 33
-    assert tool_calculator("round(sin(pi / 2), 4)")["result"] == 1
-    assert tool_calculator("factorial(6)")["result"] == 720
-    assert tool_calculator("log10(1000)")["result"] == 3
+def test_code_sandbox_valid_and_security() -> None:
+    # 1. Explicit return, bare expression, console.log, multi-line const, BigInt
+    r_ret = tool_code_sandbox("return (128 * 64) + Math.sqrt(256);")
+    assert r_ret["result"] == 8208 and "ok" not in r_ret and "error" not in r_ret
 
-    # Security & DoS guardrails
+    r_expr = tool_code_sandbox("(120 * 15) + 10")
+    assert r_expr["result"] == 1810
+
+    r_log = tool_code_sandbox("const x = 6 * 7; console.log(x);")
+    assert r_log["result"] is None
+    assert r_log["stdout"] == "42"
+    assert "ok" not in r_log
+
+    r_big = tool_code_sandbox('const a = BigInt("12345678901234567890"); return (a * 2n).toString();')
+    assert r_big["result"] == "24691357802469135780"
+
+    r_noop = tool_code_sandbox("const a = 1 + 2;")
+    assert r_noop["result"] is None and r_noop["stdout"] == "" and "note" in r_noop
+
+    # 2. Security, DoS & error handling guardrails
     for bad in (
-        '__import__("os").system("echo pwn")',
-        "(1).__class__.__mro__",
-        "2 ** 999999",
-        "factorial(999)",
-        "open('/etc/passwd')",
         "",
-        "1+" * 200,
+        "   \n  ",
+        "1;" * 9000,  # > 16384 chars
+        'process.exit(1)',
+        'require("fs").readFileSync("/etc/passwd")',
+        'eval("1+1")',
+        'new Function("return 1")()',
+        "unknownVar123 + 1",
+        "const x = ;",
     ):
-        res = tool_calculator(bad)
+        res = tool_code_sandbox(bad)
         assert "error" in res and "result" not in res
 
 
@@ -100,35 +114,61 @@ def test_web_search_fallback_chain(monkeypatch: pytest.MonkeyPatch) -> None:
     assert r4["results"] == []
     assert "error" in r4
 
+    # 5. top_k clamping (1-8, default 5)
+    seen_k: List[int] = []
+
+    def _cap_bing(q: str, k: int) -> List[Dict[str, str]]:
+        seen_k.append(k)
+        return [{"title": f"Hit {i}", "snippet": "ok", "url": "https://example.com"} for i in range(k)]
+
+    monkeypatch.setattr(tools_mod, "_search_bing_rss", _cap_bing)
+    r_def = tool_web_search("TinkMind")
+    r_lo = tool_web_search("TinkMind", top_k=-3)
+    r_hi = tool_web_search("TinkMind", top_k=99)
+    assert seen_k == [5, 1, 8]
+    assert len(r_def["results"]) == 5
+    assert len(r_lo["results"]) == 1
+    assert len(r_hi["results"]) == 8
+
 
 def test_parse_and_clean_tool_and_think_helpers() -> None:
     prompt = build_tools_system_prompt("自定义前置要求")
     assert "自定义前置要求" in prompt
     assert "<|tool_list_start|>" in prompt and "<|tool_list_end|>" in prompt
-    assert "web_search" in prompt and "get_current_time" in prompt and "calculator" in prompt
+    assert "web_search" in prompt and "get_current_time" in prompt and "code_sandbox" in prompt
+    assert "calculator" not in prompt
     # Schema must stay lean so context overhead stays small on 4K/8K models
     assert len(prompt) < 1100
 
     raw = (
         "<think>\n先算一下。\n</think>\n"
-        '<tool_call>\n{"name": "calculator", "arguments": {"expression": "6 * 7"}}\n</tool_call>\n'
+        '<tool_call>\n{"name": "code_sandbox", "arguments": {"code": "return 6 * 7;"}}\n</tool_call>\n'
         "补充说明"
     )
     calls = parse_tool_calls(raw)
     assert len(calls) == 1
-    assert calls[0] == {"name": "calculator", "arguments": {"expression": "6 * 7"}}
+    assert calls[0] == {"name": "code_sandbox", "arguments": {"code": "return 6 * 7;"}}
     assert strip_tool_call_blocks(raw).endswith("补充说明")
     assert extract_visible_answer(raw) == "补充说明"
 
     # Unclosed <think> should not leak thinking body as visible final answer
     assert extract_visible_answer("<think>\n没闭合的思考内容", fallback_text="没闭合的思考内容") == ""
 
-    out = execute_tool_call("calculator", {"expression": "6 * 7"})
+    out = execute_tool_call("code_sandbox", {"code": "return 6 * 7;"})
     assert out["ok"] is True
     assert out["result"]["result"] == 42
+    assert "ok" not in out["result"]
     wrapped = format_tool_response_message([out])
-    assert wrapped.startswith("<tool_response>") and wrapped.endswith("</tool_response>")
+    assert wrapped.startswith("<tool_response>\n") and wrapped.endswith("\n</tool_response>")
     assert "42" in wrapped
+
+    # Parallel <tool_response> emits consecutive <tool_response> blocks inside a single user turn
+    out2 = execute_tool_call("get_current_time", {"timezone": "UTC"})
+    wrapped_par = format_tool_response_message([out, out2])
+    assert wrapped_par.count("<tool_response>\n") == 2
+    assert wrapped_par.count("\n</tool_response>") == 2
+    assert "</tool_response>\n<tool_response>" in wrapped_par
+    assert not wrapped_par.lstrip().startswith("[")
 
     unknown = execute_tool_call("nonexistent_tool", {})
     assert unknown["ok"] is False and "error" in unknown["result"]
@@ -213,11 +253,11 @@ class _MockToolLoopModelManager:
         has_tool_resp = any("<tool_response>" in str(m.get("content", "")) for m in messages)
         if not has_tool_resp:
             raw = (
-                "<think>\n需要用计算器精确计算。\n</think>\n"
-                '<tool_call>\n{"name": "calculator", "arguments": {"expression": "(128 * 64) + sqrt(256)"}}\n</tool_call>'
+                "<think>\n需要用代码沙箱精确计算。\n</think>\n"
+                '<tool_call>\n{"name": "code_sandbox", "arguments": {"code": "return (128 * 64) + Math.sqrt(256);"}}\n</tool_call>'
             )
             return {
-                "text": "需要用计算器精确计算。\n",
+                "text": "需要用代码沙箱精确计算。\n",
                 "raw_text": raw,
                 "tokens": [{"text": "call", "exit_step": 2}],
                 "token_exit_steps": [2],
@@ -226,7 +266,7 @@ class _MockToolLoopModelManager:
                 "completion_tokens": 10,
                 "tokens_per_sec": 100.0,
             }
-        # Confirm actual calculator result (8208) reached Round 1
+        # Confirm actual code_sandbox result (8208) reached Round 1
         assert any("8208" in str(m.get("content", "")) for m in messages)
         raw_final = "<think>\n计算结果为 8208。\n</think>\n结果是 **8208**。"
         return {
@@ -244,16 +284,16 @@ class _MockToolLoopModelManager:
         self.stream_prompts.append(prompt)
         if "<tool_response>" not in prompt:
             chunks = [
-                "先调用计算器计算。",
+                "先调用代码沙箱计算。",
                 "</think>\n",
-                '<tool_call>{"name":"calculator","arguments":{"expression":"(128 * 64) + sqrt(256)"}}</tool_call>',
+                '<tool_call>{"name":"code_sandbox","arguments":{"code":"return (128 * 64) + Math.sqrt(256);"}}</tool_call>',
             ]
             for ch in chunks:
                 yield {"type": "delta", "delta": ch, "exit_step": 2}
             full = "".join(chunks)
             yield {
                 "type": "done",
-                "text": "先调用计算器计算。",
+                "text": "先调用代码沙箱计算。",
                 "raw_text": full,
                 "tokens": [{"text": ch, "exit_step": 2} for ch in chunks],
                 "token_exit_steps": [2, 2, 2],
@@ -336,7 +376,7 @@ def test_web_api_tools_listing_context_and_multihop_agent_loop(tmp_path: Path) -
         assert chat_body["text"] == "结果是 **8208**。"
         assert "<think>" not in chat_body["text"] and "<tool_call>" not in chat_body["text"]
         assert len(chat_body["tool_trace"]) == 1
-        assert chat_body["tool_trace"][0]["name"] == "calculator"
+        assert chat_body["tool_trace"][0]["name"] == "code_sandbox"
         assert chat_body["tool_trace"][0]["result"]["result"] == 8208
         assert len(stub.chat_calls) == 2
 
@@ -364,7 +404,7 @@ def test_web_api_tools_listing_context_and_multihop_agent_loop(tmp_path: Path) -
         tc_ev = next(ev for ev in events if ev["type"] == "tool_call")
         tr_ev = next(ev for ev in events if ev["type"] == "tool_result")
         done_ev = events[-1]
-        assert tc_ev["name"] == "calculator"
+        assert tc_ev["name"] == "code_sandbox"
         assert tr_ev["call_id"] == tc_ev["call_id"]
         assert tr_ev["ok"] is True and tr_ev["result"]["result"] == 8208
         assert done_ev["text"] == "计算结果是 **8208**。"

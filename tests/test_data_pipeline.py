@@ -1095,13 +1095,45 @@ def test_prepare_posttrain_causal_shift_and_canned_think_guard() -> None:
     shifted_lbl = hf_lbls[1:]
     assert mod._count_bad_align(shifted_inp, shifted_lbl) == 0
 
-    # 3) Canned <think> template phrases must be detected & stripped
+    # 3) Canned <think> template phrases must be detected & replaced with contextual <think> (preserving <think>)
     assert mod._has_banned_canned_think("<think>这是基础常识，直接回复即可。</think>\n地球是行星。")
-    cleaned_msgs = mod._strip_canned_think_in_messages(
-        [
-            {"role": "user", "content": "地球绕太阳公转多久？"},
-            {"role": "assistant", "content": "<think>这个问题不需要实时联网检索，可直接作答。</think>\n地球公转约365天。"},
-        ]
-    )
-    assert "<think>" not in cleaned_msgs[-1]["content"] and "地球公转约365天" in cleaned_msgs[-1]["content"]
+    canned_msgs = [
+        {"role": "user", "content": "地球绕太阳公转多久？"},
+        {"role": "assistant", "content": "<think>这个问题不需要实时联网检索，可直接作答。</think>\n地球公转约365天。"},
+    ]
+    cleaned_msgs = mod._normalize_search_agent_think(canned_msgs)
+    assert mod._strip_canned_think_in_messages(canned_msgs) == cleaned_msgs
+    assert not mod._has_banned_canned_think(cleaned_msgs[-1]["content"])
+    assert cleaned_msgs[-1]["content"].startswith("<think>\n")
+    assert "</think>\n地球公转约365天" in cleaned_msgs[-1]["content"]
+
+    # Authentic non-canned <think> is preserved verbatim
+    auth_msgs = [
+        {"role": "user", "content": "解释一下引力波探测原理。"},
+        {"role": "assistant", "content": "<think>\n引力波会引起激光干涉仪两臂长度产生极微小的周期性变化，通过干涉条纹即可测出。\n</think>\nLIGO 利用激光干涉仪测量时空微小拉伸。"},
+    ]
+    assert mod._normalize_search_agent_think(auth_msgs) == auth_msgs
+
+    # 4) _normalize_generic_tool_messages restores <|tool_list_start|>...<|tool_list_end|> and prepends <think>
+    legacy_generic = [
+        {
+            "role": "system",
+            "content": (
+                "You are TinkMind. You may call the following tools when helpful. "
+                "Emit each tool call as valid JSON inside <tool_call> tags:\n"
+                'Available tools (JSON):\n[{"name":"weather_lookup","parameters":{"type":"object"}}]'
+            ),
+        },
+        {"role": "user", "content": "Check Tokyo weather."},
+        {"role": "assistant", "content": '<tool_call>\n{"name":"weather_lookup","arguments":{"city":"Tokyo"}}\n</tool_call>'},
+        {"role": "user", "content": '<tool_response>\n{"temp_c":22}\n</tool_response>'},
+        {"role": "assistant", "content": "Tokyo is currently 22°C."},
+    ]
+    norm_gen = mod._normalize_generic_tool_messages(legacy_generic)
+    assert norm_gen is not None
+    assert "<|tool_list_start|>\n" in norm_gen[0]["content"]
+    assert "\n<|tool_list_end|>" in norm_gen[0]["content"]
+    assert "Available tools (JSON):" not in norm_gen[0]["content"]
+    assert norm_gen[2]["content"].startswith("<think>\n") and "<tool_call>" in norm_gen[2]["content"]
+    assert norm_gen[4]["content"].startswith("<think>\n") and "22°C" in norm_gen[4]["content"]
 

@@ -15,6 +15,7 @@ from ..config import AppConfig, load_config
 from .model_manager import (
     REASONING_EFFORT_THRESHOLDS,
     ModelManager,
+    inject_reasoning_effort_signal,
     resolve_early_exit_threshold,
 )
 from .openai_api import _async_stream_from_sync, register_openai_routes
@@ -77,8 +78,23 @@ class ContextCountRequest(BaseModel):
     messages: Optional[List[ChatMessage]] = None
     prompt: Optional[str] = None
     system_prompt: Optional[str] = None
+    reasoning_effort: Optional[str] = None
     enable_thinking: Optional[bool] = None
     enable_tools: Optional[bool] = None
+
+
+def _apply_effort_to_chat(
+    msgs: List[Dict[str, str]],
+    eff_sys: Optional[str],
+    reasoning_effort: Optional[str],
+) -> tuple[List[Dict[str, str]], Optional[str]]:
+    if eff_sys and (not msgs or msgs[0].get("role", "").strip() != "system"):
+        injected_sys = inject_reasoning_effort_signal(
+            [{"role": "system", "content": eff_sys}],
+            reasoning_effort,
+        )
+        return list(msgs), injected_sys[0]["content"]
+    return inject_reasoning_effort_signal(msgs, reasoning_effort), eff_sys
 
 
 def create_app(
@@ -221,6 +237,8 @@ def create_app(
             if (req.enable_tools is True and req.mode != "raw")
             else req.system_prompt
         )
+        if req.mode != "raw":
+            msgs, eff_sys = _apply_effort_to_chat(msgs, eff_sys, req.reasoning_effort)
         try:
             res = await asyncio.to_thread(
                 mm.count_context_tokens,
@@ -284,6 +302,7 @@ def create_app(
         )
         use_tools = req.enable_tools is True
         eff_sys = build_tools_system_prompt(req.system_prompt) if use_tools else req.system_prompt
+        msgs, eff_sys = _apply_effort_to_chat(msgs, eff_sys, req.reasoning_effort)
         try:
             if not use_tools:
                 return await asyncio.to_thread(
@@ -401,6 +420,7 @@ def create_app(
 
         use_tools = req.enable_tools is True
         eff_sys = build_tools_system_prompt(req.system_prompt) if use_tools else req.system_prompt
+        msgs, eff_sys = _apply_effort_to_chat(msgs, eff_sys, req.reasoning_effort)
         prefill_think = req.enable_thinking is True
 
         if not use_tools:

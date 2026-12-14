@@ -795,9 +795,13 @@ def test_responses_structured_tool_call_lazy_message_and_input_helpers() -> None
     """Verify /v1/responses lazy message creation for <think>...<tool_call>, _convert_responses_input, and _format_tools_block."""
     from myllm.serve.openai_api import _convert_responses_input, _format_tools_block
 
-    # 1. _convert_responses_input ignores `reasoning` items and summarizes `web_search_call` items
+    # 1. _convert_responses_input retains intra-turn `reasoning` items, strips earlier completed-turn `reasoning`,
+    #    merges parallel `function_call` / `function_call_output` items, and summarizes `web_search_call` items
     converted = _convert_responses_input(
         [
+            {"type": "message", "role": "user", "content": "上一轮问题"},
+            {"type": "reasoning", "id": "rs_old", "summary": [{"type": "summary_text", "text": "历史内部思考应剥离"}]},
+            {"type": "message", "role": "assistant", "content": "上一轮回答"},
             {"type": "message", "role": "user", "content": "查一下天气"},
             {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "内部思考"}]},
             {
@@ -807,16 +811,42 @@ def test_responses_structured_tool_call_lazy_message_and_input_helpers() -> None
                 "results": [{"title": "北京预报", "snippet": "晴 22°C", "url": "https://weather.example/bj"}],
             },
             {"type": "web_search_call", "id": "ws_empty"},
-            {"type": "function_call", "call_id": "call_1", "name": "calculator", "arguments": '{"expression":"1+1"}'},
+            {"type": "function_call", "call_id": "call_1", "name": "code_sandbox", "arguments": '{"code":"return 1+1;"}'},
             {"type": "function_call_output", "call_id": "call_1", "output": '{"result":2}'},
         ],
         instructions="Be helpful.",
     )
     assert converted[0] == {"role": "system", "content": "Be helpful."}
-    assert not any("内部思考" in m["content"] for m in converted)
+    assert not any("历史内部思考应剥离" in m["content"] for m in converted)
+    assert any("内部思考" in m["content"] for m in converted)
     ws_msgs = [m for m in converted if "[web_search: 北京天气]" in m["content"]]
     assert len(ws_msgs) == 1 and ws_msgs[0]["role"] == "assistant" and "晴 22°C" in ws_msgs[0]["content"]
-    assert len(converted) == 5  # system + user + ws_summary + function_call + function_call_output
+    assert len(converted) == 7  # system + old_user + old_asst + cur_user + ws_summary + function_call + function_call_output
+
+    # 1b. Parallel function_call + function_call_output merging & intra-turn reasoning attachment
+    par_converted = _convert_responses_input(
+        [
+            {"type": "message", "role": "user", "content": "对比北京和东京时间并算 6*7"},
+            {"type": "reasoning", "id": "rs_p1", "summary": [{"type": "summary_text", "text": "并行调用三项工具"}]},
+            {"type": "function_call", "call_id": "c1", "name": "get_current_time", "arguments": '{"timezone":"Asia/Shanghai"}'},
+            {"type": "function_call", "call_id": "c2", "name": "code_sandbox", "arguments": '{"code":"return 6*7;"}'},
+            {"type": "function_call_output", "call_id": "c1", "output": '{"time":"10:00:00"}'},
+            {"type": "function_call_output", "call_id": "c2", "output": '{"result":42}'},
+        ],
+        instructions=None,
+    )
+    assert [m["role"] for m in par_converted] == ["user", "assistant", "user"]
+    assert par_converted[1]["content"].startswith("<think>\n并行调用三项工具\n</think>\n")
+    assert par_converted[1]["content"].count("<tool_call>") == 2
+    assert par_converted[2]["content"].count("<tool_response>") == 2
+    assert "</tool_response>\n<tool_response>" in par_converted[2]["content"]
+
+    # 1c. Unclosed <think> isolation in parse_structured_output
+    from myllm.serve.openai_api import parse_structured_output
+    vis_u, reason_u, tc_u = parse_structured_output("<think>\n未闭合的思考内容不应泄露")
+    assert vis_u == "" and reason_u == "未闭合的思考内容不应泄露" and tc_u == []
+    vis_p, reason_p, _ = parse_structured_output("可见前缀<think>\n截断思考")
+    assert vis_p == "可见前缀" and reason_p == "截断思考"
 
     # 2. _format_tools_block handles {"type": "web_search"} and deduplicates same-name client function override
     block_builtin = _format_tools_block(

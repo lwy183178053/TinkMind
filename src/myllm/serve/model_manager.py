@@ -190,6 +190,50 @@ def resolve_early_exit_threshold(
     return None, effort_norm
 
 
+_REASONING_EFFORT_LINE_RE = re.compile(r"(?im)^Reasoning effort:\s*(low|medium|high)\b")
+
+
+def inject_reasoning_effort_signal(
+    messages: Sequence[Dict[str, str]],
+    effort: Optional[str],
+) -> List[Dict[str, str]]:
+    """
+    Inject canonical `Reasoning effort: low|medium|high` at the end of the `system` turn
+    (after `<|tool_list_end|>` when tools are enabled) or prepend a `system` turn if none exists.
+    Does not mutate or add a system turn when `effort` is None or unrecognized.
+    """
+    out = [dict(m) for m in messages]
+    if effort is None:
+        return out
+    eff = str(effort).strip().lower()
+    if eff not in ("low", "medium", "high"):
+        return out
+
+    if out and str(out[0].get("role", "")).strip() == "system":
+        sys_content = str(out[0].get("content") or "")
+        if _REASONING_EFFORT_LINE_RE.search(sys_content) or "Reasoning effort:" in sys_content:
+            return out
+        trimmed = sys_content.rstrip()
+        out[0]["content"] = (
+            f"{trimmed}\nReasoning effort: {eff}" if trimmed else f"Reasoning effort: {eff}"
+        )
+        return out
+
+    out.insert(0, {"role": "system", "content": f"Reasoning effort: {eff}"})
+    return out
+
+
+def _last_real_user_index(messages: Sequence[Dict[str, Any]]) -> int:
+    """Index of the last `user` message whose content does not start with `<tool_response>`."""
+    last_idx = -1
+    for idx, msg in enumerate(messages):
+        role = str(msg.get("role", "")).strip()
+        content = str(msg.get("content", ""))
+        if role == "user" and not content.lstrip().startswith("<tool_response>"):
+            last_idx = idx
+    return last_idx
+
+
 def _dir_size_mb(path: Path) -> float:
     total = 0
     for p in path.rglob("*"):
@@ -1154,13 +1198,18 @@ class ModelManager:
             len(messages) == 0 or messages[0].get("role", "").strip() != "system"
         ):
             normalized.append({"role": "system", "content": system_prompt})
-        for msg in messages:
+        last_real_user_idx = _last_real_user_index(messages)
+        for idx, msg in enumerate(messages):
             role = str(msg.get("role", "user")).strip()
             content = str(msg.get("content", ""))
             if role == "assistant":
-                content = strip_thinking_for_history(content)
-                if not content:
-                    continue
+                if last_real_user_idx != -1 and idx > last_real_user_idx:
+                    if not content.strip():
+                        continue
+                else:
+                    content = strip_thinking_for_history(content)
+                    if not content:
+                        continue
             normalized.append({"role": role, "content": content})
         prompt = tok.apply_chat_template(
             normalized, add_generation_prompt=True
@@ -1223,13 +1272,18 @@ class ModelManager:
                     len(msg_list) == 0 or str(msg_list[0].get("role", "")).strip() != "system"
                 ):
                     normalized.append({"role": "system", "content": system_prompt.strip()})
-                for m in msg_list:
+                last_real_user_idx = _last_real_user_index(msg_list)
+                for idx, m in enumerate(msg_list):
                     role = str(m.get("role", "user")).strip()
                     content = str(m.get("content", ""))
                     if role == "assistant":
-                        content = strip_thinking_for_history(content)
-                        if not content:
-                            continue
+                        if last_real_user_idx != -1 and idx > last_real_user_idx:
+                            if not content.strip():
+                                continue
+                        else:
+                            content = strip_thinking_for_history(content)
+                            if not content:
+                                continue
                     elif role == "user" and not content:
                         continue
                     normalized.append({"role": role, "content": content})

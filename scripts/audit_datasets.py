@@ -172,9 +172,14 @@ def audit_tokenized_jsonl(
 
 def _validate_grpo_verifier(ver: Any) -> Optional[str]:
     valid_types = {"math_exact", "python_unittest", "tool_call", "tool_response_faithful", "no_tool_call"}
-    valid_tools = {"get_current_time", "calculator", "web_search"}
+    valid_tools = {"get_current_time", "code_sandbox", "web_search"}
+    valid_efforts = {"low", "medium", "high"}
     if not isinstance(ver, dict) or ver.get("type") not in valid_types:
         return f"invalid verifier type {ver!r}"
+    if "reasoning_effort" in ver and ver["reasoning_effort"] is not None:
+        eff = ver["reasoning_effort"]
+        if not isinstance(eff, str) or eff.strip().lower() not in valid_efforts:
+            return f"invalid reasoning_effort {eff!r}"
     vtype = ver["type"]
     if vtype == "math_exact":
         ans = ver.get("answer")
@@ -186,11 +191,29 @@ def _validate_grpo_verifier(ver: Any) -> Optional[str]:
             return "python_unittest verifier missing non-empty test_code"
     elif vtype == "tool_call":
         et = ver.get("expected_tool")
-        if not isinstance(et, str) or et.strip() not in valid_tools:
-            return f"tool_call verifier invalid expected_tool {et!r}"
+        ets = ver.get("expected_tools")
+        has_single = et is not None
+        has_multi = ets is not None
+        if not has_single and not has_multi:
+            return "tool_call verifier missing expected_tool or expected_tools"
+        if has_single:
+            if not isinstance(et, str) or et.strip() not in valid_tools:
+                return f"tool_call verifier invalid expected_tool {et!r}"
+        if has_multi:
+            if (
+                not isinstance(ets, list)
+                or not ets
+                or not all(isinstance(t, str) and t.strip() in valid_tools for t in ets)
+            ):
+                return f"tool_call verifier invalid expected_tools {ets!r}"
         if "required_arg_values" in ver and ver["required_arg_values"] is not None:
             if not isinstance(ver["required_arg_values"], list):
                 return "tool_call verifier required_arg_values must be a list"
+        if "allow_retry" in ver and ver["allow_retry"] is not None:
+            if not isinstance(ver["allow_retry"], bool):
+                return "tool_call verifier allow_retry must be a bool"
+        if "expected_result" in ver and ver["expected_result"] is None:
+            return "tool_call verifier expected_result must not be None"
     elif vtype in ("tool_response_faithful", "no_tool_call"):
         rv = ver.get("required_values")
         if not isinstance(rv, list) or not rv or not all(isinstance(v, str) and bool(v.strip()) for v in rv):

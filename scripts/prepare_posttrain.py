@@ -38,10 +38,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from myllm.data.cleaners import Deduplicator
-from myllm.data.corpus_hygiene import is_clean_posttrain_record, sanitize_source_tag
+from myllm.data.cleaners import Deduplicator, contains_refusal_cliche
+from myllm.data.corpus_hygiene import has_other_llm_identity, is_clean_posttrain_record, sanitize_source_tag
 from myllm.data.dpo_dataset import _encode_final_assistant_only, tokenize_dpo_pair
 from myllm.data.grpo_dataset import format_grpo_prompt
+from myllm.data.identity import build_tinkmind_identity_conversations
 from myllm.data.open_datasets import (
     _ensure_no_readme_in_dir,
     _normalize_problem_for_dedup,
@@ -234,20 +235,155 @@ def _has_banned_canned_think(text: str) -> bool:
     return False
 
 
-def _strip_canned_think_in_messages(messages: Sequence[Dict[str, str]]) -> List[Dict[str, str]]:
-    """Strip canned synthetic `<think>` blocks from search_agent turns while preserving tool calls/answers."""
+_TOOL_CALL_BODY_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+_TOOL_RESP_BODY_RE = re.compile(r"<tool_response>\s*(.*?)\s*</tool_response>", re.DOTALL)
+_GENERIC_AVAIL_TOOLS_RE = re.compile(r"Available tools \(JSON\):\s*(\[[\s\S]*\])")
+
+
+def _extract_tool_call_summary(text: str) -> Tuple[str, str]:
+    m = _TOOL_CALL_BODY_RE.search(str(text or ""))
+    if not m:
+        return "", ""
+    try:
+        obj = json.loads(m.group(1))
+        name = str(obj.get("name", "")).strip()
+        args = obj.get("arguments") or {}
+        if isinstance(args, dict) and args:
+            first_v = next(iter(args.values()))
+            arg_s = str(first_v).replace("\n", " ").strip()[:38]
+        else:
+            arg_s = m.group(1).replace("\n", " ").strip()[:38]
+        return name, arg_s
+    except Exception:
+        return "", m.group(1).replace("\n", " ").strip()[:38]
+
+
+def _extract_tool_resp_snippet(text: str) -> str:
+    m = _TOOL_RESP_BODY_RE.search(str(text or ""))
+    raw = m.group(1) if m else str(text or "")
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            if obj.get("results") and isinstance(obj["results"], list) and obj["results"]:
+                first = obj["results"][0]
+                if isinstance(first, dict):
+                    snip = str(first.get("snippet") or first.get("title") or "").strip()
+                    if snip:
+                        return snip.replace("\n", " ")[:48]
+            for k in ("result", "stdout", "datetime", "error", "query"):
+                if obj.get(k) is not None and str(obj[k]).strip():
+                    return f"{k}={str(obj[k]).strip()[:40]}"
+    except Exception:
+        pass
+    return re.sub(r"\s+", " ", raw).strip()[:48]
+
+
+def _build_contextual_think_for_assistant(
+    content: str,
+    *,
+    user_q: str,
+    last_tool_q: str,
+    last_resp_snip: str,
+    turn_idx: int,
+) -> str:
+    q_short = re.sub(r"\s+", " ", user_q or "当前请求").strip()[:34]
+    ans_short = re.sub(r"\s+", " ", strip_thinking_for_history(content)).strip()[:34]
+    t_name, t_arg = _extract_tool_call_summary(content)
+    if t_name:
+        arg_note = f"「{t_arg}」" if t_arg else "对应参数"
+        return f"针对问题「{q_short}」，需要外部依据，调用 `{t_name}` 查询{arg_note}（轮次#{turn_idx}）"
+    if last_resp_snip:
+        q_ref = last_tool_q[:26] if last_tool_q else q_short[:26]
+        return f"结合「{q_ref}」检索返回（{last_resp_snip}），核对关键事实并回答「{q_short[:24]}」：{ans_short}"
+    if ans_short:
+        return f"围绕问题「{q_short}」梳理核心信息后作答（要点：{ans_short}，轮次#{turn_idx}）"
+    return f"先明确「{q_short}」的解题思路再组织回复（轮次#{turn_idx}）"
+
+
+def _normalize_single_search_agent_reply(
+    content: str,
+    *,
+    user_q: str,
+    last_tool_q: str = "",
+    last_resp_snip: str = "",
+    turn_idx: int = 0,
+) -> str:
+    """Preserve authentic `<think>` blocks; deterministically rewrite ONLY canned `<think>` or add contextual `<think>`."""
+    raw = str(content or "").strip()
+    if not raw:
+        return ""
+    m = _THINK_RE.match(raw)
+    if m:
+        body = m.group(1).strip()
+        post = raw[m.end():].lstrip()
+        if not post:
+            return raw
+        if body and len(body) >= 15 and not any(phrase in body for phrase in BANNED_CANNED_THINK_PHRASES):
+            return raw
+        new_body = _build_contextual_think_for_assistant(
+            post,
+            user_q=user_q,
+            last_tool_q=last_tool_q,
+            last_resp_snip=last_resp_snip,
+            turn_idx=turn_idx,
+        )
+        return f"<think>\n{new_body}\n</think>\n{post}"
+
+    post = strip_thinking_for_history(raw)
+    if not post:
+        return raw
+    new_body = _build_contextual_think_for_assistant(
+        post,
+        user_q=user_q,
+        last_tool_q=last_tool_q,
+        last_resp_snip=last_resp_snip,
+        turn_idx=turn_idx,
+    )
+    return f"<think>\n{new_body}\n</think>\n{post}"
+
+
+def _normalize_search_agent_think(messages: Sequence[Dict[str, str]]) -> List[Dict[str, str]]:
+    """
+    Preserve authentic `<think>` blocks in `search_agent` conversations while rewriting ONLY
+    canned phrases matching `BANNED_CANNED_THINK_PHRASES` into diverse contextual reasoning.
+    Never strips `<think>` from search-agent turns.
+    """
     out: List[Dict[str, str]] = []
-    for m in messages:
+    last_user_q = ""
+    last_tool_q = ""
+    last_resp_snip = ""
+    for t_idx, m in enumerate(messages):
         role = str(m.get("role", ""))
         content = str(m.get("content", ""))
-        if role == "assistant" and ("<think>" in content or "</think>" in content):
-            cleaned = strip_thinking_for_history(content)
-            if not cleaned:
+        if role == "user":
+            if "<tool_response>" in content:
+                last_resp_snip = _extract_tool_resp_snippet(content)
+            else:
+                last_user_q = content
+                last_tool_q = ""
+                last_resp_snip = ""
+            out.append({"role": role, "content": content})
+        elif role == "assistant":
+            norm = _normalize_single_search_agent_reply(
+                content,
+                user_q=last_user_q,
+                last_tool_q=last_tool_q,
+                last_resp_snip=last_resp_snip,
+                turn_idx=t_idx,
+            )
+            if not norm:
                 return []
-            out.append({"role": role, "content": cleaned})
+            _, t_arg = _extract_tool_call_summary(norm)
+            if t_arg:
+                last_tool_q = t_arg
+            out.append({"role": role, "content": norm})
         else:
             out.append({"role": role, "content": content})
     return out
+
+
+# Thin backward-compatible alias (replaces prior canned-strip behavior with contextual normalization)
+_strip_canned_think_in_messages = _normalize_search_agent_think
 
 
 def _rewrite_tool_system_msgs(messages: Sequence[Dict[str, str]], tool_sys: str) -> List[Dict[str, str]]:
@@ -259,21 +395,109 @@ def _rewrite_tool_system_msgs(messages: Sequence[Dict[str, str]], tool_sys: str)
     return out
 
 
-def _normalize_generic_tool_messages(messages: Sequence[Dict[str, str]]) -> Optional[List[Dict[str, str]]]:
-    """Normalize generic function-calling SFT rows to eliminate `<|tool_list_start|>`/`<|tool_list_end|>`."""
-    out: List[Dict[str, str]] = []
-    for m in messages:
-        role = str(m.get("role", ""))
-        content = str(m.get("content", ""))
-        if role == "system":
-            content = content.replace("<|tool_list_start|>\n", "Available tools (JSON):\n")
-            content = content.replace("<|tool_list_start|>", "Available tools (JSON):\n")
-            content = content.replace("\n<|tool_list_end|>", "")
-            content = content.replace("<|tool_list_end|>", "")
-        elif "<|tool_list_start|>" in content or "<|tool_list_end|>" in content:
+def _convert_avail_tools_to_tags(sys_content: str) -> Optional[str]:
+    if "<|tool_list_start|>" in sys_content and "<|tool_list_end|>" in sys_content:
+        m = re.search(r"<\|tool_list_start\|>\s*(.*?)\s*<\|tool_list_end\|>", sys_content, re.DOTALL)
+        if not m:
             return None
-        out.append({"role": role, "content": content.strip()})
-    if not out or out[-1]["role"] != "assistant":
+        try:
+            parsed = json.loads(m.group(1))
+            if isinstance(parsed, list) and parsed:
+                return sys_content
+        except Exception:
+            return None
+        return None
+    marker = "Available tools (JSON):"
+    pos = sys_content.find(marker)
+    if pos < 0:
+        return None
+    after = sys_content[pos + len(marker):]
+    stripped = after.lstrip()
+    if not stripped.startswith("["):
+        return None
+    try:
+        parsed, end_idx = json.JSONDecoder().raw_decode(stripped)
+        if not isinstance(parsed, list) or not parsed:
+            return None
+        json_slice = stripped[:end_idx]
+        tail = stripped[end_idx:]
+        return f"{sys_content[:pos]}<|tool_list_start|>\n{json_slice}\n<|tool_list_end|>{tail}"
+    except Exception:
+        return None
+
+
+def _normalize_generic_tool_messages(messages: Sequence[Dict[str, str]]) -> Optional[List[Dict[str, str]]]:
+    """
+    Normalize generic function-calling SFT rows:
+      - Require valid tool declarations and convert `"Available tools (JSON):\\n[{...}]"` into
+        `<|tool_list_start|>\\n[{...}]\\n<|tool_list_end|>` (drop bare headers with no JSON list)
+      - Strip `<think>` from completed prior user turns (`i < last_real_user_idx`)
+      - Prepend concise, varied contextual `<think>` to current-turn (`i > last_real_user_idx`)
+        tool-call and post-`<tool_response>` (or bare) assistant turns lacking `<think>`.
+    """
+    last_real_user_idx = max(
+        (
+            i
+            for i, m in enumerate(messages)
+            if str(m.get("role", "")) == "user"
+            and not str(m.get("content", "")).lstrip().startswith("<tool_response>")
+        ),
+        default=-1,
+    )
+    if last_real_user_idx < 0:
+        return None
+
+    out: List[Dict[str, str]] = []
+    has_valid_tools = False
+    last_user_q = ""
+    last_tool_q = ""
+    last_resp_snip = ""
+    for t_idx, m in enumerate(messages):
+        role = str(m.get("role", ""))
+        content = str(m.get("content", "")).strip()
+        if role == "system":
+            conv_sys = _convert_avail_tools_to_tags(content)
+            if conv_sys is None:
+                return None
+            has_valid_tools = True
+            out.append({"role": role, "content": conv_sys.strip()})
+            continue
+        if "<|tool_list_start|>" in content or "<|tool_list_end|>" in content:
+            return None
+        if role == "user":
+            if content.lstrip().startswith("<tool_response>") or "<tool_response>" in content:
+                last_resp_snip = _extract_tool_resp_snippet(content)
+            else:
+                last_user_q = content
+                last_tool_q = ""
+                last_resp_snip = ""
+            out.append({"role": role, "content": content})
+        elif role == "assistant":
+            if t_idx < last_real_user_idx:
+                cleaned = strip_thinking_for_history(content)
+                if not cleaned:
+                    return None
+                _, t_arg = _extract_tool_call_summary(cleaned)
+                if t_arg:
+                    last_tool_q = t_arg
+                out.append({"role": role, "content": cleaned})
+            else:
+                norm = _normalize_single_search_agent_reply(
+                    content,
+                    user_q=last_user_q,
+                    last_tool_q=last_tool_q,
+                    last_resp_snip=last_resp_snip,
+                    turn_idx=t_idx,
+                )
+                if not norm:
+                    return None
+                _, t_arg = _extract_tool_call_summary(norm)
+                if t_arg:
+                    last_tool_q = t_arg
+                out.append({"role": role, "content": norm})
+        else:
+            out.append({"role": role, "content": content})
+    if not has_valid_tools or not out or out[-1]["role"] != "assistant":
         return None
     return out
 
@@ -477,11 +701,12 @@ def build_posttrain_datasets(
     synth_scale: float = 1.0,
     dpo_synth_scale: Optional[float] = None,
     stitched_multiturn_count: int = 4500,
-    tool_rlvr_count: int = 6800,
+    tool_rlvr_count: int = 7400,
     local_cot_cap: int = 38000,
     local_general_sft_cap: int = 15000,
-    local_tools_cap: int = 3000,
+    local_tools_cap: int = 800,
     local_general_dpo_cap: int = 2500,
+    identity_repeat: int = 2,
     include_open_hf: bool = True,
     open_sft_targets: Optional[Dict[str, int]] = None,
     open_dpo_targets: Optional[Dict[str, int]] = None,
@@ -638,6 +863,11 @@ def build_posttrain_datasets(
                     if src == "local_general_sft" and _non_system_chars(msgs) < 200:
                         continue
                     allow_tc = src == "local_generic_tools"
+                    if allow_tc:
+                        norm_msgs = _normalize_generic_tool_messages(msgs)
+                        if not norm_msgs:
+                            continue
+                        msgs = norm_msgs
                     rec = {"source": src, "messages": msgs}
                     if not is_clean_messages(msgs, allow_tool_call=allow_tc) or not _validate_sft_think_and_hygiene(
                         rec, allow_tool_call=allow_tc
@@ -696,7 +926,7 @@ def build_posttrain_datasets(
         sa_kept_tr, sa_kept_va = 0, 0
         for obj in _iter_jsonl(search_agent_dir / "search_agent_sft.jsonl"):
             msgs = _rewrite_tool_system_msgs(obj.get("messages") or [], tool_sys)
-            msgs = _strip_canned_think_in_messages(msgs)
+            msgs = _normalize_search_agent_think(msgs)
             rec = {"source": "local_search_agent", "messages": msgs}
             if not msgs or not is_clean_messages(msgs, allow_tool_call=True) or not _validate_sft_think_and_hygiene(
                 rec, allow_tool_call=True
@@ -716,9 +946,28 @@ def build_posttrain_datasets(
         sa_dpo_tr, sa_dpo_va = 0, 0
         for i, obj in enumerate(_iter_jsonl(search_agent_dir / "search_agent_dpo.jsonl")):
             raw_p = obj.get("prompt")
-            ctx = _rewrite_tool_system_msgs(raw_p, tool_sys) if isinstance(raw_p, list) else [{"role": "user", "content": str(raw_p or "")}]
-            chosen = strip_thinking_for_history(str(obj.get("chosen", "")))
-            rejected = strip_thinking_for_history(str(obj.get("rejected", "")))
+            if isinstance(raw_p, list):
+                ctx = _rewrite_tool_system_msgs(raw_p, tool_sys)
+                ctx = _normalize_search_agent_think(ctx)
+            else:
+                ctx = [{"role": "user", "content": str(raw_p or "")}]
+            p_last_u = next(
+                (str(m.get("content", "")) for m in reversed(ctx) if m.get("role") == "user" and "<tool_response>" not in str(m.get("content", ""))),
+                "",
+            )
+            p_last_resp = next(
+                (_extract_tool_resp_snippet(str(m.get("content", ""))) for m in reversed(ctx) if m.get("role") == "user" and "<tool_response>" in str(m.get("content", ""))),
+                "",
+            )
+            chosen = _normalize_single_search_agent_reply(
+                str(obj.get("chosen", "")),
+                user_q=p_last_u,
+                last_resp_snip=p_last_resp,
+                turn_idx=i,
+            )
+            rej_raw = str(obj.get("rejected", "")).strip()
+            rej_stripped = strip_thinking_for_history(rej_raw)
+            rejected = rej_stripped if rej_stripped else rej_raw
             if not ctx or not chosen or not rejected or chosen == rejected or _has_banned_canned_think(chosen):
                 continue
             rec = {"source": "local_search_agent_dpo", "prompt": ctx, "chosen": chosen, "rejected": rejected}
@@ -1000,6 +1249,41 @@ def build_posttrain_datasets(
                 dpo_val_raw.append(r)
             else:
                 dpo_train_raw.append(r)
+
+    if identity_repeat > 0:
+        id_convs = build_tinkmind_identity_conversations(
+            brand_en="TinkMind",
+            brand_zh="",
+            repeat=identity_repeat,
+            include_think=True,
+        )
+        id_tr, id_va, id_dropped = 0, 0, 0
+        for conv in id_convs:
+            rec: Dict[str, Any] = {"source": "identity_anchor", "category": "identity", "messages": conv}
+            asst_bad = any(
+                has_other_llm_identity(str(m.get("content", "")), allow_tinkmind_anchor=True)[0]
+                or contains_refusal_cliche(str(m.get("content", "")))
+                for m in conv
+                if m.get("role") == "assistant"
+            )
+            if asst_bad or not _validate_sft_think_and_hygiene(rec, allow_tool_call=False):
+                id_dropped += 1
+                continue
+            key = json.dumps(conv, ensure_ascii=False, sort_keys=True)
+            if sft_dedup.add_if_new(key) is None:
+                continue
+            if _is_val_by_hash(key, ratio=0.02):
+                sft_val_raw.append(rec)
+                id_va += 1
+            else:
+                sft_train_raw.append(rec)
+                id_tr += 1
+        component_stats["identity_anchor"] = {
+            "generated": len(id_convs),
+            "train": id_tr,
+            "val": id_va,
+            "dropped": id_dropped,
+        }
 
     if tool_rlvr_count > 0:
         tool_rlvr_rows, tool_rlvr_st = generate_tool_rlvr(seed=seed, count=tool_rlvr_count)
@@ -1288,11 +1572,12 @@ def main() -> None:
     parser.add_argument("--synth-scale", type=float, default=1.0)
     parser.add_argument("--dpo-synth-scale", type=float, default=1.22)
     parser.add_argument("--stitched-multiturn-count", type=int, default=4500)
-    parser.add_argument("--tool-rlvr-count", type=int, default=6800)
+    parser.add_argument("--tool-rlvr-count", type=int, default=7400)
     parser.add_argument("--local-cot-cap", type=int, default=38000)
     parser.add_argument("--local-general-sft-cap", type=int, default=15000)
-    parser.add_argument("--local-tools-cap", type=int, default=3000)
+    parser.add_argument("--local-tools-cap", type=int, default=800)
     parser.add_argument("--local-general-dpo-cap", type=int, default=2500)
+    parser.add_argument("--identity-repeat", type=int, default=2)
     parser.add_argument("--skip-open-hf", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -1319,6 +1604,7 @@ def main() -> None:
         local_general_sft_cap=args.local_general_sft_cap,
         local_tools_cap=args.local_tools_cap,
         local_general_dpo_cap=args.local_general_dpo_cap,
+        identity_repeat=args.identity_repeat,
         include_open_hf=(not args.skip_open_hf),
         seed=args.seed,
         hf_repo=args.hf_repo,

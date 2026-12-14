@@ -14,7 +14,11 @@ import websockets
 from websockets.exceptions import ConnectionClosed
 
 from ..config import AppConfig
-from .model_manager import ModelManager, _normalize_brand_model_name
+from .model_manager import (
+    ModelManager,
+    _normalize_brand_model_name,
+    inject_reasoning_effort_signal,
+)
 from .openai_api import (
     OpenAIMessage,
     _OpenResponsesStreamState,
@@ -269,6 +273,7 @@ class RelayWorker:
                     _convert_chat_messages(parsed_msgs),
                     req.get("tools"),
                 )
+                msgs = inject_reasoning_effort_signal(msgs, req.get("reasoning_effort"))
                 max_new = req.get("max_completion_tokens") or req.get("max_tokens")
                 stop_seqs = _normalize_stop(req.get("stop"))
                 resolved, effort_label = self.mm.resolve_inference_params(
@@ -536,16 +541,17 @@ class RelayWorker:
                 tools = req.get("tools")
                 if tools is not None and not isinstance(tools, list):
                     tools = None
-                msgs = _inject_tools_into_messages(
-                    _convert_responses_input(req_input, instructions),
-                    tools,
-                )
-                max_new = req.get("max_output_tokens") or req.get("max_tokens")
-                stop_seqs = _resolve_stop_with_tools(req.get("stop"), tools)
                 reasoning_obj = req.get("reasoning")
                 raw_effort = req.get("reasoning_effort") or (
                     reasoning_obj.get("effort") if isinstance(reasoning_obj, dict) else None
                 )
+                msgs = _inject_tools_into_messages(
+                    _convert_responses_input(req_input, instructions),
+                    tools,
+                )
+                msgs = inject_reasoning_effort_signal(msgs, raw_effort)
+                max_new = req.get("max_output_tokens") or req.get("max_tokens")
+                stop_seqs = _resolve_stop_with_tools(req.get("stop"), tools)
                 resolved, effort_label = self.mm.resolve_inference_params(
                     reasoning_effort=raw_effort,
                     early_exit_threshold=req.get("early_exit_threshold"),

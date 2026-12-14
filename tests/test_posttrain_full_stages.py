@@ -12,6 +12,7 @@ from myllm.data.grpo_dataset import (
     GRPODataset,
     _verify_tool_call,
     format_grpo_prompt,
+    score_effort_length,
     score_think_format,
     verify_rlvr_completion,
 )
@@ -125,35 +126,58 @@ def test_rlvr_verifiers_math_code_tool_and_think_format() -> None:
     )
     assert task_code_bad == 0.0
 
-    # Built-in 3-tool verifiers
-    _, task_calc, fmt_calc = verify_rlvr_completion(
-        '<tool_call>\n{"name":"calculator","arguments":{"expression":"120 * 15 + 10"}}\n</tool_call>',
-        {"type": "tool_call", "expected_tool": "calculator", "required_arg_values": ["(120 * 15) + 10"]},
+    # Built-in 3-tool verifiers (always-on <think> required for fmt_r == 1.0)
+    _, task_sb, fmt_sb = verify_rlvr_completion(
+        '<think>\nUse code_sandbox to compute 120 * 15 + 10 accurately.\n</think>\n'
+        '<tool_call>\n{"name":"code_sandbox","arguments":{"code":"return (120 * 15) + 10;"}}\n</tool_call>',
+        {"type": "tool_call", "expected_tool": "code_sandbox", "expected_result": 1810},
     )
-    assert task_calc == 1.0 and fmt_calc == 1.0
+    assert task_sb == 1.0 and fmt_sb == 1.0
+
+    # Missing <think> receives 0.0 format reward (always-on <think> contract)
+    _, task_sb_nothink, fmt_sb_nothink = verify_rlvr_completion(
+        '<tool_call>\n{"name":"code_sandbox","arguments":{"code":"return (120 * 15) + 10;"}}\n</tool_call>',
+        {"type": "tool_call", "expected_tool": "code_sandbox", "expected_result": 1810},
+    )
+    assert task_sb_nothink == 1.0 and fmt_sb_nothink == 0.0
 
     _, task_forbid, _ = verify_rlvr_completion(
+        '<think>\nQuery current Shanghai time.\n</think>\n'
         '<|tool_list_start|><tool_call>\n{"name":"get_current_time","arguments":{"timezone":"Asia/Shanghai"}}\n</tool_call>',
         {"type": "tool_call", "expected_tool": "get_current_time", "required_arg_values": ["Asia/Shanghai"], "forbidden_substrings": ["<|tool_list_start|>"]},
     )
     assert task_forbid == 0.0
 
-    _, task_faithful, _ = verify_rlvr_completion(
-        "北京时间当前为 2026-03-15 10:30:00。",
+    _, task_faithful, fmt_faithful = verify_rlvr_completion(
+        "<think>\nExtract the exact date and time from the tool response.\n</think>\n北京时间当前为 2026-03-15 10:30:00。",
         {"type": "tool_response_faithful", "required_values": ["2026-03-15", "10:30:00"], "forbidden_substrings": ["<tool_call>"]},
     )
-    assert task_faithful == 1.0
+    assert task_faithful == 1.0 and fmt_faithful == 1.0
 
     _, task_notool_bad, _ = verify_rlvr_completion(
-        '<tool_call>\n{"name":"web_search","arguments":{"query":"1+1"}}\n</tool_call>',
+        '<think>\nTrying to search needlessly.\n</think>\n<tool_call>\n{"name":"web_search","arguments":{"query":"1+1"}}\n</tool_call>',
         {"type": "no_tool_call", "required_values": ["2"], "forbidden_substrings": ["<tool_call>"]},
     )
     assert task_notool_bad == 0.0
 
-    # Malformed <think> format receives 0.0 format reward
+    # Absent or malformed <think> format receives 0.0 format reward
+    assert score_think_format("Plain answer without think tags.") == 0.0
+    assert score_think_format("Plain answer without think tags.", verifier_type="tool_call") == 0.0
     assert score_think_format("<think>\nUnclosed reasoning without end tag") == 0.0
     assert score_think_format("<think>too short</think>\nanswer") == 0.0
     assert score_think_format("<think>\nValid reasoning step one and two.\n</think>\nAnswer") == 1.0
+
+    # Effort-aware length shaping stays strictly within [-0.15, +0.15] and total in [0.0, 1.0]
+    short_ok = "<think>\nQuick math: 6 * 7 = 42.\n</think>\n42"
+    long_body = " ".join(f"step{i}" for i in range(260))
+    long_ok = f"<think>\n{long_body}\n</think>\n42"
+    assert -0.15 <= score_effort_length(short_ok, "low") <= 0.15
+    assert score_effort_length(short_ok, "low") > 0.0
+    assert score_effort_length(long_ok, "low") < 0.0
+    assert score_effort_length(short_ok, "high") < 0.0
+    assert score_effort_length(long_ok, "high") > 0.0
+    tot_low, _, _ = verify_rlvr_completion(short_ok, {"type": "no_tool_call", "required_values": ["42"], "reasoning_effort": "low"})
+    assert 0.0 <= tot_low <= 1.0
 
 
 def test_grpo_rollout_causal_shift_and_advantages() -> None:
@@ -618,13 +642,13 @@ def test_generate_group_stop_tokens_and_grpo_rollout_appends_exact_stop_token(
 def test_verify_tool_call_blocks_think_tag_spoofing() -> None:
     verifier = {
         "type": "tool_call",
-        "expected_tool": "calculator",
-        "required_arg_values": ["(120 * 15) + 10"],
+        "expected_tool": "code_sandbox",
+        "expected_result": 1810,
     }
 
     # (a) Spoofed <tool_call> inside <think>...</think> followed by non-tool visible text -> 0.0
     spoof_visible = (
-        '<think>\nMaybe call <tool_call>{"name":"calculator","arguments":{"expression":"120 * 15 + 10"}}</tool_call>\n</think>\n'
+        '<think>\nMaybe call <tool_call>{"name":"code_sandbox","arguments":{"code":"return 120 * 15 + 10;"}}</tool_call>\n</think>\n'
         "Here is my final answer without calling any tool: 1810."
     )
     assert _verify_tool_call(spoof_visible, verifier) == 0.0
@@ -633,7 +657,7 @@ def test_verify_tool_call_blocks_think_tag_spoofing() -> None:
 
     # (b) <think><tool_call>...</tool_call></think> with empty post-think text -> 0.0
     spoof_empty_post = (
-        '<think><tool_call>{"name":"calculator","arguments":{"expression":"120 * 15 + 10"}}</tool_call></think>'
+        '<think><tool_call>{"name":"code_sandbox","arguments":{"code":"return 120 * 15 + 10;"}}</tool_call></think>'
     )
     assert _verify_tool_call(spoof_empty_post, verifier) == 0.0
     _, task_b, _ = verify_rlvr_completion(spoof_empty_post, verifier)
@@ -641,7 +665,7 @@ def test_verify_tool_call_blocks_think_tag_spoofing() -> None:
 
     # (c) Unclosed <think><tool_call>... -> 0.0
     spoof_unclosed = (
-        '<think>\nReasoning without closing tag.\n<tool_call>\n{"name":"calculator","arguments":{"expression":"120 * 15 + 10"}}\n</tool_call>'
+        '<think>\nReasoning without closing tag.\n<tool_call>\n{"name":"code_sandbox","arguments":{"code":"return 120 * 15 + 10;"}}\n</tool_call>'
     )
     assert _verify_tool_call(spoof_unclosed, verifier) == 0.0
     _, task_c, _ = verify_rlvr_completion(spoof_unclosed, verifier)
@@ -649,7 +673,7 @@ def test_verify_tool_call_blocks_think_tag_spoofing() -> None:
 
     # (d) Nested unbalanced <think><think>...</think> -> 0.0
     nested_unbalanced_open = (
-        '<think><think>inner</think>\n<tool_call>\n{"name":"calculator","arguments":{"expression":"120 * 15 + 10"}}\n</tool_call>'
+        '<think><think>inner</think>\n<tool_call>\n{"name":"code_sandbox","arguments":{"code":"return 120 * 15 + 10;"}}\n</tool_call>'
     )
     assert _verify_tool_call(nested_unbalanced_open, verifier) == 0.0
     _, task_d_unbal, _ = verify_rlvr_completion(nested_unbalanced_open, verifier)
@@ -657,7 +681,7 @@ def test_verify_tool_call_blocks_think_tag_spoofing() -> None:
 
     # (e) Leading unmatched </think> -> 0.0
     leading_unmatched_close = (
-        '</think>\n<tool_call>\n{"name":"calculator","arguments":{"expression":"120 * 15 + 10"}}\n</tool_call>'
+        '</think>\n<tool_call>\n{"name":"code_sandbox","arguments":{"code":"return 120 * 15 + 10;"}}\n</tool_call>'
     )
     assert _verify_tool_call(leading_unmatched_close, verifier) == 0.0
     _, task_e_close, _ = verify_rlvr_completion(leading_unmatched_close, verifier)
@@ -665,8 +689,8 @@ def test_verify_tool_call_blocks_think_tag_spoofing() -> None:
 
     # (f) Valid <think>...</think>\n<tool_call>...</tool_call> -> 1.0
     valid = (
-        "<think>\nLet us compute 120 * 15 + 10 accurately with the calculator tool.\n</think>\n"
-        '<tool_call>\n{"name":"calculator","arguments":{"expression":"120 * 15 + 10"}}\n</tool_call>'
+        "<think>\nLet us compute 120 * 15 + 10 accurately with the code_sandbox tool.\n</think>\n"
+        '<tool_call>\n{"name":"code_sandbox","arguments":{"code":"return (120 * 15) + 10;"}}\n</tool_call>'
     )
     assert _verify_tool_call(valid, verifier) == 1.0
     _, task_d, fmt_d = verify_rlvr_completion(valid, verifier)
