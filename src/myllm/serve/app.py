@@ -7,8 +7,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from ..config import AppConfig, load_config
@@ -122,47 +121,15 @@ def create_app(
     app.state.config = cfg
     app.state.model_manager = mm
 
-    web_dir = Path(cfg.serve.web_dir)
-    if not web_dir.is_absolute() and not web_dir.exists():
-        repo_candidate = Path(__file__).resolve().parents[3] / cfg.serve.web_dir
-        if repo_candidate.exists():
-            web_dir = repo_candidate
-
     @app.get("/", include_in_schema=False)
-    async def index() -> FileResponse:
-        idx_path = web_dir / "index.html"
-        if not idx_path.is_file():
-            raise HTTPException(status_code=404, detail=f"Frontend not found at {idx_path}")
-        return FileResponse(
-            str(idx_path),
-            media_type="text/html; charset=utf-8",
-            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
-        )
-
-    @app.get("/styles.css", include_in_schema=False)
-    async def styles_css() -> FileResponse:
-        p = web_dir / "styles.css"
-        if not p.is_file():
-            raise HTTPException(status_code=404, detail="styles.css not found")
-        return FileResponse(
-            str(p),
-            media_type="text/css; charset=utf-8",
-            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
-        )
-
-    @app.get("/app.js", include_in_schema=False)
-    async def app_js() -> FileResponse:
-        p = web_dir / "app.js"
-        if not p.is_file():
-            raise HTTPException(status_code=404, detail="app.js not found")
-        return FileResponse(
-            str(p),
-            media_type="application/javascript; charset=utf-8",
-            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
-        )
-
-    if web_dir.is_dir():
-        app.mount("/static", StaticFiles(directory=str(web_dir)), name="static")
+    async def index() -> Dict[str, Any]:
+        return {
+            "status": "ok",
+            "service": "TinkMind Python Inference & Relay Backend",
+            "model_name": cfg.model.model_name,
+            "api": "/v1/responses",
+            "health": "/api/health",
+        }
 
     @app.get("/api/health")
     async def health() -> Dict[str, Any]:

@@ -243,9 +243,7 @@ def test_stage3_early_exit_threshold_sensitivity() -> None:
         mm.unload_model()
 
 
-def test_live_uvicorn_playwright_ui_e2e() -> None:
-    playwright_sync = pytest.importorskip("playwright.sync_api")
-
+def test_live_uvicorn_api_e2e() -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         port = int(sock.getsockname()[1])
@@ -271,108 +269,12 @@ def test_live_uvicorn_playwright_ui_e2e() -> None:
             time.sleep(0.25)
         assert ready, f"Uvicorn failed to become ready at {base_url}"
 
-        with playwright_sync.sync_playwright() as p:
-            browser = None
-            for kwargs in (
-                {"headless": True},
-                {"headless": True, "channel": "chrome"},
-                {"headless": True, "channel": "msedge"},
-            ):
-                try:
-                    browser = p.chromium.launch(**kwargs)
-                    break
-                except Exception:
-                    continue
-            if browser is None:
-                pytest.skip("No Playwright Chromium/Chrome/Edge browser executable available")
-
-            page = browser.new_page(viewport={"width": 1280, "height": 900})
-            page_errors: list[str] = []
-            external_reqs: list[str] = []
-            failed_reqs: list[str] = []
-            http_errors: list[str] = []
-
-            page.on("pageerror", lambda err: page_errors.append(str(err)))
-            page.on(
-                "request",
-                lambda req: external_reqs.append(req.url)
-                if urlparse(req.url).scheme in ("http", "https", "ws", "wss")
-                and urlparse(req.url).hostname not in ("127.0.0.1", "localhost")
-                else None,
-            )
-            page.on("requestfailed", lambda req: failed_reqs.append(f"{req.url}: {req.failure}"))
-            page.on(
-                "response",
-                lambda res: http_errors.append(f"{res.status} {res.url}")
-                if res.status >= 400 and not res.url.endswith("/favicon.ico")
-                else None,
-            )
-
-            resp = page.goto(base_url, wait_until="networkidle")
-            assert resp is not None and resp.status == 200
-            # Verify training monitor UI has been completely removed
-            assert page.locator("#tab-monitor").count() == 0
-            assert page.locator("#welcome-hero").is_visible()
-            assert page.locator("#sidebar").is_visible()
-
-            # Open model & checkpoint picker modal
-            page.locator("#hdr-model-badge").click()
-            page.wait_for_selector("#model-modal:not(.hidden)")
-            page.locator("#btn-refresh-ckpts").click()
-            page.wait_for_timeout(400)
-
-            chat_card = page.locator("#ckpt-list .ckpt-card", has_text="stage4/final").first
-            if chat_card.count() == 0:
-                chat_card = page.locator("#ckpt-list .ckpt-card", has_text="stage3/final").first
-            if chat_card.count() > 0 and torch.cuda.is_available():
-                chat_card.locator(".btn-load-ckpt").click()
-                page.wait_for_function(
-                    "() => document.getElementById('hdr-model-badge').classList.contains('loaded')",
-                    timeout=30000,
-                )
-                page.wait_for_selector("#model-modal", state="hidden", timeout=10000)
-
-                # Verify custom parameter popover is removed, context indicator is live, and 3-tier presets work
-                assert page.locator("#btn-params-popover").count() == 0
-                assert page.locator("#params-popover").count() == 0
-                assert page.locator("#effort-segmented [data-effort='custom']").count() == 0
-                page.wait_for_selector("#context-pill:not(.hidden)", timeout=5000)
-                assert "/ 128K" in page.locator("#context-pill-text").inner_text()
-                # Toggle built-in Agent Tools button and verify context indicator reacts cleanly
-                page.locator("#btn-tools").click()
-                assert "active" in (page.locator("#btn-tools").get_attribute("class") or "")
-                page.wait_for_timeout(350)
-                page.locator("#btn-tools").click()
-                assert "active" not in (page.locator("#btn-tools").get_attribute("class") or "")
-                page.locator("#effort-segmented [data-effort='low']").click()
-                assert "active" in (page.locator("#effort-segmented [data-effort='low']").get_attribute("class") or "")
-
-                # Enable per-token loop depth badges and send a prompt
-                page.locator("#btn-loop-badges").click()
-                page.locator("#chat-input").fill("你好，请简要回复。")
-                page.locator("#btn-send").click()
-                page.wait_for_selector(
-                    "#chat-messages .msg-assistant .tok-badge",
-                    timeout=30000,
-                )
-                assert page.locator("#chat-messages .msg-assistant .tok-badge").count() > 0
-                assert not page.locator("#welcome-hero").is_visible()
-                assert page.locator("#history-list .history-item").count() >= 1
-
-                # Re-open model modal and unload VRAM
-                page.locator("#hdr-model-badge").click()
-                page.wait_for_selector("#model-modal:not(.hidden)")
-                page.locator("#btn-unload-model").click()
-                page.wait_for_function(
-                    "() => document.getElementById('hdr-model-badge').classList.contains('unloaded')",
-                    timeout=15000,
-                )
-
-            assert page_errors == []
-            assert external_reqs == []
-            assert failed_reqs == []
-            assert http_errors == []
-            browser.close()
+        root_res = httpx.get(f"{base_url}/", timeout=5.0)
+        assert root_res.status_code == 200
+        body = root_res.json()
+        assert body["status"] == "ok"
+        assert body["api"] == "/v1/responses"
+        assert "TinkMind" in body["service"]
     finally:
         proc.terminate()
         try:

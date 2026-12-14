@@ -23,7 +23,7 @@ BRAND_LOGO_SVGS: Tuple[str, ...] = (
     "assets/tinkmind_logo_dark.svg",
     "assets/tinkmind_icon.svg",
     "assets/tinkmind_favicon.svg",
-    "web/tinkmind_favicon.svg",
+    "TinkMind_Web/static/tinkmind_favicon.svg",
 )
 
 ALLOWED_XML_NAMESPACE_URIS = {
@@ -147,13 +147,13 @@ def test_svg_asset_integrity_and_sanitizer_safety(rel_svg: str) -> None:
 
 def test_brand_logo_and_favicon_parity() -> None:
     assets_fav = (_REPO_ROOT / "assets" / "tinkmind_favicon.svg").read_text(encoding="utf-8")
-    web_fav = (_REPO_ROOT / "web" / "tinkmind_favicon.svg").read_text(encoding="utf-8")
-    assert assets_fav == web_fav, "assets/tinkmind_favicon.svg and web/tinkmind_favicon.svg must match"
+    go_fav = (_REPO_ROOT / "TinkMind_Web" / "static" / "tinkmind_favicon.svg").read_text(encoding="utf-8")
+    assert assets_fav == go_fav, "assets/tinkmind_favicon.svg and TinkMind_Web/static/tinkmind_favicon.svg must match"
 
     assets_ico = (_REPO_ROOT / "assets" / "tinkmind_favicon.ico").read_bytes()
-    web_ico = (_REPO_ROOT / "web" / "tinkmind_favicon.ico").read_bytes()
-    assert len(assets_ico) > 0 and assets_ico == web_ico, (
-        "assets/tinkmind_favicon.ico and web/tinkmind_favicon.ico must exist and match"
+    go_ico = (_REPO_ROOT / "TinkMind_Web" / "static" / "tinkmind_favicon.ico").read_bytes()
+    assert len(assets_ico) > 0 and assets_ico == go_ico, (
+        "assets/tinkmind_favicon.ico and TinkMind_Web/static/tinkmind_favicon.ico must exist and match"
     )
 
     for logo_rel in ("assets/tinkmind_logo_light.svg", "assets/tinkmind_logo_dark.svg"):
@@ -226,7 +226,6 @@ def test_zero_stale_paper_directory_references() -> None:
     checked_files: List[Path] = [
         _REPO_ROOT / "README.md",
         _REPO_ROOT / "pyproject.toml",
-        _REPO_ROOT / "启动TinkMind.bat",
     ]
     checked_files.extend(sorted((_REPO_ROOT / "doc").glob("*.md")))
     checked_files.extend(sorted((_REPO_ROOT / "scripts").glob("*.md")))
@@ -241,15 +240,6 @@ def test_zero_stale_paper_directory_references() -> None:
                 stale_hits.append((path.relative_to(_REPO_ROOT).as_posix(), line_no, line.strip()))
 
     assert not stale_hits, f"Found stale paper/ path references: {stale_hits}"
-
-    # Verify unrelated false positives remain intact and unflagged by the path regex
-    synth_text = (_REPO_ROOT / "scripts" / "synthesize_specialty_data.py").read_text(encoding="utf-8")
-    assert "SHIT_PAPER_TOPICS" in synth_text
-    assert not _STALE_PAPER_PATH_RE.search(synth_text)
-
-    seeds_text = (_REPO_ROOT / "src" / "myllm" / "data" / "specialty_seeds.py").read_text(encoding="utf-8")
-    assert "--paper:" in seeds_text
-    assert not _STALE_PAPER_PATH_RE.search(seeds_text)
 
 
 # ---------------------------------------------------------------------------

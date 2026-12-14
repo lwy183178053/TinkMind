@@ -73,7 +73,7 @@
 | **核心架构与推理加速引擎** | ✅ 已完成 | `MyLLMLoopMoE`（`2:8:2 × 3`、Mini-Engram、MGAH、AttnRes、Loop-0 KV 复用、YaRN `2×→128K`、原生 `F.grouped_mm` MoE、原生 GQA SDPA、Chunked CE、CUDA Graph） |
 | **数据工程与一致性审计** | ✅ 已完成 | `49,152` BPE 词表、中英预训练与后训练洁净语料（严格因果对齐 `bad_align == 0`、零模板 `<think>` 填充） |
 | **纯全参四阶段训练流水线** | ✅ 已完成 | Stage 1 Pretrain、Stage 2 Full SFT（16K 动态 Token Budget）、Stage 3 Full GRPO/RLVR（`generate_group` 并行静态 KV）、Stage 4 Full DPO/SimPO |
-| **服务部署、评测与 HF 导出** | ✅ 已完成 | 零 CDN WebUI（`web/`）、OpenAI `/v1/chat/completions`（流式 `reasoning_content` + `tool_calls`）、EvalScope 脚本、独立 HF `AutoModelForCausalLM` 导出器 |
+| **服务部署、评测与 HF 导出** | ✅ 已完成 | 独立 Go-Gin Web Agent（`TinkMind_Web/`）、Python 推理/Relay 后端（Open Responses `/v1/responses` + 流式推理/工具调用）、EvalScope 脚本、独立 HF `AutoModelForCausalLM` 导出器 |
 | **Stage 1 预训练（1A → 1B → 1C 64K）** | 🔄 进行中 | 持续推进 `TinkMind-1.3B` 底座全量预训练与 64K WSD 退火 |
 | **Stage 2–4 全参后训练 & 客观评测** | ⏳ 待接力 | 底座完成后依次执行全参 SFT → GRPO → DPO，并在统一 EvalScope 协议下公布全部客观评测分数 |
 
@@ -268,10 +268,10 @@ pip install -e .
 $env:CUDA_VISIBLE_DEVICES="-1"; python -m pytest -q -ra
 ```
 
-### 2. 本地推理、零 CDN WebUI 与 OpenAI 兼容服务
+### 2. 本地推理服务与 OpenAI 兼容接口
 
 ```powershell
-# 1) 启动零 CDN 本地 WebUI 与 OpenAI 兼容服务端 (http://127.0.0.1:8000；Windows 亦可双击 启动TinkMind.bat)
+# 1) 启动 Python 本地推理与 Open Responses / OpenAI 兼容服务端 (http://127.0.0.1:8000)
 python scripts/serve_web.py --config configs/default.yaml --checkpoint checkpoints/stage4/final
 
 # 2) CLI 命令行对话（--chat 默认 no_repeat_ngram_size=0 且 </think> 后重置防复读状态；raw 续写默认 4）
@@ -380,8 +380,7 @@ TinkMind/
 ├── scripts/         # 数据打包/审计/同步、四阶段训练、独立 HF 导出、本地服务与 EvalScope 评测
 ├── src/myllm/       # 模型架构、优化器、四阶段纯全参训练器、数据管道、OpenAI/WebUI 服务与独立 hf_export/
 ├── tests/           # 离线 CPU 单元测试与回归契约（建议设 $env:CUDA_VISIBLE_DEVICES="-1" 运行）
-├── web/             # 零 CDN 本地单页 WebUI（Checkpoint 切换、折叠思考/工具卡片、三档思考预设）
-└── 启动TinkMind.bat # Windows 一键启动本地 WebUI 与 OpenAI 兼容服务端入口
+└── TinkMind_Web/    # 独立 Go-Gin Web Agent 客户端、管理后台与多节点 GPU Relay 网关
 ```
 
 > **文档索引**：
@@ -399,7 +398,7 @@ TinkMind/
 | [`configs/tinkmind_1.3b_stage1a.yaml`](configs/tinkmind_1.3b_stage1a.yaml) | Stage 1A | `0 → 10B`（`4K`, `active_loops: 1`, `use_chunked_ce: true`, `use_flash_causal_only: true`） |
 | [`configs/tinkmind_1.3b_stage1b.yaml`](configs/tinkmind_1.3b_stage1b.yaml) | Stage 1B | `10B → 18B`（`4K`, `3-Loop + MGAH`, `stable_end@68,647`） |
 | [`configs/tinkmind_1.3b_stage1c_64k.yaml`](configs/tinkmind_1.3b_stage1c_64k.yaml) | Stage 1C | `18B → 22B`（原生 `64K` WSD 退火, `rope_theta: 2000000.0`, 推理支持 YaRN `2×→128K`） |
-| [`configs/tinkmind_1.3b_posttrain.yaml`](configs/tinkmind_1.3b_posttrain.yaml) | Stage 2 / 3 / 4 | 全量 SFT (`16K`) + 全量 GRPO/RLVR + 全量 DPO/SimPO (`4K`)，强制 `use_flash_causal_only: false` |
+| [`configs/tinkmind_1.3b_posttrain.yaml`](configs/tinkmind_1.3b_posttrain.yaml) | Stage 2 / 3 / 4 | 全量 SFT (`16K`) + 全量 GRPO/RLVR + 全量 DPO/SimPO (`6K`)，强制 `use_flash_causal_only: false` |
 
 ### 3. 开源数据仓库映射
 

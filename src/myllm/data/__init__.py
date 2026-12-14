@@ -17,13 +17,6 @@ from myllm.data.cleaners import (
     normalize_and_filter_pretrain_doc,
     prefilter_pretrain_doc_stateless,
 )
-from myllm.data.download import (
-    DatasetFileSpec,
-    build_dataset_specs,
-    download_all_datasets,
-    download_file,
-    resolve_modelscope_url,
-)
 from myllm.data.dpo_dataset import (
     DPODataset,
     dpo_collate_fn,
@@ -69,7 +62,6 @@ __all__ = [
     "BilingualTokenizer",
     "CompactDocRunsWriter",
     "DPODataset",
-    "DatasetFileSpec",
     "Deduplicator",
     "FilterStats",
     "GRPODataset",
@@ -79,7 +71,6 @@ __all__ = [
     "SimHashDeduplicator",
     "balance_bilingual_lists",
     "build_causal_doc_mask",
-    "build_dataset_specs",
     "build_tinkmind_identity_conversations",
     "build_tinkmind_identity_dpo_pairs",
     "clean_text",
@@ -89,8 +80,6 @@ __all__ = [
     "contains_identity_contamination",
     "contains_refusal_cliche",
     "detect_language",
-    "download_all_datasets",
-    "download_file",
     "dpo_collate_fn",
     "encode_doc_runs",
     "extend_tokenizer_with_reserved_tokens",
@@ -105,7 +94,6 @@ __all__ = [
     "prepare_dpo_corpus",
     "prepare_sft_corpus",
     "pretrain_collate_fn",
-    "resolve_modelscope_url",
     "score_think_format",
     "sft_collate_fn",
     "train_bilingual_tokenizer",

@@ -49,47 +49,18 @@ def _create_stage_checkpoints(create_synthetic_stage_checkpoint, cfg: AppConfig)
     return {"stage1": s1_dir, "stage2": s2_dir, "stage4": s4_dir}
 
 
-def test_zero_cdn_static_serving_and_tinkmind_brand(tmp_path: Path, make_tiny_app_config) -> None:
+def test_pure_api_root_and_tinkmind_health(tmp_path: Path, make_tiny_app_config) -> None:
     cfg = make_tiny_app_config(tmp_path)
-    web_dir = Path(cfg.serve.web_dir)
-
-    for fname in ("index.html", "styles.css", "app.js"):
-        content = (web_dir / fname).read_text(encoding="utf-8")
-        assert not re.search(r"https?://", content, re.IGNORECASE), (
-            f"External URL found in {fname}"
-        )
-        assert not re.search(r"wss?://", content, re.IGNORECASE), (
-            f"External WebSocket URL found in {fname}"
-        )
 
     app = create_app(config=cfg)
     with TestClient(app) as client:
-        r_html = client.get("/")
-        assert r_html.status_code == 200
-        assert "TinkMind" in r_html.text
-        assert 'id="effort-segmented"' in r_html.text
-        assert 'id="btn-tools"' in r_html.text
-        assert 'id="model-selector-group"' in r_html.text
-        assert 'id="stage-filter-group"' not in r_html.text
-        assert 'data-effort="low"' in r_html.text
-        assert 'data-effort="medium"' in r_html.text
-        assert 'data-effort="high"' in r_html.text
-        assert 'data-effort="custom"' not in r_html.text
-        assert 'id="params-popover"' not in r_html.text
-        assert 'id="context-pill"' in r_html.text
-        assert 'id="context-pill-text"' in r_html.text
-        assert 'id="welcome-subtitle"' in r_html.text
-        assert 'id="welcome-examples"' in r_html.text
-        assert "/static/tinkmind_favicon.svg" in r_html.text
-        r_fav = client.get("/static/tinkmind_favicon.svg")
-        assert r_fav.status_code == 200 and "<svg" in r_fav.text
-        assert not re.search(r"https?://", r_html.text, re.IGNORECASE)
-        assert "no-cache" in r_html.headers.get("cache-control", "").lower()
-
-        r_css = client.get("/styles.css")
-        r_js = client.get("/app.js")
-        assert r_css.status_code == 200 and "no-cache" in r_css.headers.get("cache-control", "").lower()
-        assert r_js.status_code == 200 and "no-cache" in r_js.headers.get("cache-control", "").lower()
+        r_root = client.get("/")
+        assert r_root.status_code == 200
+        body = r_root.json()
+        assert body["status"] == "ok"
+        assert "TinkMind" in body["service"]
+        assert body["api"] == "/v1/responses"
+        assert body["model_name"] == cfg.model.model_name
 
         r_health = client.get("/api/health")
         assert r_health.status_code == 200

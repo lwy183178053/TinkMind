@@ -159,12 +159,10 @@ def test_model_manager_normalizes_legacy_loopmind_checkpoint_metadata(
     [
         (
             "assets/tinkmind_favicon.svg",
-            "web/tinkmind_favicon.svg",
             "TinkMind_Web/static/tinkmind_favicon.svg",
         ),
         (
             "assets/tinkmind_favicon.ico",
-            "web/tinkmind_favicon.ico",
             "TinkMind_Web/static/tinkmind_favicon.ico",
         ),
         (

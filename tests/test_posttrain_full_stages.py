@@ -445,10 +445,6 @@ def test_cli_flags_stage1b_96g_safety_and_webui_stage4_mode() -> None:
     assert "/content/MyLLM/logs/colab_run.log" in ctl_src
     assert "logs_v2" not in ctl_src
 
-    # 4) web/app.js syncModeForStage recognizes stage4 / "4" as chat mode
-    app_js = (repo_root / "web" / "app.js").read_text(encoding="utf-8")
-    assert '"stage4"' in app_js and '"4"' in app_js
-
 
 def test_generate_group_greedy_parity_and_early_eos(tmp_path: Path, monkeypatch) -> None:
     torch.manual_seed(123)
