@@ -278,10 +278,6 @@
     return '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 6.5h-4v-4M9.5 6.5L14 2M2.5 9.5h4v4M6.5 9.5L2 14"></path></svg>';
   }
 
-  function traceThinkSvgIcon() {
-    return '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><ellipse cx="8" cy="8" rx="6.2" ry="2.7" transform="rotate(45 8 8)"></ellipse><ellipse cx="8" cy="8" rx="6.2" ry="2.7" transform="rotate(-45 8 8)"></ellipse><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"></circle></svg>';
-  }
-
   function traceChevronSvgIcon() {
     return '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"></path></svg>';
   }
@@ -3077,7 +3073,6 @@
         '<details class="trace-master' + (isStreaming ? " is-live" : "") + (ts.hasErr ? " has-err" : "") + '"' + (ts.shouldOpen ? " open" : "") + ">" +
           '<summary class="trace-master-summary">' +
             '<span class="trace-summary-left">' +
-              '<span class="trace-think-icon" aria-hidden="true">' + traceThinkSvgIcon() + "</span>" +
               '<span class="trace-title-text">' + escapeHtml(ts.title) + "</span>" +
               '<span class="trace-chevron" aria-hidden="true">' + traceChevronSvgIcon() + "</span>" +
             "</span>" +
@@ -3611,14 +3606,10 @@
     const details = mkEl("details", "trace-master");
     const summary = mkEl("summary", "trace-master-summary");
     const left = mkEl("span", "trace-summary-left");
-    const thinkIcon = mkEl("span", "trace-think-icon");
-    if (typeof thinkIcon.setAttribute === "function") thinkIcon.setAttribute("aria-hidden", "true");
-    thinkIcon.innerHTML = traceThinkSvgIcon();
     const titleSpan = mkEl("span", "trace-title-text");
     const chev = mkEl("span", "trace-chevron");
     if (typeof chev.setAttribute === "function") chev.setAttribute("aria-hidden", "true");
     chev.innerHTML = traceChevronSvgIcon();
-    left.appendChild(thinkIcon);
     left.appendChild(titleSpan);
     left.appendChild(chev);
     summary.appendChild(left);

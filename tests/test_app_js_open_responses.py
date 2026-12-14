@@ -1545,12 +1545,12 @@ def test_app_js_regenerate_assistant_message_flow() -> None:
 
 
 def test_app_js_trace_master_single_timer_inline_summary() -> None:
-    """Follow-up #4: verify single-timer .trace-master-summary with .trace-think-icon, .trace-chevron, and zero .trace-meta."""
+    """Follow-up #4: verify single-timer .trace-master-summary with no icon, .trace-chevron, and zero .trace-meta."""
     out = _run_node_harness(
         """
         const assert = require("assert");
 
-        // 1. Completed think step -> 已思考（用时 5.6秒）, icon + title + chevron, ZERO .trace-meta in summary
+        // 1. Completed think step -> 已思考（用时 5.6秒）, title + chevron (no icon), ZERO .trace-meta in summary
         const completedMsg = {
           role: "assistant",
           content: "最终回答",
@@ -1559,7 +1559,7 @@ def test_app_js_trace_master_single_timer_inline_summary() -> None:
           pending: false,
         };
         const htmlDone = hooks.renderTraceHtml(completedMsg, false, true);
-        assert.ok(htmlDone.includes('class="trace-think-icon"'), "must render .trace-think-icon");
+        assert.ok(!htmlDone.includes('trace-think-icon'), "must NOT render .trace-think-icon");
         assert.ok(htmlDone.includes('class="trace-title-text">已思考（用时 5.6秒）</span>'), "must render single timer title: " + htmlDone);
         assert.ok(htmlDone.includes('class="trace-chevron"'), "must render trailing .trace-chevron");
         const summaryStart = htmlDone.indexOf('<summary class="trace-master-summary">');
@@ -1711,9 +1711,9 @@ const masterSummary = traceRefs.details.children[0];
 assert.strictEqual(masterSummary.className, "trace-master-summary");
 assert.strictEqual(masterSummary.children.length, 1, "summary must have only .trace-summary-left");
 const summaryLeft = masterSummary.children[0];
-assert.strictEqual(summaryLeft.children[0].className, "trace-think-icon");
-assert.strictEqual(summaryLeft.children[1].className, "trace-title-text");
-assert.strictEqual(summaryLeft.children[2].className, "trace-chevron");
+assert.strictEqual(summaryLeft.children.length, 2, "summary left must have ONLY title + chevron (no icon)");
+assert.strictEqual(summaryLeft.children[0].className, "trace-title-text");
+assert.strictEqual(summaryLeft.children[1].className, "trace-chevron");
 
 // Finish thinking -> 已思考（用时 ...）
 liveMsg.trace[0].closed = true;

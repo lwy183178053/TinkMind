@@ -639,7 +639,8 @@ def test_web_ui_chromium_layout_turn_nav_actions_and_themes() -> None:
                     assert trace_info[side] == "0px", f"trace-master {side} must be 0px: {trace_info}"
                 assert trace_info["sumDisplay"] == "inline-flex", f"summary must be inline-flex: {trace_info}"
                 assert trace_info["sumWidth"] < trace_info["parentBodyWidth"], "summary must fit content, not full width"
-                assert trace_info["hasIcon"] and trace_info["hasChevron"]
+                assert not trace_info["hasIcon"], "trace-master summary must NOT render blue think icon"
+                assert trace_info["hasChevron"]
                 assert "已思考（用时" in trace_info["titleText"], f"unexpected single timer title: {trace_info['titleText']}"
                 assert trace_info["metaInSummary"] == 0, "summary must have zero duplicate .trace-meta"
 
