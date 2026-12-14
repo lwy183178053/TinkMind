@@ -5,7 +5,7 @@ Produces all 3 post-training stage datasets into `out_dir` (default `data/posttr
   - Stage 2 Full-Parameter SFT (`sft_train.jsonl`, `sft_val.jsonl`, max_seq_len=16384, bad_align=0)
   - Stage 3 Full-Parameter GRPO / RLVR (`grpo_train.jsonl`, `grpo_val.jsonl` — verifiable Math,
     CPU-verified Python unittests, and built-in 3-tool calling)
-  - Stage 4 Full-Parameter DPO (`dpo_train.jsonl`, `dpo_val.jsonl`, max_seq_len=4096, bad_align=0)
+  - Stage 4 Full-Parameter DPO (`dpo_train.jsonl`, `dpo_val.jsonl`, max_seq_len=6144, bad_align=0)
   - Structured raw JSONLs (`raw/{sft,dpo}_{train,val}_raw.jsonl`) + `manifest.json`
   - Strictly ZERO `README*` files anywhere in `out_dir` or `open_cache`.
 
@@ -76,7 +76,18 @@ DEFAULT_POSTTRAIN_OPEN_SFT_TARGETS: Dict[str, int] = {
     "code_sft": 5100,
     "smoltalk": 10250,
     "longalign": 2550,
+    # Equal-volume open replacements for legacy local_generic_tools (3,000 -> 0) and 10,000 legacy local_general_sft:
+    "smoltalk_apigen": 1200,
+    "toolace": 1200,
+    "xlam_irrelevance": 600,
+    "infinity_instruct_zh": 10000,
 }
+
+_OPEN_TOOL_SOURCE_TAGS = frozenset({
+    "hf_smoltalk_apigen",
+    "hf_toolace",
+    "hf_xlam_irrelevance",
+})
 
 DEFAULT_POSTTRAIN_OPEN_DPO_TARGETS: Dict[str, int] = {
     "infinity_preference": 14300,
@@ -90,19 +101,21 @@ DEFAULT_POSTTRAIN_OPEN_DPO_TARGETS: Dict[str, int] = {
 }
 
 DEFAULT_POSTTRAIN_OPEN_RLVR_TARGETS: Dict[str, int] = {
+    # Rebalanced within exact 27,586 budget (0 epoch dilution): slash Olympiad hard tail (`math_dapo`/`math_deepmath`)
+    # and boost 1.3B 30%-70% pass-rate sweet spot (`math_lighteval`/`math_simplerl`/`math_deepscaler`/`code_opencoder`/`code_acecode`).
     "math_gsm8k": 2650,
-    "math_lighteval": 4200,
-    "math_simplerl": 3700,
-    "math_deepscaler": 3700,
-    "math_deepmath": 1600,
-    "math_dapo": 1050,
+    "math_lighteval": 4800,
+    "math_simplerl": 4100,
+    "math_deepscaler": 4050,
+    "math_deepmath": 450,
+    "math_dapo": 250,
     "code_mbppplus": 378,
     "code_mbpp": 480,
     "code_humanevalplus": 164,
     "code_humaneval": 164,
-    "code_leetcode": 1050,
-    "code_opencoder": 2650,
-    "code_acecode": 5800,
+    "code_leetcode": 750,
+    "code_opencoder": 3250,
+    "code_acecode": 6100,
 }
 
 _CHATML_TURN_RE = re.compile(
@@ -696,16 +709,17 @@ def build_posttrain_datasets(
     open_cache_dir: Optional[Path] = None,
     out_dir: Path,
     sft_max_seq_len: int = 16384,
-    dpo_max_seq_len: int = 4096,
+    dpo_max_seq_len: int = 6144,
     grpo_max_prompt_len: int = 2048,
     synth_scale: float = 1.0,
     dpo_synth_scale: Optional[float] = None,
     stitched_multiturn_count: int = 4500,
     tool_rlvr_count: int = 7400,
     local_cot_cap: int = 38000,
-    local_general_sft_cap: int = 15000,
-    local_tools_cap: int = 800,
+    local_general_sft_cap: int = 5000,
+    local_tools_cap: int = 0,
     local_general_dpo_cap: int = 2500,
+    onpolicy_dpo_path: Optional[Path] = None,
     identity_repeat: int = 2,
     include_open_hf: bool = True,
     open_sft_targets: Optional[Dict[str, int]] = None,
@@ -845,9 +859,12 @@ def build_posttrain_datasets(
             dpo_tr_fb = fb_raw / "dpo_train_raw.jsonl"
             dpo_va_fb = fb_raw / "dpo_val_raw.jsonl"
             sft_caps = {
-                "local_cot_4k_real": (local_cot_cap, 1000),
-                "local_general_sft": (local_general_sft_cap, 600),
-                "local_generic_tools": (local_tools_cap, 200),
+                "local_cot_4k_real": (local_cot_cap, 1000 if local_cot_cap > 0 else 0),
+                "local_general_sft": (
+                    local_general_sft_cap,
+                    min(600, max(50, int(local_general_sft_cap * 0.04))) if local_general_sft_cap > 0 else 0,
+                ),
+                "local_generic_tools": (local_tools_cap, 200 if local_tools_cap > 0 else 0),
             }
             sft_fb_counts: Dict[str, Dict[str, int]] = {k: {"train": 0, "val": 0} for k in sft_caps}
             for split_idx, path_fb in enumerate((sft_tr_fb, sft_va_fb)):
@@ -1108,7 +1125,7 @@ def build_posttrain_datasets(
                     if u_first and cot_prompt_dedup.add_if_new(_normalize_problem_for_dedup(u_first)) is None:
                         r1_cross_dedup += 1
                         continue
-                if not _validate_sft_think_and_hygiene(r):
+                if not _validate_sft_think_and_hygiene(r, allow_tool_call=(r["source"] in _OPEN_TOOL_SOURCE_TAGS)):
                     continue
                 r.pop("is_code", None)
                 key = json.dumps(msgs, ensure_ascii=False, sort_keys=True)
@@ -1249,6 +1266,59 @@ def build_posttrain_datasets(
                 dpo_val_raw.append(r)
             else:
                 dpo_train_raw.append(r)
+
+    if onpolicy_dpo_path is not None:
+        op_path = Path(onpolicy_dpo_path)
+        if not op_path.is_file():
+            raise FileNotFoundError(f"On-policy DPO file not found: {op_path}")
+        op_tr, op_va, op_dropped = 0, 0, 0
+        for obj in _iter_jsonl(op_path):
+            raw_p = obj.get("prompt")
+            if isinstance(raw_p, list) and raw_p:
+                ctx = [
+                    {"role": str(m.get("role", "user")).strip(), "content": str(m.get("content", ""))}
+                    for m in raw_p
+                    if isinstance(m, dict) and str(m.get("content", "")).strip()
+                ]
+            elif isinstance(raw_p, str) and raw_p.strip():
+                ctx = [{"role": "user", "content": raw_p.strip()}]
+            else:
+                op_dropped += 1
+                continue
+            chosen = str(obj.get("chosen") or "").strip()
+            rejected = str(obj.get("rejected") or "").strip()
+            if not ctx or not chosen or not rejected or chosen == rejected or _has_banned_canned_think(chosen):
+                op_dropped += 1
+                continue
+            ok_th_c, _ = validate_think_block(chosen, allow_tool_call=True)
+            if not ok_th_c or not is_clean_messages(
+                ctx + [{"role": "assistant", "content": chosen}],
+                allow_tool_call=True,
+                check_refusal=True,
+            ):
+                op_dropped += 1
+                continue
+            src = sanitize_source_tag(str(obj.get("source") or "onpolicy_think_dpo"))
+            rec = {"source": src, "prompt": ctx, "chosen": chosen, "rejected": rejected}
+            if not _is_clean_dpo_with_prompt_text(rec):
+                op_dropped += 1
+                continue
+            key = _dpo_exact_key(ctx, chosen, rejected)
+            if dpo_dedup.add_if_new(key) is None:
+                op_dropped += 1
+                continue
+            if _is_val_by_hash(key, ratio=0.02):
+                dpo_val_raw.append(rec)
+                op_va += 1
+            else:
+                dpo_train_raw.append(rec)
+                op_tr += 1
+        component_stats["onpolicy_think_dpo"] = {
+            "path": str(op_path),
+            "train": op_tr,
+            "val": op_va,
+            "dropped": op_dropped,
+        }
 
     if identity_repeat > 0:
         id_convs = build_tinkmind_identity_conversations(
@@ -1567,16 +1637,21 @@ def main() -> None:
     parser.add_argument("--open-cache-dir", default="data/open_cache")
     parser.add_argument("--out-dir", default="data/posttrain")
     parser.add_argument("--sft-max-seq-len", type=int, default=16384)
-    parser.add_argument("--dpo-max-seq-len", type=int, default=4096)
+    parser.add_argument("--dpo-max-seq-len", type=int, default=6144)
     parser.add_argument("--grpo-max-prompt-len", type=int, default=2048)
     parser.add_argument("--synth-scale", type=float, default=1.0)
     parser.add_argument("--dpo-synth-scale", type=float, default=1.22)
     parser.add_argument("--stitched-multiturn-count", type=int, default=4500)
     parser.add_argument("--tool-rlvr-count", type=int, default=7400)
     parser.add_argument("--local-cot-cap", type=int, default=38000)
-    parser.add_argument("--local-general-sft-cap", type=int, default=15000)
-    parser.add_argument("--local-tools-cap", type=int, default=800)
+    parser.add_argument("--local-general-sft-cap", type=int, default=5000)
+    parser.add_argument("--local-tools-cap", type=int, default=0)
     parser.add_argument("--local-general-dpo-cap", type=int, default=2500)
+    parser.add_argument(
+        "--onpolicy-dpo-path",
+        default=None,
+        help="Optional JSONL of Stage 3 on-policy <think> preference pairs (prompt/chosen/rejected) to merge into Stage 4 DPO",
+    )
     parser.add_argument("--identity-repeat", type=int, default=2)
     parser.add_argument("--skip-open-hf", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
@@ -1604,6 +1679,7 @@ def main() -> None:
         local_general_sft_cap=args.local_general_sft_cap,
         local_tools_cap=args.local_tools_cap,
         local_general_dpo_cap=args.local_general_dpo_cap,
+        onpolicy_dpo_path=Path(args.onpolicy_dpo_path) if args.onpolicy_dpo_path else None,
         identity_repeat=args.identity_repeat,
         include_open_hf=(not args.skip_open_hf),
         seed=args.seed,

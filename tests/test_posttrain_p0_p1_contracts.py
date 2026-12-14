@@ -113,9 +113,9 @@ def test_p0_1_and_p0_2_three_tool_contract_and_intraturn_think_retention(tmp_pat
 
 
 def test_p0_3_and_p0_4_pretrain_replay_identity_and_prepare_wiring(tmp_path: Path) -> None:
-    # 1. Default local_tools_cap == 800 in prepare_posttrain
+    # 1. Default local_tools_cap == 0 in prepare_posttrain (retired in favor of open apigen/ToolACE/xlam-irrelevance)
     sig = inspect.signature(pp.build_posttrain_datasets)
-    assert sig.parameters["local_tools_cap"].default == 800
+    assert sig.parameters["local_tools_cap"].default == 0
 
     # 2. Identity conversations: 3 loops (zero stale 4 loops), repeat=3, brand_zh=""
     id_convs = build_tinkmind_identity_conversations()

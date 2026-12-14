@@ -477,6 +477,35 @@ def _download_hf_file(repo_id: str, filename: str, cache_dir: Path) -> Path:
     return out
 
 
+def _download_modelscope_file(
+    namespace: str,
+    dataset_name: str,
+    remote_path: str,
+    cache_dir: Path,
+) -> Path:
+    if Path(remote_path).name.lower().startswith("readme"):
+        raise ValueError(f"Refusing to download README file: {remote_path}")
+    from myllm.data.download import download_file, resolve_modelscope_url
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_no_readme_in_dir(cache_dir)
+
+    dest = cache_dir / "files" / f"{namespace}__{dataset_name}" / remote_path
+    if dest.is_file() and dest.stat().st_size > 0:
+        return dest
+
+    url = resolve_modelscope_url(remote_path, dataset_name, namespace)
+    out = download_file(
+        url=url,
+        dest_path=dest,
+        timeout=60,
+        max_retries=8,
+        verify_existing=False,
+    )
+    _ensure_no_readme_in_dir(cache_dir)
+    return out
+
+
 def _iter_jsonl_file(path: Path) -> Iterable[Dict[str, Any]]:
     with path.open("r", encoding="utf-8") as f:
         for raw in f:
@@ -585,6 +614,360 @@ def _extract_smoltalk_messages(row: Dict[str, Any]) -> Optional[List[Dict[str, s
     # Keep smoltalk purely fast-mode (no bloated/stray <think> tags)
     for m in msgs:
         if m["role"] == "assistant" and ("<think>" in m["content"] or "</think>" in m["content"]):
+            return None
+    return msgs
+
+
+_APIGEN_TOOLS_TAG_RE = re.compile(r"<tools>\s*(\[[\s\S]*?\])\s*</tools>")
+_APIGEN_CALL_TAG_RE = re.compile(r"<tool_call>\s*(\[[\s\S]*?\])\s*</tool_call>")
+_TOOLACE_SYS_MARKER = "Here is a list of functions in JSON format that you can invoke:"
+_XLAM_IRRELEVANCE_TEMPLATES: Tuple[str, ...] = (
+    "None of the available tools ({tools}) provide the functionality needed to answer this request, so no tool call is made.",
+    "The provided tools ({tools}) do not match what this query asks for. Please provide a suitable tool or ask a question within their scope.",
+    "No tool call is appropriate here because the available functions ({tools}) are unrelated to this task.",
+    "This request cannot be fulfilled using the currently declared tools ({tools}), as none of them support this operation.",
+    "Looking at the available tool definitions ({tools}), none can handle this query, so I will not invoke any tool.",
+    "The declared functions ({tools}) cover different operations and do not apply to this question, so no function call should be made.",
+    "None of the provided functions ({tools}) have the capability required for this query; no tool invocation is performed.",
+    "These available tools ({tools}) are not applicable to your request, so calling any of them would not answer the question.",
+    "No matching tool is declared among ({tools}) for this request, so I am not issuing a tool call.",
+    "Because the provided toolset ({tools}) lacks a relevant function for this query, no tool call is emitted.",
+)
+
+
+def _normalize_tool_schema_list(raw_tools: Any) -> Optional[List[Dict[str, Any]]]:
+    """Normalize an open function-calling tool list into compact TinkMind tool schema dicts."""
+    if isinstance(raw_tools, str):
+        try:
+            raw_tools = json.loads(raw_tools)
+        except Exception:
+            return None
+    if not isinstance(raw_tools, list) or not raw_tools:
+        return None
+    norm: List[Dict[str, Any]] = []
+    for item in raw_tools:
+        if not isinstance(item, dict):
+            return None
+        fn = item.get("function") if (item.get("type") == "function" and isinstance(item.get("function"), dict)) else item
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            return None
+        entry: Dict[str, Any] = {"name": name}
+        desc = str(fn.get("description") or "").strip()
+        if desc:
+            entry["description"] = desc
+        params = fn.get("parameters")
+        if isinstance(params, dict):
+            entry["parameters"] = params
+        norm.append(entry)
+    return norm or None
+
+
+def _build_generic_tool_system_prompt(tools: Sequence[Dict[str, Any]]) -> str:
+    schema_json = json.dumps(list(tools), ensure_ascii=False, separators=(",", ":"))
+    return (
+        "You are a helpful assistant with access to external tools. "
+        'When a tool is required, emit one or more <tool_call>{"name":"...","arguments":{...}}</tool_call> blocks. '
+        "If none of the available tools apply or required parameters are missing, explain clearly without fabricating a tool call.\n"
+        f"<|tool_list_start|>\n{schema_json}\n<|tool_list_end|>"
+    )
+
+
+def _format_tool_call_blocks(calls: Sequence[Dict[str, Any]]) -> Optional[str]:
+    blocks: List[str] = []
+    for call in calls:
+        if not isinstance(call, dict):
+            return None
+        name = str(call.get("name") or "").strip()
+        args = call.get("arguments", {})
+        if not name:
+            return None
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                return None
+        if not isinstance(args, dict):
+            return None
+        payload = json.dumps({"name": name, "arguments": args}, ensure_ascii=False)
+        blocks.append(f"<tool_call>\n{payload}\n</tool_call>")
+    return "\n".join(blocks) if blocks else None
+
+
+def _extract_smoltalk_apigen_messages(row: Dict[str, Any]) -> Optional[List[Dict[str, str]]]:
+    """Convert `HuggingFaceTB/smoltalk` `apigen-80k` rows into TinkMind `<|tool_list_start|>` / `<tool_call>` ChatML."""
+    src = str(row.get("source") or "").strip().lower()
+    if src and src != "apigen-80k":
+        return None
+    raw_msgs = row.get("messages")
+    if not isinstance(raw_msgs, list) or len(raw_msgs) < 3:
+        return None
+    if _normalize_role(raw_msgs[0].get("role", "")) != "system":
+        return None
+
+    sys_raw = str(raw_msgs[0].get("content") or "")
+    m_tools = _APIGEN_TOOLS_TAG_RE.search(sys_raw)
+    if not m_tools:
+        return None
+    tools = _normalize_tool_schema_list(m_tools.group(1))
+    if not tools:
+        return None
+    allowed_names = {t["name"] for t in tools}
+
+    out: List[Dict[str, str]] = [{"role": "system", "content": _build_generic_tool_system_prompt(tools)}]
+    for turn in raw_msgs[1:]:
+        if not isinstance(turn, dict):
+            return None
+        role = _normalize_role(turn.get("role", turn.get("from", "")))
+        if role not in ("user", "assistant"):
+            return None
+        content = clean_text(str(turn.get("content", turn.get("value", "")) or ""), strip_web_markup=False)
+        if not content:
+            return None
+        if role == "assistant":
+            if "<think>" in content or "</think>" in content:
+                return None
+            m_call = _APIGEN_CALL_TAG_RE.search(content)
+            if m_call:
+                try:
+                    parsed_arr = json.loads(m_call.group(1))
+                except Exception:
+                    return None
+                if not isinstance(parsed_arr, list) or not parsed_arr:
+                    return None
+                for c in parsed_arr:
+                    if not isinstance(c, dict) or str(c.get("name") or "").strip() not in allowed_names:
+                        return None
+                formatted = _format_tool_call_blocks(parsed_arr)
+                if not formatted or len(parse_tool_calls(formatted)) != len(parsed_arr):
+                    return None
+                content = formatted
+            elif "<tool_call>" in content or "</tool_call>" in content:
+                return None
+        out.append({"role": role, "content": content})
+
+    if len(out) < 3 or out[-1]["role"] != "assistant":
+        return None
+    return out
+
+
+def _split_top_level(s: str, sep: str = ",") -> Optional[List[str]]:
+    parts: List[str] = []
+    cur: List[str] = []
+    stack: List[str] = []
+    in_quote: Optional[str] = None
+    escape = False
+    for ch in s:
+        if in_quote is not None:
+            cur.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            cur.append(ch)
+        elif ch in "([{":
+            stack.append(ch)
+            cur.append(ch)
+        elif ch in ")]}":
+            if not stack:
+                return None
+            top = stack[-1]
+            if (top == "(" and ch != ")") or (top == "[" and ch != "]") or (top == "{" and ch != "}"):
+                return None
+            stack.pop()
+            cur.append(ch)
+        elif ch == sep and not stack:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if in_quote is not None or stack:
+        return None
+    tail = "".join(cur).strip()
+    if tail or parts:
+        parts.append(tail)
+    return parts
+
+
+def _parse_toolace_value(raw_val: str) -> Tuple[bool, Any]:
+    s = raw_val.strip()
+    if not s:
+        return False, None
+    try:
+        return True, json.loads(s)
+    except Exception:
+        pass
+    try:
+        val = ast.literal_eval(s)
+        json.dumps(val, ensure_ascii=False)
+        return True, val
+    except Exception:
+        return False, None
+
+
+def _parse_toolace_call_list(raw_text: str, allowed_names: set[str]) -> Optional[List[Dict[str, Any]]]:
+    """Parse canonical ToolACE `[Func Name(k=v, ...), Func2()]` calls with strict delimiter balance."""
+    s = str(raw_text or "").strip()
+    if not (s.startswith("[") and s.endswith("]")):
+        return None
+    inner = s[1:-1].strip()
+    if not inner:
+        return None
+    call_chunks = _split_top_level(inner, sep=",")
+    if not call_chunks:
+        return None
+    calls: List[Dict[str, Any]] = []
+    for chunk in call_chunks:
+        chunk = chunk.strip()
+        if not chunk or not chunk.endswith(")"):
+            return None
+        open_idx = chunk.find("(")
+        if open_idx <= 0:
+            return None
+        name = chunk[:open_idx].strip()
+        if name not in allowed_names:
+            return None
+        arg_str = chunk[open_idx + 1 : -1].strip()
+        args: Dict[str, Any] = {}
+        if arg_str:
+            kv_parts = _split_top_level(arg_str, sep=",")
+            if not kv_parts:
+                return None
+            for kv in kv_parts:
+                if not kv or "=" not in kv:
+                    return None
+                eq_idx = kv.find("=")
+                k = kv[:eq_idx].strip()
+                v_raw = kv[eq_idx + 1 :].strip()
+                if not k or any(ch in k for ch in " \t\n()[]{}"):
+                    return None
+                ok_v, val = _parse_toolace_value(v_raw)
+                if not ok_v:
+                    return None
+                args[k] = val
+        calls.append({"name": name, "arguments": args})
+    return calls or None
+
+
+def _extract_toolace_messages(row: Dict[str, Any]) -> Optional[List[Dict[str, str]]]:
+    """Convert `Team-ACE/ToolACE` multi-turn function-calling dialogues into TinkMind ChatML protocol."""
+    sys_raw = str(row.get("system") or "")
+    pos = sys_raw.find(_TOOLACE_SYS_MARKER)
+    if pos < 0:
+        return None
+    after = sys_raw[pos + len(_TOOLACE_SYS_MARKER) :].lstrip()
+    if not after.startswith("["):
+        return None
+    try:
+        raw_tools, _ = json.JSONDecoder().raw_decode(after)
+    except Exception:
+        return None
+    tools = _normalize_tool_schema_list(raw_tools)
+    if not tools:
+        return None
+    allowed_names = {t["name"] for t in tools}
+
+    convs = row.get("conversations")
+    if not isinstance(convs, list) or len(convs) < 2:
+        return None
+
+    out: List[Dict[str, str]] = [{"role": "system", "content": _build_generic_tool_system_prompt(tools)}]
+    for turn in convs:
+        if not isinstance(turn, dict):
+            return None
+        raw_role = str(turn.get("from", turn.get("role", "")) or "").strip().lower()
+        val = clean_text(str(turn.get("value", turn.get("content", "")) or ""), strip_web_markup=False)
+        if not val:
+            return None
+        if raw_role in ("user", "human"):
+            out.append({"role": "user", "content": val})
+        elif raw_role in ("tool", "observation"):
+            out.append({"role": "user", "content": f"<tool_response>\n{val}\n</tool_response>"})
+        elif raw_role in ("assistant", "gpt", "model"):
+            if "<think>" in val or "</think>" in val:
+                return None
+            stripped = val.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                parsed_calls = _parse_toolace_call_list(stripped, allowed_names)
+                if not parsed_calls:
+                    # Drop exotic/custom ToolACE syntax variants (e.g. `func=>[k|v]`) cleanly
+                    return None
+                formatted = _format_tool_call_blocks(parsed_calls)
+                if not formatted or len(parse_tool_calls(formatted)) != len(parsed_calls):
+                    return None
+                out.append({"role": "assistant", "content": formatted})
+            else:
+                if "<tool_call>" in stripped or "</tool_call>" in stripped:
+                    return None
+                out.append({"role": "assistant", "content": val})
+        else:
+            return None
+
+    while len(out) > 1 and out[-1]["role"] != "assistant":
+        out.pop()
+    if len(out) < 3 or not any(m["role"] == "user" and "<tool_response>" not in m["content"] for m in out):
+        return None
+    return out
+
+
+def _extract_xlam_irrelevance_messages(row: Dict[str, Any]) -> Optional[List[Dict[str, str]]]:
+    """Convert `MadeAgents/xlam-irrelevance-7.5k` rows into grounded no-tool-call ChatML dialogues."""
+    query = clean_text(str(row.get("query") or ""), strip_web_markup=False)
+    if not query:
+        return None
+    ans_raw = str(row.get("answers", "[]") or "[]").strip()
+    if ans_raw not in ("", "[]"):
+        return None
+    tools = _normalize_tool_schema_list(row.get("tools"))
+    if not tools:
+        return None
+    tool_names = [t["name"] for t in tools[:5]]
+    tools_str = ", ".join(tool_names)
+    if len(tools) > 5:
+        tools_str += f" (and {len(tools) - 5} more)"
+    h_idx = int(hashlib.blake2b(query.encode("utf-8", errors="ignore"), digest_size=4).hexdigest(), 16)
+    reply = _XLAM_IRRELEVANCE_TEMPLATES[h_idx % len(_XLAM_IRRELEVANCE_TEMPLATES)].format(tools=tools_str)
+    return [
+        {"role": "system", "content": _build_generic_tool_system_prompt(tools)},
+        {"role": "user", "content": query},
+        {"role": "assistant", "content": reply},
+    ]
+
+
+def _extract_infinity_instruct_zh_messages(
+    row: Dict[str, Any],
+    *,
+    min_reward: float = 2.0,
+) -> Optional[List[Dict[str, str]]]:
+    """Extract RM-curated Chinese instruction dialogues from `BAAI/Infinity-Instruct` (`Gen` subset)."""
+    ld = str(row.get("langdetect") or "").strip().lower()
+    if ld and "zh" not in ld:
+        return None
+    rew = row.get("reward")
+    if isinstance(rew, (int, float)) and float(rew) < min_reward:
+        return None
+    raw_convs = row.get("conversations") if isinstance(row.get("conversations"), list) else row.get("messages")
+    msgs = _normalize_conv_list(raw_convs, drop_system=True)
+    if not msgs or len(msgs) < 2:
+        return None
+    while msgs and msgs[-1]["role"] != "assistant":
+        msgs.pop()
+    if len(msgs) < 2 or not any(m["role"] == "user" for m in msgs):
+        return None
+    for m in msgs:
+        if m["role"] == "assistant" and ("<think>" in m["content"] or "</think>" in m["content"]):
+            return None
+    total_len = sum(len(m["content"]) for m in msgs)
+    if total_len < 120:
+        return None
+    if not ld:
+        joined = " ".join(m["content"] for m in msgs)
+        if detect_language(joined, cjk_ratio_threshold=0.15) != "zh":
             return None
     return msgs
 
@@ -973,6 +1356,55 @@ def _open_sft_source_iter(
                 count += 1
                 if max_scan is not None and count >= max_scan:
                     return
+    elif source_key == "smoltalk_apigen":
+        local_dir = cache_dir / "files" / "HuggingFaceTB__smoltalk" / "data" / "all"
+        local_shards = sorted(local_dir.glob("train-*.parquet")) if local_dir.is_dir() else []
+        if local_shards:
+            for path in local_shards:
+                for row in _iter_parquet_file(path):
+                    if str(row.get("source") or "").strip().lower() != "apigen-80k":
+                        continue
+                    yield row
+                    count += 1
+                    if max_scan is not None and count >= max_scan:
+                        return
+        else:
+            shards = [
+                p for p in _list_hf_repo_files("HuggingFaceTB/smoltalk", prefix="data/all/", suffixes=(".parquet",))
+                if "/train-" in p
+            ]
+            for shard in shards:
+                path = _download_hf_file("HuggingFaceTB/smoltalk", shard, cache_dir)
+                for row in _iter_parquet_file(path):
+                    if str(row.get("source") or "").strip().lower() != "apigen-80k":
+                        continue
+                    yield row
+                    count += 1
+                    if max_scan is not None and count >= max_scan:
+                        return
+    elif source_key == "toolace":
+        path = _download_hf_file("Team-ACE/ToolACE", "data.json", cache_dir)
+        for row in _iter_json_or_jsonl_file(path):
+            yield row
+            count += 1
+            if max_scan is not None and count >= max_scan:
+                return
+    elif source_key == "xlam_irrelevance":
+        path = _download_hf_file("MadeAgents/xlam-irrelevance-7.5k", "xlam-7.5k-irrelevancek.json", cache_dir)
+        for row in _iter_json_or_jsonl_file(path):
+            yield row
+            count += 1
+            if max_scan is not None and count >= max_scan:
+                return
+    elif source_key == "infinity_instruct_zh":
+        for shard_idx in range(3):
+            shard = f"Gen/train-{shard_idx:05d}-of-00015.parquet"
+            path = _download_modelscope_file("BAAI", "Infinity-Instruct", shard, cache_dir)
+            for row in _iter_parquet_file(path):
+                yield row
+                count += 1
+                if max_scan is not None and count >= max_scan:
+                    return
     elif source_key == "code_sft":
         # Interleave CodeFeedback & Magicoder so both contribute cleanly
         cf_path = _download_hf_file(
@@ -1140,6 +1572,11 @@ def collect_open_sft(
         "opencodereasoning_cot",
         "deepmath_cot",
     }
+    open_tool_sources = {
+        "smoltalk_apigen",
+        "toolace",
+        "xlam_irrelevance",
+    }
 
     for src_key, target in active_targets.items():
         if target <= 0:
@@ -1153,6 +1590,7 @@ def collect_open_sft(
         }
 
         is_code_src = src_key in ("code_sft", "opencodereasoning_cot")
+        allow_tc_src = src_key in open_tool_sources
         if src_key == "chinese_r1_distill":
             extractor = _extract_chinese_r1_messages
             src_tag = "hf_chinese_r1_distill"
@@ -1191,6 +1629,26 @@ def collect_open_sft(
         elif src_key == "smoltalk":
             extractor = _extract_smoltalk_messages
             src_tag = "hf_smoltalk"
+            base_cat = "chat"
+            max_scan = max(target * 25, 250000) if offline_sources is None else None
+        elif src_key == "smoltalk_apigen":
+            extractor = _extract_smoltalk_apigen_messages
+            src_tag = "hf_smoltalk_apigen"
+            base_cat = "tool"
+            max_scan = max(target * 12, 18500) if offline_sources is None else None
+        elif src_key == "toolace":
+            extractor = _extract_toolace_messages
+            src_tag = "hf_toolace"
+            base_cat = "tool"
+            max_scan = max(target * 10, 12000) if offline_sources is None else None
+        elif src_key == "xlam_irrelevance":
+            extractor = _extract_xlam_irrelevance_messages
+            src_tag = "hf_xlam_irrelevance"
+            base_cat = "tool"
+            max_scan = max(target * 8, 7500) if offline_sources is None else None
+        elif src_key == "infinity_instruct_zh":
+            extractor = _extract_infinity_instruct_zh_messages
+            src_tag = "hf_infinity_instruct_zh"
             base_cat = "chat"
             max_scan = max(target * 25, 250000) if offline_sources is None else None
         elif src_key == "code_sft":
@@ -1257,7 +1715,7 @@ def collect_open_sft(
 
                 has_code = is_code_src or any("```" in m["content"] for m in msgs)
                 if not is_clean_messages(
-                    msgs, is_code=has_code, check_refusal=True, allow_tool_call=False
+                    msgs, is_code=has_code, check_refusal=True, allow_tool_call=allow_tc_src
                 ):
                     st["dropped_invalid"] += 1
                     continue
@@ -1305,6 +1763,14 @@ def collect_open_sft(
                     else:
                         seen_counts["std"] += 1
                         _reservoir_add(b_std, rec, target, seen_counts["std"], rng)
+                elif src_key == "smoltalk_apigen":
+                    # Prioritize parallel multi-tool calls (`>= 2` blocks) in b_long for balanced single/parallel mix
+                    if msgs[-1]["content"].count("<tool_call>") >= 2:
+                        seen_counts["long"] += 1
+                        _reservoir_add(b_long, rec, target, seen_counts["long"], rng)
+                    else:
+                        seen_counts["std"] += 1
+                        _reservoir_add(b_std, rec, target, seen_counts["std"], rng)
                 elif total_chars >= 10000:
                     seen_counts["long"] += 1
                     _reservoir_add(b_long, rec, target, seen_counts["long"], rng)
@@ -1324,6 +1790,22 @@ def collect_open_sft(
                             and len(b_13plus) + len(b_6_12) >= int(target * 0.25)
                             and len(b_2_5) >= int(target * 0.30)
                             and len(b_std) >= int(target * 0.15)
+                        ):
+                            break
+                    elif src_key == "smoltalk_apigen":
+                        if len(b_long) >= int(target * 0.55) and len(b_std) >= int(target * 0.65):
+                            break
+                    elif src_key == "toolace":
+                        if (len(b_13plus) + len(b_6_12) + len(b_2_5)) >= int(target * 0.65) and len(b_std) >= int(target * 0.50):
+                            break
+                    elif src_key == "xlam_irrelevance":
+                        if len(b_std) >= target and seen_counts["std"] >= target * 2:
+                            break
+                    elif src_key == "infinity_instruct_zh":
+                        if (
+                            (len(b_13plus) + len(b_6_12) + len(b_2_5)) >= int(target * 0.05)
+                            and len(b_std) >= target
+                            and seen_counts["std"] >= int(target * 1.5)
                         ):
                             break
                     elif src_key == "code_sft":
@@ -1475,7 +1957,7 @@ def collect_open_dpo(
     seed: int = 42,
     offline_sources: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
     tokenizer: Optional[Any] = None,
-    max_tokens: int = 4096,
+    max_tokens: int = 6144,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Collect and denoise open HF DPO preference pairs into `cache_dir` (or from
@@ -1569,7 +2051,8 @@ def collect_open_dpo(
                     rejected = normalize_openthoughts_text(rejected)
 
                 total_chars = _total_chars(prompt_msgs) + len(chosen) + len(rejected)
-                if total_chars > 14000:
+                max_pair_chars = max(14000, int(max_tokens) * 6)
+                if total_chars > max_pair_chars:
                     st["dropped_invalid"] += 1
                     continue
 
@@ -2409,6 +2892,70 @@ def _open_rlvr_source_iter(
     return ()
 
 
+def _sample_rlvr_by_difficulty(
+    items: Sequence[Any],
+    target: int,
+    rng: random.Random,
+    *,
+    get_difficulty: Any,
+    hard_ratio_cap: Optional[float] = 0.15,
+) -> List[Any]:
+    """
+    Sample up to `target` RLVR items prioritizing `medium` & `easy` (1.3B 30%-70% pass-rate
+    sweet spot) while capping `hard` Olympiad outliers when non-hard items are available.
+    """
+    if len(items) <= target:
+        return list(items)
+    if hard_ratio_cap is None:
+        shuffled = list(items)
+        rng.shuffle(shuffled)
+        return shuffled[:target]
+
+    easy: List[Any] = []
+    medium: List[Any] = []
+    hard: List[Any] = []
+    for item in items:
+        d = str(get_difficulty(item) or "medium").strip().lower()
+        if d == "easy":
+            easy.append(item)
+        elif d == "hard":
+            hard.append(item)
+        else:
+            medium.append(item)
+
+    rng.shuffle(easy)
+    rng.shuffle(medium)
+    rng.shuffle(hard)
+
+    if not easy and not medium:
+        return hard[:target]
+
+    hard_cap = int(round(target * max(0.0, min(1.0, float(hard_ratio_cap)))))
+    hard_take = hard[: min(len(hard), hard_cap)]
+    non_hard_need = target - len(hard_take)
+
+    med_want = int(round(non_hard_need * 0.65))
+    take_med = medium[: min(len(medium), med_want)]
+    rem = non_hard_need - len(take_med)
+    take_easy = easy[: min(len(easy), rem)]
+    rem -= len(take_easy)
+
+    if rem > 0 and len(medium) > len(take_med):
+        extra_med = medium[len(take_med) : len(take_med) + rem]
+        take_med.extend(extra_med)
+        rem -= len(extra_med)
+    if rem > 0 and len(easy) > len(take_easy):
+        extra_easy = easy[len(take_easy) : len(take_easy) + rem]
+        take_easy.extend(extra_easy)
+        rem -= len(extra_easy)
+    if rem > 0 and len(hard) > len(hard_take):
+        hard_take.extend(hard[len(hard_take) : len(hard_take) + rem])
+
+    picked = take_med + take_easy + hard_take
+    rng.shuffle(picked)
+    return picked[:target]
+
+
 def collect_grpo_rlvr(
     cache_dir: Path,
     *,
@@ -2416,6 +2963,7 @@ def collect_grpo_rlvr(
     seed: int = 42,
     offline_sources: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
     verify_code_solutions: bool = True,
+    difficulty_cap_hard_ratio: Optional[float] = 0.15,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Collect and verify clean open HF GRPO / RLVR math & Python coding tasks into
@@ -2532,7 +3080,14 @@ def collect_grpo_rlvr(
                         st["dropped_verify_fail"] += 1
 
                 if len(survivors) > target:
-                    rng.shuffle(survivors)
+                    check_cap = min(len(survivors), max(target + 256, int(target * 1.15)))
+                    survivors = _sample_rlvr_by_difficulty(
+                        survivors,
+                        check_cap,
+                        rng,
+                        get_difficulty=lambda pair: pair[0].get("difficulty"),
+                        hard_ratio_cap=difficulty_cap_hard_ratio,
+                    )
 
                 # Confirm surviving items pass verify_rlvr_completion end-to-end (stop once `target` pass)
                 if survivors:
@@ -2560,8 +3115,13 @@ def collect_grpo_rlvr(
                 pool.extend(rec for rec, _ in code_pairs)
 
         if len(pool) > target:
-            rng.shuffle(pool)
-            pool = pool[:target]
+            pool = _sample_rlvr_by_difficulty(
+                pool,
+                target,
+                rng,
+                get_difficulty=lambda r: r.get("difficulty"),
+                hard_ratio_cap=difficulty_cap_hard_ratio,
+            )
 
         for rec in pool:
             exact_dedup.add_if_new(_normalize_problem_for_dedup(rec["prompt"][0]["content"]))

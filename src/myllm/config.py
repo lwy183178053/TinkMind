@@ -110,7 +110,7 @@ class DataConfig:
     infinity_instruct_max_samples: int = 80000
     sft_max_seq_len: int = 16384
     grpo_max_prompt_len: int = 2048
-    dpo_max_seq_len: int = 4096
+    dpo_max_seq_len: int = 6144
     replay_ratio: float = 0.08
     # Contamination & quality filters + TinkMind identity injection
     filter_identity_and_refusals: bool = True

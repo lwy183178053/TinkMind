@@ -86,7 +86,8 @@ data:
   max_seq_len: 65536
   sft_max_seq_len: 16384
   grpo_max_prompt_len: 2048
-  dpo_max_seq_len: 4096
+  # 6144 preserves long <think> reasoning & multi-turn DPO pairs (~29-31 GB peak VRAM at micro_batch=2 with grad_checkpoint + chunked CE)
+  dpo_max_seq_len: 6144
   replay_ratio: 0.08
   seed: 42
 
