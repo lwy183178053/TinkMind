@@ -702,14 +702,16 @@ def test_stage1b_stable_end_exact_step_alignment(tmp_path: Path, make_tiny_model
     cfg_1c = load_config(PROJECT_ROOT / "configs" / "tinkmind_1.3b_stage1c_64k.yaml")
 
     assert cfg_1b.train.pretrain_total_steps == 83920
-    assert cfg_1c.train.pretrain_total_steps == 83920
+    assert cfg_1c.train.pretrain_total_steps == 73200
     assert cfg_1b.train.pretrain_decay_start_ratio == pytest.approx(0.818)
-    assert cfg_1c.train.pretrain_decay_start_ratio == pytest.approx(0.818)
+    assert cfg_1c.train.pretrain_decay_start_ratio == pytest.approx(0.937801)
     assert cfg_1b.train.pretrain_save_stable_snapshot is True
     assert cfg_1c.train.pretrain_save_stable_snapshot is False
 
     exact_stable_step = int(round(cfg_1b.train.pretrain_total_steps * float(cfg_1b.train.pretrain_decay_start_ratio)))
+    exact_1c_decay_start = int(round(cfg_1c.train.pretrain_total_steps * float(cfg_1c.train.pretrain_decay_start_ratio)))
     assert exact_stable_step == 68647
+    assert exact_1c_decay_start == 68647
 
     # Configs and canonical docs must reflect exact 68,647 and contain zero stale 68,670 drift
     checked_files = (
@@ -1311,3 +1313,48 @@ def test_guard_flash_causal_only_backcompat_imports_and_model_manager_lazy_torch
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_selective_grad_checkpoint_modes_exact_equivalence(make_tiny_model_config) -> None:
+    """Selective `ffn_only` and `hybrid` checkpointing must preserve exact loss, grads, and state_dict keys."""
+    torch.manual_seed(7)
+    base_cfg = make_tiny_model_config(
+        preset="v1_3",
+        use_flash_causal_only=True,
+        use_chunked_ce=True,
+        ce_chunk_size=16,
+        grad_checkpoint=False,
+        coda_grad_checkpoint=False,
+        grad_checkpoint_mode="full",
+    )
+    ref_m = MyLLMLoopMoE(base_cfg)
+    init_sd = copy.deepcopy(ref_m.state_dict())
+    x = torch.randint(8, base_cfg.vocab_size, (2, 24))
+    y = torch.randint(8, base_cfg.vocab_size, (2, 24))
+
+    def _run(gc: bool, cc: bool, mode: str):
+        c = copy.deepcopy(base_cfg)
+        c.grad_checkpoint = gc
+        c.coda_grad_checkpoint = cc
+        c.grad_checkpoint_mode = mode
+        m = MyLLMLoopMoE(c)
+        assert list(m.state_dict().keys()) == list(init_sd.keys())
+        m.load_state_dict(init_sd)
+        m.train()
+        out = m(input_ids=x, labels=y, phase="B", early_exit_beta=0.1, p_prior=[0.45, 0.33, 0.22])
+        out.loss.backward()
+        return float(out.loss.item()), {
+            k: p.grad.detach().clone() for k, p in m.named_parameters() if p.grad is not None
+        }
+
+    ref_loss, ref_grads = _run(False, False, "full")
+    for gc, cc, mode in (
+        (True, True, "full"),
+        (True, False, "ffn_only"),
+        (True, True, "ffn_only"),
+        (True, True, "hybrid"),
+    ):
+        loss, grads = _run(gc, cc, mode)
+        assert abs(loss - ref_loss) < 1e-5
+        for k, g in ref_grads.items():
+            assert torch.allclose(grads[k], g, atol=1e-4, rtol=1e-4), f"Grad mismatch for {k} in mode={mode}"

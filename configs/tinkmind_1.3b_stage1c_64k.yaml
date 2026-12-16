@@ -1,7 +1,7 @@
-# TinkMind-1.3B — Stage 1C: Native 64K Context Extension + WSD Annealing (18B -> 22B tokens)
-# Resumes from Stage 1B `stable_end` (step 68,647, full LR) -> 64K long-context buckets (`bucket_64k_000..001`, 4B tokens).
+# TinkMind-1.3B — Stage 1C: Native 64K Context Extension + WSD Annealing (18.0B -> 19.2B tokens)
+# Resumes from Stage 1B `stable_end` (step 68,647, full LR) -> 64K long-context buckets (`bucket_64k_000..001`, 1.19B tokens).
 # `max_seq_len: 65536`, `rope_theta: 2000000.0`, `use_flash_causal_only: true`, `use_chunked_ce: true`.
-# Batch: 1 x 4 x 65536 = 262,144 tokens/step -> steps 68,647 -> 83,920 (WSD cosine decay to 0.05x LR).
+# Batch: 1 x 4 x 65536 = 262,144 tokens/step -> steps 68,647 -> 73,200 (+4,553 steps, ~40h G4, WSD cosine decay to 0.05x LR).
 # Serving YaRN 2x (`yarn_factor: 2.0`, `yarn_original_max_position_embeddings: 65536`) -> 128K (131,072).
 
 model:
@@ -61,8 +61,9 @@ model:
   use_mtp: false
   grad_checkpoint: true
   coda_grad_checkpoint: true
+  grad_checkpoint_mode: hybrid
   use_chunked_ce: true
-  ce_chunk_size: 2048
+  ce_chunk_size: 4096
   use_flash_causal_only: true
   moe_bias_gamma: 0.001
   moe_aux_loss_weight: 0.0001
@@ -96,10 +97,10 @@ train:
   keep_last_checkpoints: 2
   pretrain_micro_batch_size: 1
   pretrain_grad_accum_steps: 4
-  pretrain_total_steps: 83920
+  pretrain_total_steps: 73200
   pretrain_warmup_steps: 1000
-  pretrain_phase_a_ratio: 0.591
-  pretrain_decay_start_ratio: 0.818
+  pretrain_phase_a_ratio: 0.677555
+  pretrain_decay_start_ratio: 0.937801
   pretrain_save_stable_snapshot: false
   pretrain_muon_lr: 0.003
   pretrain_adamw_lr: 0.0006
@@ -107,11 +108,11 @@ train:
   pretrain_weight_decay: 0.01
   pretrain_min_lr_ratio: 0.05
   pretrain_grad_clip: 1.0
-  pretrain_eval_interval: 500
+  pretrain_eval_interval: 400
   pretrain_eval_max_batches: 16
-  pretrain_save_interval: 500
+  pretrain_save_interval: 200
   pretrain_log_interval: 10
-  pretrain_probe_interval: 2000
+  pretrain_probe_interval: 1500
   phase_b_prior:
     - 0.45
     - 0.33

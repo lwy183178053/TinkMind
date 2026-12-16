@@ -19,12 +19,12 @@ MyLLM/
     ├── tokenizer/                       # 49,152 BPE 词表（tokenizer.json, tokenizer_config.json）
     ├── posttrain/                       # 统一后训练洁净包（由 scripts/prepare_posttrain.py 生成）
     │   ├── sft_{train,val}.jsonl        # Stage 2 全量 SFT（max_seq_len=16384, bad_align=0）
-    │   ├── grpo_{train,val}.jsonl       # Stage 3 全量 GRPO / RLVR（数学/Python 单测/工具调用验证题）
-    │   ├── dpo_{train,val}.jsonl        # Stage 4 全量 DPO / SimPO（max_seq_len=4096, bad_align=0）
+    │   ├── grpo_{train,val}.jsonl       # Stage 3 全量 GRPO / RLVR（数学/STEM/Python 单测与 stdio/IFEval/通用 MCP 与 3-Tool）
+    │   ├── dpo_{train,val}.jsonl        # Stage 4 全量 DPO / SimPO（max_seq_len=6144, bad_align=0）
     │   ├── raw/*_raw.jsonl              # 结构化 ChatML / DPO 原始文本对照包
     │   └── manifest.json                # 样本分布、多轮分档、真 CoT 占比与零禁词自证报告
-    ├── open_cache/                      # 开源强模型数据集本地缓存（R1-Distill/OpenThoughts/Infinity-Preference/GSM8K/MATH/MBPP/HumanEval 等）
-    ├── search_agent/raw/                # 词表无关搜索反思原始包（8,596 SFT + 20 DPO；整合时自动剥离旧模板 <think>）
+    ├── open_cache/                      # 开源强模型数据集本地缓存（OpenThoughts3/Nemotron/Toucan-1.5M/Hermes/SmolTalk2/Tulu-3/Infinity-Instruct ZH/Big-Math/Skywork-OR1/WebInstruct/RLVR-IFEval/Dolci-Think-DPO/HelpSteer3 等）
+    ├── search_agent/raw/                # 词表无关搜索反思原始包（SFT 默认上限 2,500 + 20 DPO；整合时重写旧模板 <think>）
     └── specialty/raw/                   # 词表无关前端 UI (2,535) + 幽默 (12,062) + DPO (21)
 ```
 
@@ -41,9 +41,9 @@ MyLLM/
 | Stage 1A (`4K` 1-Loop) | `configs/tinkmind_1.3b_stage1a.yaml` | `pretrain/*/*.parquet` | `compiled/bpe_49k/pretrain/bucket_000..004` | `runs_u32` 预编译分桶，`0 → 10B` |
 | Stage 1B (`4K` 3-Loop) | `configs/tinkmind_1.3b_stage1b.yaml` | `pretrain/*/*.parquet` | `compiled/bpe_49k/pretrain/bucket_005..008` | `runs_u32` 预编译分桶，`10B → 18B` |
 | Stage 1C (`64K` 退火) | `configs/tinkmind_1.3b_stage1c_64k.yaml` | `pretrain/*/*.parquet`（按 `char_len` 筛选长文） | `compiled/bpe_49k/pretrain/bucket_64k_000..001` | `runs_u32` 预编译分桶，`18B → 22B`（原生 64K） |
-| Stage 2 (`Full-Parameter SFT`) | `configs/tinkmind_1.3b_posttrain.yaml` | `posttrain/sft/*.parquet` | `compiled/bpe_49k/posttrain/sft_{train,val}.jsonl` | `16K` 全参解冻，`bad_align == 0` |
-| Stage 3 (`Full-Parameter GRPO`) | `configs/tinkmind_1.3b_posttrain.yaml` | `posttrain/rl/*.parquet` | `compiled/bpe_49k/posttrain/grpo_{train,val}.jsonl` | 数学/代码单测/工具调用可验证奖励 RLVR |
-| Stage 4 (`Full-Parameter DPO/SimPO`) | `configs/tinkmind_1.3b_posttrain.yaml` | `posttrain/dpo/*.parquet` | `compiled/bpe_49k/posttrain/dpo_{train,val}.jsonl` | `4K` 全参偏好对齐，`bad_align == 0` |
+| Stage 2 (`Full-Parameter SFT`) | `configs/tinkmind_1.3b_posttrain.yaml` | `posttrain/sft/*.parquet` | `compiled/bpe_49k/posttrain/sft_{train,val}.jsonl` | `16K` 全参解冻（`12,000` 步），`bad_align == 0` |
+| Stage 3 (`Full-Parameter GRPO`) | `configs/tinkmind_1.3b_posttrain.yaml` | `posttrain/rl/*.parquet` | `compiled/bpe_49k/posttrain/grpo_{train,val}.jsonl` | 数学/STEM/代码单测与 stdio/IFEval/通用 MCP 与工具调用 RLVR（`800` 步，`max_new=1536`） |
+| Stage 4 (`Full-Parameter DPO/SimPO`) | `configs/tinkmind_1.3b_posttrain.yaml` | `posttrain/dpo/*.parquet` | `compiled/bpe_49k/posttrain/dpo_{train,val}.jsonl` | `6144` 全参偏好对齐（`1,500` 步），`bad_align == 0` |
 
 ---
 

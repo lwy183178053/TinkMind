@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from ..config import ModelConfig
 
@@ -228,6 +229,7 @@ class DenseBlock(nn.Module):
         use_cache: bool = False,
         static_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         kv_write_pos: Optional[torch.Tensor] = None,
+        ckpt_ffn: bool = False,
     ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
         attn_out, new_kv = self.attn(
             self.attn_norm(x),
@@ -241,7 +243,13 @@ class DenseBlock(nn.Module):
             kv_write_pos=kv_write_pos,
         )
         x = x + attn_out
-        x = x + self.ffn(self.ffn_norm(x))
+        if ckpt_ffn and self.training and torch.is_grad_enabled():
+            def _ffn_fn(h_in: torch.Tensor) -> torch.Tensor:
+                return self.ffn(self.ffn_norm(h_in))
+
+            x = x + checkpoint(_ffn_fn, x, use_reentrant=False)
+        else:
+            x = x + self.ffn(self.ffn_norm(x))
         return x, new_kv
 
 

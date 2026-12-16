@@ -534,3 +534,718 @@ def test_collect_grpo_rlvr_math_and_code_verification(tmp_path: Path) -> None:
     assert he["verifier"]["entry_point"] == "add_two"
     assert "check(add_two)" in he["verifier"]["test_code"]
 
+
+def test_normalize_multiturn_think_retention_and_per_turn_cap() -> None:
+    from myllm.data.open_datasets import normalize_multiturn_think_retention
+
+    msgs = [
+        {"role": "system", "content": "Follow tool instructions."},
+        {"role": "user", "content": "First question"},
+        {"role": "assistant", "content": "<think>\nOld turn thinking should be stripped.\n</think>\nFirst answer."},
+        {"role": "user", "content": "Second real user question"},
+        {
+            "role": "assistant",
+            "content": '<think>\nCurrent turn step 1 must stay.\n</think>\n<tool_call>\n{"name":"lookup","arguments":{"q":"x"}}\n</tool_call>',
+        },
+        {"role": "user", "content": '<tool_response>\n{"val": 42}\n</tool_response>'},
+        {"role": "assistant", "content": "<think>\nCurrent turn step 2 after tool_response must also stay.\n</think>\nThe answer is 42."},
+    ]
+    norm = normalize_multiturn_think_retention(msgs, max_think_chars=24000)
+    assert norm is not None
+    assert "<think>" not in norm[2]["content"]
+    assert norm[2]["content"] == "First answer."
+    assert "<think>" in norm[4]["content"] and "Current turn step 1 must stay." in norm[4]["content"]
+    assert "<think>" in norm[6]["content"] and "Current turn step 2 after tool_response must also stay." in norm[6]["content"]
+
+    # Per-turn think > 24,000 chars must be rejected
+    import hashlib
+    vocab_a = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu"]
+    over_lines = [
+        f"Step {i}: {vocab_a[i % len(vocab_a)]}_{hashlib.sha256(str(i).encode()).hexdigest()[:24]}"
+        for i in range(600)
+    ]
+    over_body = "\n".join(over_lines)
+    assert len(over_body) > 24000
+    over_msgs = [
+        {"role": "user", "content": "Hard query"},
+        {"role": "assistant", "content": f"<think>\n{over_body}\n</think>\nDone with final answer."},
+    ]
+    assert normalize_multiturn_think_retention(over_msgs, max_think_chars=24000) is None
+
+
+def test_openai_mcp_tool_normalization_edge_cases(tmp_path: Path) -> None:
+    import json
+    from myllm.data.open_datasets import (
+        _extract_hermes_reasoning_tool_messages,
+        _extract_nemotron_interactive_agent_messages,
+        _extract_nemotron_tool_calling_messages,
+        _extract_smoltalk2_toolcalling_messages,
+        _extract_toucan_mcp_messages,
+    )
+    from myllm.serve.tools import parse_tool_calls
+
+    # 1. SmolTalk2 xml_tools JSONL list + Python-literal <tool_call> + Observation tool turn
+    smol2_tc_row = {
+        "chat_template_kwargs": {
+            "xml_tools": [
+                '{"type":"function","function":{"name":"web_search","description":"Search web","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}\n'
+                '{"type":"function","function":{"name":"final_answer","description":"Return answer","parameters":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}}}'
+            ]
+        },
+        "messages": [
+            {"role": "user", "content": "New task: When was Python 3.12 released?"},
+            {
+                "role": "assistant",
+                "content": "<think>\nI will search for Python 3.12 release date.\n</think>\n<tool_call>{'name': 'web_search', 'arguments': {'query': 'Python 3.12 release date'}}</tool_call>",
+            },
+            {"role": "tool", "content": "Observation:\nPython 3.12.0 was released on October 2, 2023."},
+            {
+                "role": "assistant",
+                "content": "<think>\nConfirmed October 2, 2023; emitting final_answer.\n</think>\n<tool_call>{'name': 'final_answer', 'arguments': {'answer': 'October 2, 2023'}}</tool_call>",
+            },
+        ],
+    }
+    norm_sm2 = _extract_smoltalk2_toolcalling_messages(smol2_tc_row)
+    assert norm_sm2 is not None
+    assert "<|tool_list_start|>" in norm_sm2[0]["content"] and "<|tool_list_end|>" in norm_sm2[0]["content"]
+    assert "web_search" in norm_sm2[0]["content"] and "final_answer" in norm_sm2[0]["content"]
+    assert norm_sm2[3]["role"] == "user" and norm_sm2[3]["content"].startswith("<tool_response>\n")
+    c1 = parse_tool_calls(norm_sm2[2]["content"])
+    assert c1 == [{"name": "web_search", "arguments": {"query": "Python 3.12 release date"}}]
+
+    # 2. Toucan-1.5M JSON-string messages + Python dict literal tool_call with JSON-string arguments + merged tool_call/tool_response
+    toucan_row = {
+        "subset_name": "multi-turn",
+        "tools": json.dumps([
+            {"type": "function", "function": {"name": "mcp_rhyme", "description": "Find rhymes", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "mcp_count", "description": "Count syllables", "parameters": {"type": "object"}}},
+        ]),
+        "messages": json.dumps([
+            {"role": "user", "content": "Find rhymes for smile and count syllables."},
+            {"role": "assistant", "content": "Sure, calling both MCP tools."},
+            {"role": "tool_call", "content": "{'name': 'mcp_rhyme', 'arguments': '{\"word\": \"smile\"}'}" },
+            {"role": "tool_call", "content": "{'name': 'mcp_count', 'arguments': '{\"text\": \"smile\"}'}" },
+            {"role": "tool_response", "content": '{"rhymes": ["mile", "tile"]}'},
+            {"role": "tool_response", "content": '{"syllables": 1}'},
+            {"role": "assistant", "content": "Rhymes include mile and tile; smile has 1 syllable."},
+        ]),
+    }
+    norm_tc = _extract_toucan_mcp_messages(toucan_row)
+    assert norm_tc is not None
+    assert norm_tc[2]["role"] == "assistant"
+    tc_calls = parse_tool_calls(norm_tc[2]["content"])
+    assert tc_calls == [
+        {"name": "mcp_rhyme", "arguments": {"word": "smile"}},
+        {"name": "mcp_count", "arguments": {"text": "smile"}},
+    ]
+    assert norm_tc[3]["role"] == "user"
+    assert norm_tc[3]["content"].count("<tool_response>") == 2
+
+    # 3. Nemotron-Agentic-v1 preserves <policy> system prompt + handles empty reasoning_content without dropping turn
+    agentic_row = {
+        "tools": [{"type": "function", "function": {"name": "auth_user", "description": "Verify user", "parameters": {"type": "object"}}}],
+        "messages": [
+            {"role": "system", "content": "Follow rules.\n<policy>\nAlways verify user ID first.\n</policy>"},
+            {"role": "user", "content": "Cancel my order 123."},
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "",
+                "tool_calls": [{"type": "function", "function": {"name": "auth_user", "arguments": '{"order_id":"123"}'}}],
+            },
+            {"role": "tool", "content": '{"verified": true}'},
+            {
+                "role": "assistant",
+                "content": "Your identity is verified and order 123 has been canceled.",
+                "reasoning_content": "User is verified so cancellation is allowed under policy.",
+            },
+        ],
+    }
+    norm_ag = _extract_nemotron_interactive_agent_messages(agentic_row)
+    assert norm_ag is not None
+    assert "<policy>" in norm_ag[0]["content"] and "<|tool_list_start|>" in norm_ag[0]["content"]
+    assert "<think>" not in norm_ag[2]["content"]
+    assert parse_tool_calls(norm_ag[2]["content"]) == [{"name": "auth_user", "arguments": {"order_id": "123"}}]
+    assert norm_ag[4]["content"].startswith("<think>\nUser is verified")
+
+    # 4. Hermes <tools> XML normalization preserves non-<tools> system text and avoids double-wrapping <tool_response>
+    hermes_row = {
+        "conversations": [
+            {"from": "system", "value": "Be precise.\nHere are the available tools: <tools>\n[{\"name\":\"calc_tax\",\"description\":\"Tax\",\"parameters\":{}}]\n</tools>"},
+            {"from": "human", "value": "Compute tax for 100."},
+            {"from": "gpt", "value": '<think>\nCall calc_tax for amount 100.\n</think>\n<tool_call>\n{"name":"calc_tax","arguments":{"amount":100}}\n</tool_call>'},
+            {"from": "tool", "value": '<tool_response>\n{"tax": 8.0}\n</tool_response>'},
+            {"from": "gpt", "value": "<think>\nTax returned is 8.0.\n</think>\nThe tax is 8.0."},
+        ]
+    }
+    norm_hm = _extract_hermes_reasoning_tool_messages(hermes_row)
+    assert norm_hm is not None
+    assert "<tools>" not in norm_hm[0]["content"] and "<|tool_list_start|>" in norm_hm[0]["content"]
+    assert "Be precise." in norm_hm[0]["content"]
+    assert norm_hm[3]["content"].count("<tool_response>") == 1
+
+    # 5. Nemotron-v1 tool_calling metadata["tools"] + tool_calls + <think>
+    nemo_tool_row = {
+        "metadata": json.dumps({"tools": [{"type": "function", "function": {"name": "check_vin", "description": "Check VIN", "parameters": {"type": "object"}}}]}),
+        "messages": [
+            {"role": "user", "content": "Check VIN ABC123."},
+            {
+                "role": "assistant",
+                "content": "<think>\nI should call check_vin with VIN ABC123.\n</think>",
+                "tool_calls": [{"type": "function", "function": {"name": "check_vin", "arguments": '{"vin":"ABC123"}'}}],
+            },
+            {"role": "tool", "content": '{"valid": true}'},
+            {"role": "assistant", "content": "<think>\nThe VIN check succeeded.\n</think>\nVIN ABC123 is valid."},
+        ],
+    }
+    norm_nt = _extract_nemotron_tool_calling_messages(nemo_tool_row)
+    assert norm_nt is not None
+    assert "<|tool_list_start|>" in norm_nt[0]["content"]
+    assert parse_tool_calls(norm_nt[2]["content"]) == [{"name": "check_vin", "arguments": {"vin": "ABC123"}}]
+
+    # 6. End-to-end collect_open_sft prioritizes Toucan multi-turn & irrelevant over single-turn
+    toucan_single = {
+        "subset_name": "single-turn-original",
+        "tools": toucan_row["tools"],
+        "messages": json.dumps([
+            {"role": "user", "content": "Just find rhymes for cat."},
+            {"role": "tool_call", "content": "{'name': 'mcp_rhyme', 'arguments': '{\"word\": \"cat\"}'}" },
+            {"role": "tool_response", "content": '{"rhymes": ["hat"]}'},
+            {"role": "assistant", "content": "A rhyme for cat is hat."},
+        ]),
+    }
+    toucan_irrel = {
+        "subset_name": "irrelevant",
+        "tools": toucan_row["tools"],
+        "messages": json.dumps([
+            {"role": "user", "content": "What is the weather in Tokyo?"},
+            {"role": "assistant", "content": "None of the available rhyme or syllable tools provide weather forecasts."},
+        ]),
+    }
+    toucan_multi = {
+        "subset_name": "multi-turn",
+        "tools": toucan_row["tools"],
+        "messages": json.dumps([
+            {"role": "user", "content": "Find rhymes for star."},
+            {"role": "tool_call", "content": "{'name': 'mcp_rhyme', 'arguments': '{\"word\": \"star\"}'}" },
+            {"role": "tool_response", "content": '{"rhymes": ["car"]}'},
+            {"role": "assistant", "content": "Star rhymes with car."},
+            {"role": "user", "content": "Now count syllables in star."},
+            {"role": "tool_call", "content": "{'name': 'mcp_count', 'arguments': '{\"text\": \"star\"}'}" },
+            {"role": "tool_response", "content": '{"syllables": 1}'},
+            {"role": "assistant", "content": "Star has 1 syllable."},
+        ]),
+    }
+    tc_rows, _ = collect_open_sft(
+        tmp_path / "tc_prio",
+        target_counts={"toucan_mcp": 2},
+        offline_sources={"toucan_mcp": [toucan_single, toucan_irrel, toucan_multi]},
+        seed=42,
+    )
+    assert len(tc_rows) == 2
+    assert any("Star has 1 syllable" in r["messages"][-1]["content"] for r in tc_rows)
+    assert any("weather forecasts" in r["messages"][-1]["content"] for r in tc_rows)
+
+
+def test_collect_open_sft_new_cot_and_smoltalk2_sources(tmp_path: Path) -> None:
+    import hashlib
+    vocab = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu"]
+    think_20k = "\n".join(
+        f"({i}) {vocab[i % len(vocab)]}_{hashlib.sha256(f'20k-{i}'.encode()).hexdigest()[:28]}"
+        for i in range(500)
+    )
+    assert 18500 < len(think_20k) <= 24000
+    think_25k = "\n".join(
+        f"({i}) {vocab[i % len(vocab)]}_{hashlib.sha256(f'25k-{i}'.encode()).hexdigest()[:28]}"
+        for i in range(650)
+    )
+    assert len(think_25k) > 24000
+
+    offline: Dict[str, List[Dict[str, Any]]] = {
+        "openthoughts3": [
+            {
+                "conversations": [
+                    {"from": "human", "value": "Compute 17 * 19."},
+                    {"from": "gpt", "value": f"<think>\n{think_20k}\n</think>\n17 * 19 = 323."},
+                ]
+            },
+            {
+                "conversations": [
+                    {"from": "human", "value": "Compute 18 * 19."},
+                    {"from": "gpt", "value": f"<think>\n{think_25k}\n</think>\n18 * 19 = 342."},
+                ]
+            },
+        ],
+        "nemotron_math_cot": [
+            {
+                "reasoning": "on",
+                "messages": [
+                    {"role": "user", "content": "Solve 5x = 35."},
+                    {"role": "assistant", "content": "<think>\nDivide both sides by 5 to isolate x.\n</think>\nThe solution is x = 7."},
+                ],
+            },
+            # reasoning == "off" dropped
+            {
+                "reasoning": "off",
+                "messages": [
+                    {"role": "user", "content": "Solve 2x = 8."},
+                    {"role": "assistant", "content": "x = 4."},
+                ],
+            },
+        ],
+        "nemotron_code_cot": [
+            {
+                "reasoning": "on",
+                "messages": [
+                    {"role": "user", "content": "Write a Python function to reverse a list."},
+                    {"role": "assistant", "content": "<think>\nUse slicing arr[::-1] or reversed().\n</think>\n```python\ndef rev(arr):\n    return arr[::-1]\n```"},
+                ],
+            }
+        ],
+        "nemotron_stem_cot": [
+            {
+                "reasoning": "on",
+                "messages": [
+                    {"role": "user", "content": "What is Ohm's law?"},
+                    {"role": "assistant", "content": "<think>\nRecall voltage equals current times resistance.\n</think>\nOhm's law states V = I * R."},
+                ],
+            }
+        ],
+        "smoltalk2_multiturn_if": [
+            {
+                "messages": [
+                    {"role": "user", "content": "List 2 prime numbers."},
+                    {"role": "assistant", "content": "<think>\nPick 2 and 3.\n</think>\n2 and 3 are primes."},
+                    {"role": "user", "content": "Add one more prime."},
+                    {"role": "assistant", "content": "<think>\nNext prime after 3 is 5.\n</think>\n5 is also prime."},
+                ]
+            }
+        ],
+        "smoltalk2_systemchats_think": [
+            {
+                "chat_template_kwargs": {"custom_instructions": "You are a concise botanical guide."},
+                "messages": [
+                    {"role": "user", "content": "Why do leaves turn yellow in autumn?"},
+                    {"role": "assistant", "content": "<think>\nChlorophyll breaks down revealing carotenoids.\n</think>\nChlorophyll degrades in autumn, exposing yellow pigments."},
+                ],
+            }
+        ],
+        "smoltalk2_longalign_think": [
+            {
+                "messages": [
+                    {"role": "user", "content": "Summarize: " + "Tokenized consensus details. " * 200},
+                    {"role": "assistant", "content": "<think>\nExtract the core consensus summary concisely.\n</think>\nThe text repeats consensus protocol details."},
+                ]
+            },
+            # > 52,000 chars dropped
+            {
+                "messages": [
+                    {"role": "user", "content": "x" * 53000},
+                    {"role": "assistant", "content": "<think>\nSummarizing huge input carefully.\n</think>\nSummary complete."},
+                ]
+            },
+        ],
+        "smoltalk2_magpie_ultra": [
+            {
+                "messages": [
+                    {"role": "user", "content": "Explain TCP three-way handshake briefly."},
+                    {"role": "assistant", "content": "TCP establishes connections via SYN, SYN-ACK, and ACK packets."},
+                ]
+            }
+        ],
+        "tulu3_sft": [
+            {
+                "messages": [
+                    {"role": "user", "content": "Give 3 tips for writing clean unit tests."},
+                    {"role": "assistant", "content": "Keep tests deterministic, isolated, and focused on one behavior per test."},
+                ]
+            }
+        ],
+    }
+
+    # Default cot_max_think_chars must be 24000 (keeps 20k, drops 25k)
+    rows, stats = collect_open_sft(tmp_path / "new_sft_cache", seed=42, offline_sources=offline)
+    assert stats["per_source"]["openthoughts3"]["kept"] == 1
+    assert stats["per_source"]["nemotron_math_cot"]["kept"] == 1
+    assert stats["per_source"]["nemotron_code_cot"]["kept"] == 1
+    assert stats["per_source"]["nemotron_stem_cot"]["kept"] == 1
+    assert stats["per_source"]["smoltalk2_multiturn_if"]["kept"] == 1
+    assert stats["per_source"]["smoltalk2_systemchats_think"]["kept"] == 1
+    assert stats["per_source"]["smoltalk2_longalign_think"]["kept"] == 1
+    assert stats["per_source"]["smoltalk2_magpie_ultra"]["kept"] == 1
+    assert stats["per_source"]["tulu3_sft"]["kept"] == 1
+
+    sys_row = next(r for r in rows if r["source"] == "hf_smoltalk2_systemchats_think")
+    assert sys_row["messages"][0] == {"role": "system", "content": "You are a concise botanical guide."}
+    if_row = next(r for r in rows if r["source"] == "hf_smoltalk2_multiturn_if")
+    assert "<think>" not in if_row["messages"][1]["content"]
+    assert "<think>" in if_row["messages"][3]["content"]
+
+
+def test_collect_grpo_rlvr_new_sources_and_schemas(tmp_path: Path) -> None:
+    import json
+
+    offline: Dict[str, List[Dict[str, Any]]] = {
+        "math_bigmath": [
+            {"prompt": "What is 9 * 8?", "solution": "72", "llama8b_solve_rate": 0.55},
+            {"prompt": "Too easy: 1 + 1?", "solution": "2", "llama8b_solve_rate": 0.99},
+            {"prompt": "Too hard: Olympiad Q?", "solution": "7", "llama8b_solve_rate": 0.02},
+        ],
+        "math_skywork_or1": [
+            {
+                "data_source": "train-math-deepscaler",
+                "prompt": [{"role": "user", "content": "What is 5^6?"}],
+                "reward_model": {"ground_truth": '["15625"]', "style": "rule"},
+                "extra_info": {"model_difficulty": {"DeepSeek-R1-Distill-Qwen-1.5B": 3}},
+            }
+        ],
+        "code_skywork_or1": [
+            # Valid stdio_cases row (no fn_name)
+            {
+                "data_source": "train-code-taco-medium",
+                "prompt": [{"role": "user", "content": "Read an integer n and print n * 2."}],
+                "reward_model": {"ground_truth": json.dumps({"inputs": ["5\n", "10\n"], "outputs": ["10\n", "20\n"]})},
+                "extra_info": {"model_difficulty": {"DeepSeek-R1-Distill-Qwen-1.5B": 4}},
+            },
+            # fn_name row MUST be strictly excluded
+            {
+                "data_source": "train-code-apps",
+                "prompt": [{"role": "user", "content": "Implement solve(x)."}],
+                "reward_model": {"ground_truth": json.dumps({"fn_name": "solve", "inputs": ["1"], "outputs": ["2"]})},
+                "extra_info": {},
+            },
+            # Valid entry_point + test_code + import_prefix row
+            {
+                "data_source": "train-code-lc",
+                "prompt": [{"role": "user", "content": "Implement Solution.doubleIt(self, x)."}],
+                "reward_model": {
+                    "ground_truth": json.dumps({
+                        "entry_point": "Solution().doubleIt",
+                        "import_prefix": "from typing import *",
+                        "test_code": "def check(candidate):\n    assert candidate(4) == 8\n",
+                    })
+                },
+                "extra_info": {},
+            },
+        ],
+        "stem_webinstruct": [
+            {
+                "question": "A resistor of 4 ohms carries 3 A. What is the voltage in volts?",
+                "answer": "12",
+                "answer_type": "Integer",
+                "difficulty": "easy",
+            },
+            {
+                "question": "Write an essay on thermodynamics.",
+                "answer": "Long open essay...",
+                "answer_type": "Other",
+                "difficulty": "medium",
+            },
+        ],
+        "if_rlvr": [
+            {
+                "dataset": "ifeval",
+                "messages": [{"role": "user", "content": "Write 3 paragraphs separated by * * *."}],
+                "ground_truth": json.dumps({"func_name": "verify_paragraph_count", "N": 3, "quantifier": None}),
+            },
+            {
+                "dataset": "gsm8k",
+                "messages": [{"role": "user", "content": "Non-ifeval row should be skipped."}],
+                "ground_truth": json.dumps({"func_name": "verify_paragraph_count", "N": 2}),
+            },
+        ],
+        "open_tool_rlvr": [
+            # Oversized tool schema (> 4500 chars) should be capped cleanly while preserving called tool
+            {
+                "metadata": json.dumps({
+                    "tools": [
+                        {"type": "function", "function": {"name": f"distractor_{i}", "description": "D" * 500, "parameters": {"type": "object"}}}
+                        for i in range(12)
+                    ] + [
+                        {"type": "function", "function": {"name": "target_lookup", "description": "Lookup", "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}}}
+                    ]
+                }),
+                "messages": [
+                    {"role": "user", "content": "Look up item ABC."},
+                    {
+                        "role": "assistant",
+                        "content": "<think>\nCall target_lookup.\n</think>",
+                        "tool_calls": [{"type": "function", "function": {"name": "target_lookup", "arguments": '{"id":"ABC"}'}}],
+                    },
+                    {"role": "tool", "content": '{"ok": true}'},
+                    {"role": "assistant", "content": "Item ABC found."},
+                ],
+            },
+            # Irrelevance row -> universal no_tool_call
+            {
+                "query": "How tall is Mount Everest?",
+                "tools": json.dumps([{"name": "send_email", "description": "Send email", "parameters": {"type": "object"}}]),
+                "answers": "[]",
+            },
+        ],
+    }
+
+    rows, stats = collect_grpo_rlvr(tmp_path / "rlvr_new_cache", seed=42, offline_sources=offline)
+    assert stats["per_source"]["math_bigmath"]["kept"] == 1
+    assert stats["per_source"]["math_skywork_or1"]["kept"] == 1
+    assert stats["per_source"]["code_skywork_or1"]["kept"] == 2
+    assert stats["per_source"]["code_skywork_or1"]["dropped_invalid"] == 1
+    assert stats["per_source"]["stem_webinstruct"]["kept"] == 1
+    assert stats["per_source"]["if_rlvr"]["kept"] == 1
+    assert stats["per_source"]["open_tool_rlvr"]["kept"] == 2
+
+    stdio_row = next(r for r in rows if r["source"] == "hf_skywork_or1_code" and "stdio_cases" in r["verifier"])
+    assert stdio_row["verifier"] == {
+        "type": "python_unittest",
+        "test_code": "",
+        "stdio_cases": [{"input": "5\n", "output": "10\n"}, {"input": "10\n", "output": "20\n"}],
+        "timeout_sec": 3.0,
+    }
+    ep_row = next(r for r in rows if r["source"] == "hf_skywork_or1_code" and "entry_point" in r["verifier"])
+    assert "from typing import *" in ep_row["verifier"]["test_code"]
+    assert "check(Solution().doubleIt)" in ep_row["verifier"]["test_code"]
+
+    if_row = next(r for r in rows if r["source"] == "hf_if_rlvr")
+    assert if_row["verifier"] == {"type": "ifeval_constraints", "func_name": "verify_paragraph_count", "N": 3}
+
+    tc_row = next(r for r in rows if r["source"] == "hf_open_tool_rlvr" and r["verifier"]["type"] == "tool_call")
+    assert tc_row["verifier"]["universal_schema"] is True
+    assert "target_lookup" in tc_row["verifier"]["allowed_tools"]
+    assert tc_row["verifier"]["required_arg_keys"] == ["id"]
+    assert len(tc_row["prompt"][0]["content"]) <= 5000
+
+    ntc_row = next(r for r in rows if r["source"] == "hf_open_tool_rlvr" and r["verifier"]["type"] == "no_tool_call")
+    assert ntc_row["verifier"] == {
+        "type": "no_tool_call",
+        "universal_schema": True,
+        "required_values": [],
+        "forbidden_substrings": ["<tool_call>", "</tool_call>"],
+    }
+
+
+def test_collect_open_dpo_new_sources_and_helpsteer3_sign(tmp_path: Path) -> None:
+    offline: Dict[str, List[Dict[str, Any]]] = {
+        "smoltalk2_think_pref": [
+            {
+                "chosen": [
+                    {"role": "user", "content": "Why is the sky blue?"},
+                    {"role": "assistant", "content": "<think>\nRayleigh scattering scatters shorter blue wavelengths more strongly.\n</think>\nSunlight scatters in Earth's atmosphere via Rayleigh scattering, favoring blue light."},
+                ],
+                "rejected": [
+                    {"role": "user", "content": "Why is the sky blue?"},
+                    {"role": "assistant", "content": "<think>\nMaybe ocean reflection.\n</think>\nThe sky reflects the ocean."},
+                ],
+            }
+        ],
+        "dolci_think_dpo": [
+            {
+                "chosen": [
+                    {"role": "user", "content": "Compute 12 + 30."},
+                    {"role": "assistant", "content": "<think>\n12 + 30 equals 42 directly.\n</think>\nThe sum is 42."},
+                ],
+                "rejected": [
+                    {"role": "user", "content": "Compute 12 + 30."},
+                    {"role": "assistant", "content": "<think>\nGuessing 40.\n</think>\nThe sum is 40."},
+                ],
+            }
+        ],
+        "helpsteer3_pref": [
+            # overall_preference < 0 => response1 is chosen
+            {
+                "domain": "code",
+                "context": [{"role": "user", "content": "Write a Python function to add two numbers."}],
+                "response1": "```python\ndef add(a, b):\n    return a + b\n```",
+                "response2": "```python\ndef add(a, b):\n    return a - b\n```",
+                "overall_preference": -2,
+            },
+            # overall_preference > 0 => response2 is chosen
+            {
+                "domain": "general",
+                "context": [{"role": "user", "content": "What is the boiling point of water at 1 atm?"}],
+                "response1": "Water boils at 50 degrees Celsius at standard pressure.",
+                "response2": "Water boils at 100 degrees Celsius (212 degrees Fahrenheit) at 1 atm.",
+                "overall_preference": 3,
+            },
+            # abs(overall_preference) < 2 => dropped
+            {
+                "domain": "general",
+                "context": [{"role": "user", "content": "Weak preference margin test."}],
+                "response1": "Option A is slightly better for this prompt.",
+                "response2": "Option B is slightly worse for this prompt.",
+                "overall_preference": -1,
+            },
+        ],
+        "tulu3_pref": [
+            {
+                "chosen": [
+                    {"role": "user", "content": "Explain DNS briefly."},
+                    {"role": "assistant", "content": "DNS translates human-readable domain names into IP addresses."},
+                ],
+                "rejected": [
+                    {"role": "user", "content": "Explain DNS briefly."},
+                    {"role": "assistant", "content": "DNS is a type of web browser."},
+                ],
+            }
+        ],
+        "skywork_reward_pref": [
+            {
+                "chosen": [
+                    {"role": "user", "content": "What is the capital of France?"},
+                    {"role": "assistant", "content": "The capital of France is Paris."},
+                ],
+                "rejected": [
+                    {"role": "user", "content": "What is the capital of France?"},
+                    {"role": "assistant", "content": "The capital of France is Lyon."},
+                ],
+            }
+        ],
+    }
+
+    rows, stats = collect_open_dpo(tmp_path / "dpo_new_cache", seed=42, offline_sources=offline)
+    assert stats["per_source"]["smoltalk2_think_pref"]["kept"] == 1
+    assert stats["per_source"]["dolci_think_dpo"]["kept"] == 1
+    assert stats["per_source"]["helpsteer3_pref"]["kept"] == 2
+    assert stats["per_source"]["helpsteer3_pref"]["dropped_invalid"] == 1
+    assert stats["per_source"]["tulu3_pref"]["kept"] == 1
+    assert stats["per_source"]["skywork_reward_pref"]["kept"] == 1
+
+    hs_rows = [r for r in rows if r["source"] == "hf_helpsteer3_pref"]
+    code_hs = next(r for r in hs_rows if "def add" in r["chosen"])
+    assert "return a + b" in code_hs["chosen"]
+    assert "return a - b" in code_hs["rejected"]
+    boil_hs = next(r for r in hs_rows if "boiling point" in r["prompt"][0]["content"])
+    assert "100 degrees Celsius" in boil_hs["chosen"]
+    assert "50 degrees Celsius" in boil_hs["rejected"]
+
+
+def test_gate2_fixes_observation_retention_open_tool_args_token_budget_and_null_fn_name() -> None:
+    import json
+    from myllm.data.grpo_dataset import format_grpo_prompt, verify_rlvr_completion
+    from myllm.data.open_datasets import (
+        _extract_open_tool_rlvr,
+        _extract_skywork_or1_code_rlvr,
+        _extract_smoltalk2_toolcalling_messages,
+        normalize_multiturn_think_retention,
+    )
+    from myllm.data.tokenizer import BilingualTokenizer
+
+    # 1. role="user" Observation: / Observation： retains preceding <think> & wraps in <tool_response>
+    raw_obs_msgs = [
+        {"role": "user", "content": "Look up Jupiter mass."},
+        {
+            "role": "assistant",
+            "content": '<think>\nCall lookup for Jupiter.\n</think>\n<tool_call>\n{"name":"lookup","arguments":{"q":"Jupiter"}}\n</tool_call>',
+        },
+        {"role": "user", "content": "Observation: 1.898e27 kg"},
+        {"role": "assistant", "content": "<think>\nReport mass.\n</think>\nJupiter's mass is 1.898e27 kg."},
+    ]
+    retained = normalize_multiturn_think_retention(raw_obs_msgs)
+    assert retained is not None
+    assert "<think>" in retained[1]["content"] and "<think>" in retained[3]["content"]
+
+    raw_obs_zh = [
+        {"role": "user", "content": "查询木星质量。"},
+        {
+            "role": "assistant",
+            "content": '<think>\n需要调用查询工具获取木星的准确质量数据。\n</think>\n<tool_call>\n{"name":"lookup","arguments":{"q":"木星"}}\n</tool_call>',
+        },
+        {"role": "user", "content": "Observation：1.898e27 kg"},
+        {"role": "assistant", "content": "<think>\n整理并核对观测返回的质量数值。\n</think>\n木星质量约为 1.898e27 kg。"},
+    ]
+    retained_zh = normalize_multiturn_think_retention(raw_obs_zh)
+    assert retained_zh is not None
+    assert "<think>" in retained_zh[1]["content"] and "<think>" in retained_zh[3]["content"]
+
+    smol_obs = _extract_smoltalk2_toolcalling_messages({
+        "chat_template_kwargs": {"xml_tools": ['{"type":"function","function":{"name":"mcp_lookup","parameters":{"type":"object"}}}']},
+        "messages": [
+            {"role": "user", "content": "Look up Jupiter mass."},
+            {"role": "assistant", "content": "<think>\nQuery mcp_lookup for Jupiter mass.\n</think>\n<tool_call>{'name': 'mcp_lookup', 'arguments': {'query': 'Jupiter mass'}}</tool_call>"},
+            {"role": "user", "content": "Observation: 1.898e27 kg"},
+            {"role": "assistant", "content": "<think>\nReport the observed mass accurately.\n</think>\nJupiter's mass is approximately 1.898e27 kg."},
+        ],
+    })
+    assert smol_obs is not None
+    assert "<think>" in smol_obs[2]["content"]
+    assert smol_obs[3]["content"].startswith("<tool_response>\nObservation: 1.898e27 kg")
+
+    # 2. _extract_open_tool_rlvr: required_arg_keys drops empty values, intersects repeated single tool, self-verifies
+    parallel_same_tool = {
+        "subset_name": "single-turn-original",
+        "tools": json.dumps([{"type": "function", "function": {"name": "search_item", "parameters": {"type": "object"}}}]),
+        "messages": json.dumps([
+            {"role": "user", "content": "Search items A and B."},
+            {"role": "tool_call", "content": json.dumps({"name": "search_item", "arguments": {"query": "A", "filter": "", "extra": "x"}})},
+            {"role": "tool_call", "content": json.dumps({"name": "search_item", "arguments": {"query": "B", "filter": None, "tags": []}})},
+            {"role": "tool_response", "content": '{"ok": true}'},
+            {"role": "assistant", "content": "Found A and B."},
+        ]),
+    }
+    rec_par = _extract_open_tool_rlvr(parallel_same_tool)
+    assert rec_par is not None
+    assert rec_par["verifier"]["required_arg_keys"] == ["query"]
+    gt_par = (
+        "<think>\nCall search_item twice.\n</think>\n"
+        '<tool_call>\n{"name":"search_item","arguments":{"query":"A","filter":"","extra":"x"}}\n</tool_call>\n'
+        '<tool_call>\n{"name":"search_item","arguments":{"query":"B","filter":null,"tags":[]}}\n</tool_call>'
+    )
+    assert verify_rlvr_completion(gt_par, rec_par["verifier"])[1] == 1.0
+
+    # 3. _extract_open_tool_rlvr enforces <= 2048 BPE tokens on CJK+JSON prompt
+    tok_dir = Path(__file__).resolve().parents[1] / "data" / "tokenizer"
+    if (tok_dir / "tokenizer.json").is_file():
+        tok = BilingualTokenizer.load(tok_dir)
+        zh_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": f"query_service_{i}",
+                    "description": "查询企业级实时订单与物流状态，支持多条件过滤、分页排序和字段筛选。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "order_id": {"type": "string", "description": "订单编号"},
+                            "region": {"type": "string", "description": "区域代码"},
+                            "page": {"type": "integer", "description": "页码"},
+                        },
+                        "required": ["order_id"],
+                    },
+                },
+            }
+            for i in range(15)
+        ]
+        zh_row = {
+            "subset_name": "single-turn-original",
+            "tools": json.dumps(zh_tools, ensure_ascii=False),
+            "messages": json.dumps(
+                [
+                    {
+                        "role": "user",
+                        "content": "请帮我查询订单 ORD-2026-0001 在华东地区的物流状态，"
+                        + ("并核对所有字段的完整格式与异常处理说明。" * 40),
+                    },
+                    {"role": "tool_call", "content": '{"name": "query_service_0", "arguments": {"order_id": "ORD-2026-0001"}}'},
+                    {"role": "tool_response", "content": '{"status": "shipped"}'},
+                    {"role": "assistant", "content": "已发货。"},
+                ],
+                ensure_ascii=False,
+            ),
+        }
+        rec_zh = _extract_open_tool_rlvr(zh_row)
+        assert rec_zh is not None
+        assert len(tok.encode(format_grpo_prompt(rec_zh["prompt"]), add_bos=False)) <= 2048
+
+    # 4. _extract_skywork_or1_code_rlvr allows null/empty fn_name, still rejects non-empty fn_name
+    for null_val in (None, "", "   "):
+        rec_ok = _extract_skywork_or1_code_rlvr({
+            "prompt": [{"role": "user", "content": "Read n and print n + 1."}],
+            "reward_model": {"ground_truth": json.dumps({"fn_name": null_val, "inputs": ["1\n"], "outputs": ["2\n"]})},
+        })
+        assert rec_ok is not None and len(rec_ok["verifier"]["stdio_cases"]) == 1
+    assert _extract_skywork_or1_code_rlvr({
+        "prompt": [{"role": "user", "content": "Implement solve(x)."}],
+        "reward_model": {"ground_truth": json.dumps({"fn_name": "solve", "inputs": ["1"], "outputs": ["2"]})},
+    }) is None
+
+
+

@@ -865,10 +865,11 @@ class MyLLMLoopMoE(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         attn_mask: Optional[torch.Tensor],
+        ckpt_ffn: bool = False,
     ) -> torch.Tensor:
         x = hidden
         for block in self.coda:
-            x, _ = block(x, cos, sin, attn_mask=attn_mask)
+            x, _ = block(x, cos, sin, attn_mask=attn_mask, ckpt_ffn=ckpt_ffn)
         return self.final_norm(x)
 
     def _run_coda_hidden_maybe_ckpt(
@@ -880,6 +881,10 @@ class MyLLMLoopMoE(nn.Module):
         use_coda_ckpt: bool,
     ) -> torch.Tensor:
         if use_coda_ckpt:
+            ckpt_mode = str(getattr(self.config, "grad_checkpoint_mode", "full")).lower()
+            if ckpt_mode == "ffn_only" and not bool(getattr(self.config, "coda_grad_checkpoint", False)):
+                return self._run_coda_hidden(hidden, cos, sin, attn_mask, ckpt_ffn=True)
+
             def _coda_blocks(
                 h_in: torch.Tensor,
                 c_t: torch.Tensor,
@@ -1116,8 +1121,11 @@ class MyLLMLoopMoE(nn.Module):
             h = h.to(torch.get_autocast_dtype(h.device.type))
         engram_signals: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         use_ckpt = self.training and self.config.grad_checkpoint and torch.is_grad_enabled()
+        ckpt_mode = str(getattr(self.config, "grad_checkpoint_mode", "full")).lower() if use_ckpt else "none"
         for idx, block in enumerate(self.prelude):
-            if use_ckpt:
+            if use_ckpt and ckpt_mode in ("ffn_only", "hybrid"):
+                h, _ = block(h, cos, sin, attn_mask=attn_mask, ckpt_ffn=True)
+            elif use_ckpt:
                 def _prelude_block(
                     h_in: torch.Tensor,
                     c_t: torch.Tensor,

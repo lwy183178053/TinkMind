@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from torch.utils.data import Dataset
 
 from ..serve.tools import parse_tool_calls
+from .cleaners import contains_identity_contamination, contains_refusal_cliche
 from .tokenizer import BilingualTokenizer
 
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
@@ -72,6 +73,106 @@ try:
     sys.stdout.write("PASS")
 except Exception as exc:
     sys.stdout.write("FAIL:" + type(exc).__name__)
+"""
+
+_STDIO_RUNNER = r"""
+import bisect, collections, datetime, decimal, fractions, functools, heapq, io, itertools, json, math, re, string, sys
+from typing import Any, Callable, DefaultDict, Deque, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, Union
+payload = json.loads(sys.stdin.read())
+setup_code = payload.get("setup_code") or ""
+code = payload["code"]
+cases = payload.get("cases") or []
+orig_stdin = sys.stdin
+orig_stdout = sys.stdout
+orig_stderr = sys.stderr
+try:
+    compiled_setup = compile(setup_code, "<setup>", "exec") if setup_code else None
+    compiled_code = compile(code, "<candidate>", "exec")
+except Exception as exc:
+    orig_stdout.write("FAIL:" + type(exc).__name__)
+    raise SystemExit(0)
+
+if not cases:
+    orig_stdout.write("FAIL:NoCases")
+    raise SystemExit(0)
+
+for idx, case in enumerate(cases):
+    inp = str(case.get("input", "")).replace("\r\n", "\n")
+    exp_norm = str(case.get("output", "")).replace("\r\n", "\n").strip()
+    exp_lines = [ln.rstrip() for ln in exp_norm.splitlines()]
+    ns = {
+        "__name__": "__main__",
+        "Any": Any,
+        "Callable": Callable,
+        "DefaultDict": DefaultDict,
+        "Deque": Deque,
+        "Dict": Dict,
+        "Iterable": Iterable,
+        "Iterator": Iterator,
+        "List": List,
+        "Optional": Optional,
+        "Sequence": Sequence,
+        "Set": Set,
+        "Tuple": Tuple,
+        "Union": Union,
+        "math": math,
+        "collections": collections,
+        "heapq": heapq,
+        "bisect": bisect,
+        "itertools": itertools,
+        "functools": functools,
+        "re": re,
+        "string": string,
+        "json": json,
+        "datetime": datetime,
+        "decimal": decimal,
+        "fractions": fractions,
+    }
+    in_buf = io.TextIOWrapper(io.BytesIO(inp.encode("utf-8")), encoding="utf-8", errors="replace")
+    out_raw = io.BytesIO()
+    out_buf = io.TextIOWrapper(out_raw, encoding="utf-8", errors="replace", write_through=True)
+    err_buf = io.StringIO()
+    sys.stdin = in_buf
+    sys.stdout = out_buf
+    sys.stderr = err_buf
+    try:
+        try:
+            if compiled_setup is not None:
+                exec(compiled_setup, ns)
+            exec(compiled_code, ns)
+        except SystemExit as se:
+            if se.code not in (None, 0):
+                sys.stdout = orig_stdout
+                orig_stdout.write(f"FAIL:SystemExit:{idx}")
+                raise SystemExit(0)
+        except Exception as exc:
+            sys.stdout = orig_stdout
+            orig_stdout.write(f"FAIL:{type(exc).__name__}:{idx}")
+            raise SystemExit(0)
+        try:
+            out_buf.flush()
+        except Exception:
+            pass
+        actual_out = out_raw.getvalue().decode("utf-8", errors="replace")
+    finally:
+        sys.stdin = orig_stdin
+        sys.stdout = orig_stdout
+        sys.stderr = orig_stderr
+        try:
+            in_buf.close()
+        except Exception:
+            pass
+        try:
+            out_buf.close()
+        except Exception:
+            pass
+    actual_norm = actual_out.replace("\r\n", "\n").strip()
+    actual_lines = [ln.rstrip() for ln in actual_norm.splitlines()]
+    if actual_lines != exp_lines:
+        orig_stdout.write(f"FAIL:Mismatch:{idx}")
+        raise SystemExit(0)
+
+orig_stdout.write("PASS")
 """
 
 
@@ -559,17 +660,8 @@ def _extract_python_code(completion: str, entry_point: str = "") -> Optional[str
     return None
 
 
-def _verify_python_unittest(completion: str, verifier: Dict[str, Any], timeout_s: float = 3.0) -> float:
-    test_code = str(verifier.get("test_code") or "").strip()
-    entry_point = str(verifier.get("entry_point") or "").strip()
-    setup_code = str(verifier.get("setup_code") or "").strip()
-    if not test_code:
-        return 0.0
-    code = _extract_python_code(completion, entry_point=entry_point)
-    if not code:
-        return 0.0
-
-    # Build a minimal sanitized environment (NEVER forward HF_TOKEN / SSH / Admin secrets into exec)
+def _sanitized_exec_env() -> Dict[str, str]:
+    """Build a minimal sanitized environment (NEVER forward HF_TOKEN / SSH / Admin secrets into exec)."""
     safe_env: Dict[str, str] = {
         "CUDA_VISIBLE_DEVICES": "-1",
         "PYTHONIOENCODING": "utf-8",
@@ -579,23 +671,69 @@ def _verify_python_unittest(completion: str, verifier: Dict[str, Any], timeout_s
         val = os.environ.get(key)
         if val:
             safe_env[key] = val
+    return safe_env
+
+
+def _verify_python_unittest(completion: str, verifier: Dict[str, Any], timeout_s: float = 3.0) -> float:
+    test_code = str(verifier.get("test_code") or "").strip()
+    entry_point = str(verifier.get("entry_point") or "").strip()
+    setup_code = str(verifier.get("setup_code") or "").strip()
+    stdio_raw = verifier.get("stdio_cases")
+    stdio_cases: List[Dict[str, str]] = []
+    if isinstance(stdio_raw, list) and stdio_raw:
+        for c in stdio_raw:
+            if not isinstance(c, dict) or not isinstance(c.get("input"), str) or not isinstance(c.get("output"), str):
+                return 0.0
+            stdio_cases.append({"input": c["input"], "output": c["output"]})
+
+    if not test_code and not stdio_cases:
+        return 0.0
+
+    code = _extract_python_code(completion, entry_point=entry_point)
+    if not code and stdio_cases:
+        visible = strip_think_tags(completion) or str(completion or "")
+        vis_s = visible.strip()
+        if vis_s and ("input(" in vis_s or "sys.stdin" in vis_s or "print(" in vis_s):
+            try:
+                ast.parse(vis_s)
+                code = vis_s
+            except SyntaxError:
+                code = None
+    if not code:
+        return 0.0
+
+    safe_env = _sanitized_exec_env()
     try:
         with tempfile.TemporaryDirectory(prefix="myllm_rlvr_") as tmp_cwd:
-            proc = subprocess.run(
-                [sys.executable, "-I", "-c", _UNITTEST_RUNNER],
-                input=json.dumps({"code": code, "test_code": test_code, "setup_code": setup_code}),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                env=safe_env,
-                cwd=tmp_cwd,
-                timeout=timeout_s,
-            )
-        if proc.returncode == 0 and proc.stdout.strip() == "PASS":
+            if stdio_cases:
+                proc_io = subprocess.run(
+                    [sys.executable, "-I", "-c", _STDIO_RUNNER],
+                    input=json.dumps({"code": code, "setup_code": setup_code, "cases": stdio_cases}),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    env=safe_env,
+                    cwd=tmp_cwd,
+                    timeout=timeout_s,
+                )
+                if proc_io.returncode != 0 or proc_io.stdout.strip() != "PASS":
+                    return 0.0
+            if test_code:
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-c", _UNITTEST_RUNNER],
+                    input=json.dumps({"code": code, "test_code": test_code, "setup_code": setup_code}),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    env=safe_env,
+                    cwd=tmp_cwd,
+                    timeout=timeout_s,
+                )
+                if proc.returncode != 0 or proc.stdout.strip() != "PASS":
+                    return 0.0
             return 1.0
     except Exception:
         return 0.0
-    return 0.0
 
 
 _NODE_SANDBOX_RUNNER = r"""
@@ -866,6 +1004,28 @@ def _js_results_match(actual_res: Dict[str, Any], expected: Any) -> bool:
     return False
 
 
+def _is_nonempty_tool_arg(val: Any) -> bool:
+    if val is None:
+        return False
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, (list, dict, tuple, set)):
+        return len(val) > 0
+    return True
+
+
+def _call_has_required_keys(call: Dict[str, Any], req_keys: Sequence[str]) -> bool:
+    if not req_keys:
+        return True
+    args = call.get("arguments")
+    if not isinstance(args, dict):
+        return False
+    return all(k in args and _is_nonempty_tool_arg(args[k]) for k in req_keys)
+
+
+_BUILTIN_RLVR_TOOLS = frozenset({"get_current_time", "code_sandbox", "web_search"})
+
+
 def _verify_tool_call(completion: str, verifier: Dict[str, Any]) -> float:
     full = str(completion or "")
     for bad in verifier.get("forbidden_substrings") or []:
@@ -890,23 +1050,66 @@ def _verify_tool_call(completion: str, verifier: Dict[str, Any]) -> float:
     req_vals = [str(v) for v in (verifier.get("required_arg_values") or []) if str(v).strip()]
     has_exp_res = "expected_result" in verifier and verifier["expected_result"] is not None
 
+    allowed_raw = verifier.get("allowed_tools")
+    allowed_tools: List[str] = (
+        [str(t).strip() for t in allowed_raw if isinstance(t, str) and t.strip()]
+        if isinstance(allowed_raw, list)
+        else []
+    )
+    allowed_set = set(allowed_tools)
+    req_arg_keys = [
+        str(k).strip()
+        for k in (verifier.get("required_arg_keys") or [])
+        if isinstance(k, str) and k.strip()
+    ]
+    is_universal = bool(verifier.get("universal_schema")) or bool(allowed_tools)
+
+    if is_universal:
+        if allowed_set and any(str(c.get("name") or "").strip() not in allowed_set for c in calls):
+            return 0.0
+    else:
+        if any(str(c.get("name") or "").strip() not in _BUILTIN_RLVR_TOOLS for c in calls):
+            return 0.0
+
     if isinstance(expected_tools, list) and expected_tools:
-        exp_counts = Counter(str(t).strip() for t in expected_tools if str(t).strip())
+        exp_names = [str(t).strip() for t in expected_tools if str(t).strip()]
+        if not exp_names:
+            return 0.0
+        if not is_universal and any(t not in _BUILTIN_RLVR_TOOLS for t in exp_names):
+            return 0.0
+        if is_universal and allowed_set and any(t not in allowed_set for t in exp_names):
+            return 0.0
+        exp_counts = Counter(exp_names)
         got_counts = Counter(str(c.get("name") or "").strip() for c in calls)
         if any(got_counts[t] < cnt for t, cnt in exp_counts.items()):
             return 0.0
-        for c in calls:
-            if c.get("name") == "code_sandbox":
-                c_args = c.get("arguments") or {}
-                if not isinstance(c_args.get("code"), str) or not c_args["code"].strip():
+        matched_multi = [c for c in calls if str(c.get("name") or "").strip() in exp_counts]
+        if req_arg_keys:
+            if len(exp_counts) == 1:
+                if not matched_multi or not all(_call_has_required_keys(c, req_arg_keys) for c in matched_multi):
                     return 0.0
-        if has_exp_res:
-            sb_calls = [c for c in calls if c.get("name") == "code_sandbox"]
-            if sb_calls and not any(
-                _js_results_match(_eval_js_sandbox((c.get("arguments") or {}).get("code", "")), verifier["expected_result"])
-                for c in sb_calls
-            ):
-                return 0.0
+            else:
+                for k in req_arg_keys:
+                    if not any(
+                        isinstance(c.get("arguments"), dict)
+                        and k in c["arguments"]
+                        and _is_nonempty_tool_arg(c["arguments"][k])
+                        for c in matched_multi
+                    ):
+                        return 0.0
+        if not is_universal:
+            for c in calls:
+                if c.get("name") == "code_sandbox":
+                    c_args = c.get("arguments") or {}
+                    if not isinstance(c_args.get("code"), str) or not c_args["code"].strip():
+                        return 0.0
+            if has_exp_res:
+                sb_calls = [c for c in calls if c.get("name") == "code_sandbox"]
+                if sb_calls and not any(
+                    _js_results_match(_eval_js_sandbox((c.get("arguments") or {}).get("code", "")), verifier["expected_result"])
+                    for c in sb_calls
+                ):
+                    return 0.0
         if not req_vals:
             return 1.0
         all_args_str = json.dumps([c.get("arguments") or {} for c in calls], ensure_ascii=False).lower()
@@ -916,9 +1119,30 @@ def _verify_tool_call(completion: str, verifier: Dict[str, Any]) -> float:
         return 0.25
 
     expected_tool = str(verifier.get("expected_tool") or "").strip()
-    matched_calls = [c for c in calls if c.get("name") == expected_tool]
+    if not is_universal and expected_tool not in _BUILTIN_RLVR_TOOLS:
+        return 0.0
+    if is_universal and allowed_set and expected_tool and expected_tool not in allowed_set:
+        return 0.0
+    if expected_tool:
+        matched_calls = [c for c in calls if c.get("name") == expected_tool]
+    elif is_universal and allowed_set:
+        matched_calls = [c for c in calls if str(c.get("name") or "").strip() in allowed_set]
+    else:
+        matched_calls = []
     if not matched_calls:
         return 0.0
+
+    if is_universal:
+        key_matched = [c for c in matched_calls if _call_has_required_keys(c, req_arg_keys)]
+        if not key_matched:
+            return 0.0
+        if not req_vals:
+            return 1.0
+        for c in key_matched:
+            args_str = json.dumps(c.get("arguments") or {}, ensure_ascii=False).lower()
+            if sum(1 for v in req_vals if v.lower() in args_str) == len(req_vals):
+                return 1.0
+        return 0.25
 
     if expected_tool == "code_sandbox":
         valid_sb = [
@@ -955,6 +1179,11 @@ def _verify_tool_call(completion: str, verifier: Dict[str, Any]) -> float:
                 return 1.0
         return 0.25
 
+    if req_arg_keys:
+        matched_calls = [c for c in matched_calls if _call_has_required_keys(c, req_arg_keys)]
+        if not matched_calls:
+            return 0.0
+
     matched_call = matched_calls[0]
     if not req_vals:
         return 1.0
@@ -969,7 +1198,8 @@ def _verify_tool_call(completion: str, verifier: Dict[str, Any]) -> float:
 
 def _verify_visible_values(completion: str, verifier: Dict[str, Any]) -> float:
     full = str(completion or "")
-    for bad in verifier.get("forbidden_substrings") or []:
+    forbidden = verifier.get("forbidden_substrings") or []
+    for bad in forbidden:
         if bad and bad in full:
             return 0.0
 
@@ -979,6 +1209,24 @@ def _verify_visible_values(completion: str, verifier: Dict[str, Any]) -> float:
 
     req_vals = [str(v) for v in (verifier.get("required_values") or []) if str(v).strip()]
     if not req_vals:
+        if (
+            str(verifier.get("type") or "").strip() == "no_tool_call"
+            and bool(verifier.get("universal_schema"))
+            and isinstance(forbidden, list)
+            and "<tool_call>" in forbidden
+        ):
+            if (
+                full.count("<think>") != full.count("</think>")
+                or ("<think>" in full and full.rfind("<think>") > full.rfind("</think>"))
+            ):
+                return 0.0
+            if "<tool_call>" in full or "</tool_call>" in full:
+                return 0.0
+            vis_s = visible.strip()
+            if len(vis_s) < 8:
+                return 0.0
+            if contains_refusal_cliche(vis_s) or contains_identity_contamination(vis_s):
+                return 0.0
         return 1.0
 
     vis_lower = visible.lower()
@@ -991,6 +1239,293 @@ def _verify_visible_values(completion: str, verifier: Dict[str, Any]) -> float:
     return float(hits) / float(len(req_vals))
 
 
+IFEVAL_SUPPORTED_FUNCS: Tuple[str, ...] = (
+    "validate_lowercase",
+    "validate_uppercase",
+    "validate_forbidden_words",
+    "validate_word_constraint",
+    "verify_paragraph_count",
+    "validate_paragraphs",
+    "validate_end",
+    "validate_json_format",
+    "validate_no_commas",
+    "verify_keyword_frequency",
+    "validate_quotation",
+    "validate_highlighted_sections",
+    "validate_repeat_prompt",
+    "verify_letter_frequency",
+    "validate_frequency_capital_words",
+    "verify_sentence_constraint",
+    "validate_sections",
+    "validate_choice",
+    "validate_title",
+    "validate_placeholders",
+    "verify_bullet_points",
+    "validate_two_responses",
+    "verify_postscript",
+    "verify_keywords",
+)
+_IFEVAL_SUPPORTED_SET = frozenset(IFEVAL_SUPPORTED_FUNCS)
+_IFEVAL_ABBREV_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e)\.", re.IGNORECASE)
+_IFEVAL_DECIMAL_RE = re.compile(r"(?<=\d)\.(?=\d)")
+
+
+def _ifeval_word_pattern(term: str) -> str:
+    esc = re.escape(term)
+    left = r"\b" if term and (term[0].isalnum() or term[0] == "_") else ""
+    right = r"\b" if term and (term[-1].isalnum() or term[-1] == "_") else ""
+    return f"{left}{esc}{right}"
+
+
+def _ifeval_match_quantifier(count: int, target: int, quantifier: Optional[str]) -> bool:
+    q = str(quantifier or "at least").strip().lower()
+    if q in ("at least", "at_least", ">="):
+        return count >= target
+    if q in ("at most", "at_most", "<="):
+        return count <= target
+    if q in ("less than", "less_than", "<"):
+        return count < target
+    if q in ("around", "approximately", "about"):
+        tol = max(1, int(round(0.1 * max(target, 0))))
+        return abs(count - target) <= tol
+    if q in ("exact", "exactly", "=="):
+        return count == target
+    return count >= target
+
+
+def _ifeval_count_sentences(text: str) -> int:
+    s = _IFEVAL_ABBREV_RE.sub(lambda m: m.group(0).replace(".", "<DOT>"), text)
+    s = _IFEVAL_DECIMAL_RE.sub("<DOT>", s)
+    parts = [p.strip() for p in re.split(r"(?:[.!?]+(?:\s+|$)|[。！？]+)", s) if p.strip()]
+    return sum(1 for p in parts if re.search(r"[\w\u4e00-\u9fff]", p))
+
+
+def _verify_ifeval_constraints(completion: str, verifier: Dict[str, Any]) -> float:
+    full = str(completion or "")
+    if (
+        full.count("<think>") != full.count("</think>")
+        or ("<think>" in full and full.rfind("<think>") > full.rfind("</think>"))
+    ):
+        return 0.0
+    visible = strip_think_tags(full)
+    if not visible or not visible.strip():
+        return 0.0
+
+    params: Dict[str, Any] = {}
+    if isinstance(verifier.get("kwargs"), dict):
+        params.update(verifier["kwargs"])
+    params.update(verifier)
+
+    func_name = str(params.get("func_name") or "").strip()
+    if func_name not in _IFEVAL_SUPPORTED_SET:
+        return 0.0
+
+    vis = visible.strip()
+
+    try:
+        if func_name == "validate_lowercase":
+            return 1.0 if (any(ch.isalpha() for ch in vis) and not any(ch.isupper() for ch in vis)) else 0.0
+
+        if func_name == "validate_uppercase":
+            return 1.0 if (any(ch.isalpha() for ch in vis) and not any(ch.islower() for ch in vis)) else 0.0
+
+        if func_name == "validate_forbidden_words":
+            fw = params.get("forbidden_words")
+            if isinstance(fw, str):
+                fw = [x.strip() for x in fw.split(",") if x.strip()]
+            if not isinstance(fw, list) or not fw:
+                return 0.0
+            for w in fw:
+                ws = str(w).strip()
+                if ws and re.search(_ifeval_word_pattern(ws), vis, re.IGNORECASE):
+                    return 0.0
+            return 1.0
+
+        if func_name == "validate_word_constraint":
+            n = int(params["N"])
+            q = params.get("quantifier") or "at least"
+            word_count = len(re.findall(r"\w+", vis))
+            return 1.0 if _ifeval_match_quantifier(word_count, n, q) else 0.0
+
+        if func_name == "verify_paragraph_count":
+            n = int(params["N"])
+            raw_parts = [p.strip() for p in re.split(r"\s*\*\s*\*\s*\*\s*", vis)]
+            return 1.0 if (len(raw_parts) == n and all(bool(p) for p in raw_parts)) else 0.0
+
+        if func_name == "validate_paragraphs":
+            n = int(params["N"])
+            idx = int(params["i"])
+            first_word = str(params.get("first_word") or "").strip()
+            if not first_word or n <= 0 or idx < 1 or idx > n:
+                return 0.0
+            paragraphs = [p.strip() for p in re.split(r"\n\s*\n", vis.replace("\r\n", "\n")) if p.strip()]
+            if len(paragraphs) != n:
+                return 0.0
+            tokens = paragraphs[idx - 1].lstrip().split()
+            if not tokens:
+                return 0.0
+            punct = ".,!?;:\"'`()[]{}*"
+            got_first = tokens[0].strip(punct).lower()
+            exp_first = first_word.strip(punct).lower()
+            return 1.0 if (got_first == exp_first and bool(exp_first)) else 0.0
+
+        if func_name == "validate_end":
+            end_phrase = str(params.get("end_phrase") or "").strip()
+            if not end_phrase:
+                return 0.0
+            cand = vis
+            if not end_phrase.endswith('"') and cand.endswith('"'):
+                cand = cand[:-1].rstrip()
+            return 1.0 if cand.lower().endswith(end_phrase.lower()) else 0.0
+
+        if func_name == "validate_json_format":
+            cand = vis
+            if cand.startswith("```"):
+                cand = re.sub(r"^```(?:json)?\s*", "", cand, flags=re.IGNORECASE)
+                cand = re.sub(r"\s*```$", "", cand).strip()
+            parsed = json.loads(cand)
+            return 1.0 if isinstance(parsed, (dict, list)) else 0.0
+
+        if func_name == "validate_no_commas":
+            return 1.0 if ("," not in vis) else 0.0
+
+        if func_name == "verify_keyword_frequency":
+            word = str(params.get("word") or "").strip()
+            n = int(params["N"])
+            if not word:
+                return 0.0
+            cnt = len(re.findall(_ifeval_word_pattern(word), vis, re.IGNORECASE))
+            q = params.get("quantifier")
+            if q:
+                return 1.0 if _ifeval_match_quantifier(cnt, n, q) else 0.0
+            return 1.0 if cnt == n else 0.0
+
+        if func_name == "validate_quotation":
+            return 1.0 if (len(vis) >= 2 and vis.startswith('"') and vis.endswith('"')) else 0.0
+
+        if func_name == "validate_highlighted_sections":
+            n = int(params["N"])
+            matches = re.findall(r"\*\*([^\n*]+)\*\*|\*([^\n*]+)\*", vis)
+            cnt = sum(1 for a, b in matches if (a or b).strip())
+            return 1.0 if cnt >= n else 0.0
+
+        if func_name == "validate_repeat_prompt":
+            orig = str(params.get("original_prompt") or "").strip()
+            if not orig:
+                return 0.0
+            vis_low = vis.lower()
+            orig_low = orig.lower()
+            starts = vis_low.startswith(orig_low) or _WS_RE.sub(" ", vis_low).startswith(_WS_RE.sub(" ", orig_low))
+            return 1.0 if (starts and len(_WS_RE.sub(" ", vis)) > len(_WS_RE.sub(" ", orig))) else 0.0
+
+        if func_name == "verify_letter_frequency":
+            letter = str(params.get("letter") or "").strip().lower()
+            n = int(params["N"])
+            if len(letter) != 1:
+                return 0.0
+            cnt = vis.lower().count(letter)
+            q = params.get("quantifier")
+            if q:
+                return 1.0 if _ifeval_match_quantifier(cnt, n, q) else 0.0
+            return 1.0 if cnt == n else 0.0
+
+        if func_name == "validate_frequency_capital_words":
+            n = int(params["N"])
+            q = params.get("quantifier") or "at least"
+            cap_words = [w for w in re.findall(r"\w+", vis) if w.isupper() and any(ch.isalpha() for ch in w)]
+            return 1.0 if _ifeval_match_quantifier(len(cap_words), n, q) else 0.0
+
+        if func_name == "verify_sentence_constraint":
+            n = int(params["N"])
+            q = params.get("quantifier") or "at least"
+            scount = _ifeval_count_sentences(vis)
+            return 1.0 if _ifeval_match_quantifier(scount, n, q) else 0.0
+
+        if func_name == "validate_sections":
+            n = int(params["N"])
+            splitter = str(params.get("section_splitter") or "").strip()
+            if not splitter:
+                return 0.0
+            matches = re.findall(rf"(?m)(?:^|\s){re.escape(splitter)}\s*[A-Za-z0-9]+", vis)
+            return 1.0 if len(matches) == n else 0.0
+
+        if func_name == "validate_choice":
+            raw_opts = params.get("options")
+            if isinstance(raw_opts, list):
+                opts = [str(o).strip() for o in raw_opts if str(o).strip()]
+            else:
+                opt_str = str(raw_opts or "").strip()
+                if "/" in opt_str:
+                    opts = [o.strip() for o in opt_str.split("/") if o.strip()]
+                elif "," in opt_str:
+                    opts = [o.strip() for o in opt_str.split(",") if o.strip()]
+                elif " or " in opt_str:
+                    opts = [o.strip() for o in opt_str.split(" or ") if o.strip()]
+                else:
+                    opts = [opt_str] if opt_str else []
+            if not opts:
+                return 0.0
+            vis_low = vis.lower()
+            if vis_low in [o.lower() for o in opts]:
+                return 1.0
+            matched = 0
+            for opt in opts:
+                ol = opt.lower()
+                pat = _ifeval_word_pattern(ol)
+                if re.search(pat, vis_low):
+                    matched += 1
+            return 1.0 if matched == 1 else 0.0
+
+        if func_name == "validate_title":
+            for inner in re.findall(r"<<([^<>\n]+)>>", vis):
+                if inner.strip():
+                    return 1.0
+            return 0.0
+
+        if func_name == "validate_placeholders":
+            n = int(params["N"])
+            matches = [m for m in re.findall(r"\[([^\[\]\n]+)\]", vis) if m.strip()]
+            return 1.0 if len(matches) >= n else 0.0
+
+        if func_name == "verify_bullet_points":
+            n = int(params["N"])
+            bullets = re.findall(r"(?m)^[ \t]*(?:\*(?!\*)|-)[ \t]+\S", vis)
+            return 1.0 if len(bullets) == n else 0.0
+
+        if func_name == "validate_two_responses":
+            parts = [p.strip() for p in vis.split("******")]
+            return 1.0 if (len(parts) == 2 and bool(parts[0]) and bool(parts[1]) and parts[0].lower() != parts[1].lower()) else 0.0
+
+        if func_name == "verify_postscript":
+            marker = str(params.get("postscript_marker") or "").strip()
+            if not marker:
+                return 0.0
+            candidates = [marker]
+            if marker.lower() == "ps:":
+                candidates.extend(["P.S.:", "P.S."])
+            for cand_m in candidates:
+                m = re.search(rf"(?is)(?:^|\n|\s){re.escape(cand_m)}\s*\S+", vis)
+                if m and vis[: m.start()].strip():
+                    return 1.0
+            return 0.0
+
+        if func_name == "verify_keywords":
+            kw_list = params.get("keyword_list")
+            if isinstance(kw_list, str):
+                kw_list = [k.strip() for k in kw_list.split(",") if k.strip()]
+            if not isinstance(kw_list, list):
+                return 0.0
+            kws = [str(k).strip() for k in kw_list if str(k).strip()]
+            if not kws:
+                return 0.0
+            vis_low = vis.lower()
+            return 1.0 if all(k.lower() in vis_low for k in kws) else 0.0
+    except Exception:
+        return 0.0
+
+    return 0.0
+
+
 def verify_rlvr_completion(
     completion: str,
     verifier: Dict[str, Any],
@@ -1000,8 +1535,9 @@ def verify_rlvr_completion(
 ) -> Tuple[float, float, float]:
     """
     Compute deterministic verifiable RLVR reward `(total_reward, task_reward, format_reward)`
-    across math, executable Python unit tests, built-in 3-tool calling tasks, and optional
-    effort-aware length shaping (`verifier["reasoning_effort"]`).
+    across math, executable Python unit tests / stdio cases, built-in & universal schema
+    tool calling tasks, IFEval instruction constraints, and optional effort-aware length
+    shaping (`verifier["reasoning_effort"]`).
     """
     vtype = str((verifier or {}).get("type") or "").strip()
     if vtype == "math_exact":
@@ -1012,6 +1548,8 @@ def verify_rlvr_completion(
         task_r = _verify_tool_call(completion, verifier)
     elif vtype in ("tool_response_faithful", "no_tool_call"):
         task_r = _verify_visible_values(completion, verifier)
+    elif vtype == "ifeval_constraints":
+        task_r = _verify_ifeval_constraints(completion, verifier)
     else:
         task_r = 0.0
 

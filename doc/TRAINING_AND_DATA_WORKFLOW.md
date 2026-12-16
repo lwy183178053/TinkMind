@@ -14,7 +14,7 @@
   - `tokenizers/bpe_49k/`：`49,152` BPE 词表（`0..7` 核心特殊词 + `49088..49151` 64 预留原子槽位）
 - **HuggingFace 预编译训练缓存**：[`applewen/tinkmind-datasets`](https://huggingface.co/datasets/applewen/tinkmind-datasets)
   - `compiled/bpe_49k/pretrain/bucket_000 .. bucket_008/` 与 `bucket_64k_000 .. bucket_64k_001/`：Stage 1A / 1B / 1C `runs_u32` 分桶
-  - `compiled/bpe_49k/posttrain/`：预分词后训练缓存（`sft_{train,val}.jsonl` `16K`、`grpo_{train,val}.jsonl` RLVR、`dpo_{train,val}.jsonl` `4K`、`manifest.json`）
+  - `compiled/bpe_49k/posttrain/`：预分词后训练缓存（`sft_{train,val}.jsonl` `16K`、`grpo_{train,val}.jsonl` RLVR、`dpo_{train,val}.jsonl` `6144`、`manifest.json`）
   - `tokenizers/bpe_49k/` 与根级 `manifest.json`（完整索引见 [`doc/DATA_LAYOUT.md`](DATA_LAYOUT.md)）
 - **HuggingFace 模型权重仓**：[`applewen/tinkmind-ckpts`](https://huggingface.co/applewen/tinkmind-ckpts)
   - 存放 `TinkMind-1.3B` Stage 1A / 1B / 1C / Stage 2 / Stage 3 / Stage 4 全量权重与训练日志。
@@ -113,12 +113,12 @@ $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py launch `
 
 ## 3. 统一后训练数据准备、审计、HF 同步与 Stage 2/3/4 全量训练
 
-使用 `configs/tinkmind_1.3b_posttrain.yaml`（`rope_theta: 2000000.0`, `sft_max_seq_len: 16384`, `dpo_max_seq_len: 4096`, `use_flash_causal_only: false`）执行全参后训练三阶段：
+使用 `configs/tinkmind_1.3b_posttrain.yaml`（`rope_theta: 2000000.0`, `sft_max_seq_len: 16384`, `dpo_max_seq_len: 6144`, `use_flash_causal_only: false`, `sft_total_steps: 12000`, `grpo_total_steps: 800`, `grpo_max_new_tokens: 1536`, `dpo_total_steps: 1500`）执行全参后训练三阶段：
 
 ```powershell
-# 1. 本地 CPU 组装统一 49,152 词表后训练包（16K SFT + GRPO RLVR + 4K DPO，零模板 <think> 污染）
+# 1. 本地 CPU 组装统一 49,152 词表后训练包（16K SFT + GRPO RLVR + 6144 DPO，零模板 <think> 污染）
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/prepare_posttrain.py `
-  --out-dir data/posttrain --tokenizer-dir data/tokenizer --sft-max-seq-len 16384 --dpo-max-seq-len 4096
+  --out-dir data/posttrain --tokenizer-dir data/tokenizer --sft-max-seq-len 16384 --dpo-max-seq-len 6144
 
 # 2. 严格离线审计（bad_align == 0、词表 49152、零禁词模板）
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/audit_datasets.py --strict

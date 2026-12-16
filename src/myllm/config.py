@@ -60,6 +60,7 @@ class ModelConfig:
     use_mtp: bool = False
     grad_checkpoint: bool = True
     coda_grad_checkpoint: bool = False
+    grad_checkpoint_mode: str = "full"  # "full" | "ffn_only" (keep FlashAttention uncheckpointed) | "hybrid"
     use_chunked_ce: bool = True
     ce_chunk_size: int = 2048
     use_flash_causal_only: bool = False

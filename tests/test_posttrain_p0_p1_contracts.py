@@ -531,3 +531,84 @@ def test_gate2_regression_contracts(tmp_path: Path) -> None:
         node_res = tool_code_sandbox(code)
         assert "RangeError" in str(node_res.get("error", ""))
 
+
+def test_m3_audit_grpo_verifier_extensions_and_open_tool_source_tags() -> None:
+    # 1. stdio_cases validation in python_unittest
+    assert ad._validate_grpo_verifier(
+        {
+            "type": "python_unittest",
+            "test_code": "",
+            "stdio_cases": [{"input": "2 3\n", "output": "5\n"}],
+        }
+    ) is None
+    assert ad._validate_grpo_verifier(
+        {"type": "python_unittest", "test_code": "", "stdio_cases": []}
+    ) is not None
+    assert ad._validate_grpo_verifier(
+        {"type": "python_unittest", "test_code": "", "stdio_cases": [{"input": "1"}]}
+    ) is not None
+
+    # 2. ifeval_constraints validation
+    assert ad._validate_grpo_verifier(
+        {"type": "ifeval_constraints", "func_name": "validate_lowercase"}
+    ) is None
+    assert ad._validate_grpo_verifier(
+        {"type": "ifeval_constraints", "func_name": "verify_bullet_points", "N": 3}
+    ) is None
+    assert ad._validate_grpo_verifier(
+        {"type": "ifeval_constraints", "func_name": "unknown_ifeval_fn"}
+    ) is not None
+
+    # 3. universal_schema / allowed_tools / required_arg_keys in tool_call & no_tool_call
+    assert ad._validate_grpo_verifier(
+        {
+            "type": "tool_call",
+            "universal_schema": True,
+            "allowed_tools": ["mcp_github_get_issue", "mcp_slack_post"],
+            "expected_tool": "mcp_github_get_issue",
+            "required_arg_keys": ["owner", "repo"],
+        }
+    ) is None
+    assert ad._validate_grpo_verifier(
+        {
+            "type": "tool_call",
+            "universal_schema": True,
+            "allowed_tools": ["mcp_github_get_issue"],
+            "expected_tool": "other_tool",
+        }
+    ) is not None
+    # Non-universal built-in 3-tool contract still strictly rejects calculator
+    assert ad._validate_grpo_verifier(
+        {"type": "tool_call", "expected_tool": "calculator"}
+    ) is not None
+
+    assert ad._validate_grpo_verifier(
+        {
+            "type": "no_tool_call",
+            "universal_schema": True,
+            "required_values": [],
+            "forbidden_substrings": ["<tool_call>", "</tool_call>"],
+        }
+    ) is None
+    assert ad._validate_grpo_verifier(
+        {
+            "type": "no_tool_call",
+            "universal_schema": False,
+            "required_values": [],
+            "forbidden_substrings": ["<tool_call>"],
+        }
+    ) is not None
+
+    # 4. _OPEN_TOOL_SOURCE_TAGS covers all 8 open tool-calling sources
+    assert {
+        "hf_smoltalk_apigen",
+        "hf_toolace",
+        "hf_xlam_irrelevance",
+        "hf_nemotron_tool_calling",
+        "hf_toucan_mcp",
+        "hf_nemotron_interactive_agent",
+        "hf_hermes_reasoning_tool",
+        "hf_smoltalk2_toolcalling",
+    }.issubset(pp._OPEN_TOOL_SOURCE_TAGS)
+
+

@@ -112,8 +112,9 @@ def test_config_roundtrip_and_tinkmind_1_3b_defaults(tmp_path: Path) -> None:
     assert cloud_cfg.model.rope_theta == pytest.approx(2000000.0)
     assert cloud_cfg.model.grad_checkpoint is True
     assert cloud_cfg.model.coda_grad_checkpoint is True
+    assert cloud_cfg.model.grad_checkpoint_mode == "hybrid"
     assert cloud_cfg.train.use_bf16_weights is True
-    assert cloud_cfg.train.pretrain_total_steps == 83920
+    assert cloud_cfg.train.pretrain_total_steps == 73200
     assert cloud_cfg.train.pretrain_engram_lr_mult == pytest.approx(4.0)
 
 

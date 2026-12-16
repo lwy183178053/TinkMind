@@ -835,3 +835,505 @@ def test_cuda_bf16_generate_group_greedy_parity_and_grpo_step(tmp_path: Path) ->
         torch.cuda.empty_cache()
 
 
+def test_rlvr_stdio_ifeval_and_universal_tool_verifiers() -> None:
+    # 1. Single-subprocess stdio_cases in python_unittest
+    stdio_ver = {
+        "type": "python_unittest",
+        "test_code": "",
+        "stdio_cases": [
+            {"input": "2 3\n", "output": "5\n"},
+            {"input": "10 -4\n", "output": "6\n"},
+        ],
+    }
+    stdio_ok = (
+        "<think>\nRead two integers from stdin and print their sum.\n</think>\n"
+        "```python\na, b = map(int, input().split())\nprint(a + b)\n```"
+    )
+    stdio_bad = (
+        "<think>\nMultiply instead of adding.\n</think>\n"
+        "```python\na, b = map(int, input().split())\nprint(a * b)\n```"
+    )
+    stdio_no_think = "```python\na, b = map(int, input().split())\nprint(a + b)\n```"
+    _, t_ok, f_ok = verify_rlvr_completion(stdio_ok, stdio_ver)
+    assert t_ok == 1.0 and f_ok == 1.0
+    _, t_bad, _ = verify_rlvr_completion(stdio_bad, stdio_ver)
+    assert t_bad == 0.0
+    _, t_nt, f_nt = verify_rlvr_completion(stdio_no_think, stdio_ver)
+    assert t_nt == 1.0 and f_nt == 0.0
+
+    # 2. ifeval_constraints (positive, negative, and <think>-isolation)
+    no_comma_ver = {"type": "ifeval_constraints", "func_name": "validate_no_commas"}
+    # Commas inside <think> MUST NOT fail visible-only IFEval checks!
+    _, if_iso_task, if_iso_fmt = verify_rlvr_completion(
+        "<think>\nWait, check commas, inside think, carefully.\n</think>\nA clean response without punctuation marks.",
+        no_comma_ver,
+    )
+    assert if_iso_task == 1.0 and if_iso_fmt == 1.0
+    _, if_comma_fail, _ = verify_rlvr_completion(
+        "<think>\nThink carefully here.\n</think>\nHello, world.",
+        no_comma_ver,
+    )
+    assert if_comma_fail == 0.0
+
+    forbid_ver = {"type": "ifeval_constraints", "func_name": "validate_forbidden_words", "forbidden_words": ["spoiler"]}
+    assert verify_rlvr_completion(
+        "<think>\nAvoid mentioning the word spoiler in my visible answer.\n</think>\nThe movie features an unexpected ending.",
+        forbid_ver,
+    )[1] == 1.0
+    assert verify_rlvr_completion(
+        "<think>\nCheck constraint.\n</think>\nHere is a spoiler for the movie.",
+        forbid_ver,
+    )[1] == 0.0
+
+    bullets_ver = {"type": "ifeval_constraints", "func_name": "verify_bullet_points", "N": 2}
+    assert verify_rlvr_completion(
+        "<think>\nFormat exactly two bullet points.\n</think>\n* First concise point\n* Second concise point",
+        bullets_ver,
+    )[1] == 1.0
+    assert verify_rlvr_completion(
+        "<think>\nOnly one bullet point.\n</think>\n* Single point",
+        bullets_ver,
+    )[1] == 0.0
+
+    # 3. universal_schema tool_call & no_tool_call + built-in calculator still rejected
+    uni_ver = {
+        "type": "tool_call",
+        "universal_schema": True,
+        "allowed_tools": ["mcp_github_get_issue", "mcp_slack_post"],
+        "expected_tool": "mcp_github_get_issue",
+        "expected_tools": ["mcp_github_get_issue"],
+        "required_arg_keys": ["owner", "repo"],
+    }
+    uni_ok = (
+        "<think>\nFetch the GitHub issue details using mcp_github_get_issue.\n</think>\n"
+        '<tool_call>\n{"name":"mcp_github_get_issue","arguments":{"owner":"tinkmind","repo":"myllm","issue_number":7}}\n</tool_call>'
+    )
+    uni_missing_key = (
+        "<think>\nCall without repo argument.\n</think>\n"
+        '<tool_call>\n{"name":"mcp_github_get_issue","arguments":{"owner":"tinkmind"}}\n</tool_call>'
+    )
+    uni_disallowed = (
+        "<think>\nCall disallowed tool.\n</think>\n"
+        '<tool_call>\n{"name":"delete_repo","arguments":{"owner":"tinkmind","repo":"myllm"}}\n</tool_call>'
+    )
+    assert verify_rlvr_completion(uni_ok, uni_ver)[1] == 1.0
+    assert verify_rlvr_completion(uni_missing_key, uni_ver)[1] == 0.0
+    assert verify_rlvr_completion(uni_disallowed, uni_ver)[1] == 0.0
+
+    # Parallel universal tool calls
+    uni_par_ver = {
+        "type": "tool_call",
+        "universal_schema": True,
+        "allowed_tools": ["get_weather", "get_news"],
+        "expected_tool": "get_weather",
+        "expected_tools": ["get_weather", "get_news"],
+        "required_arg_keys": ["city", "topic"],
+    }
+    uni_par_ok = (
+        "<think>\nFetch weather and news in parallel.\n</think>\n"
+        '<tool_call>\n{"name":"get_weather","arguments":{"city":"Shanghai"}}\n</tool_call>\n'
+        '<tool_call>\n{"name":"get_news","arguments":{"topic":"AI"}}\n</tool_call>'
+    )
+    assert verify_rlvr_completion(uni_par_ok, uni_par_ver)[1] == 1.0
+
+    # Universal no_tool_call
+    uni_notool_ver = {
+        "type": "no_tool_call",
+        "universal_schema": True,
+        "required_values": [],
+        "forbidden_substrings": ["<tool_call>", "</tool_call>"],
+    }
+    assert verify_rlvr_completion(
+        "<think>\nThe available tools do not apply; answer clearly without calling tools.\n</think>\nThe available tools cannot answer wind CO2 emissions directly.",
+        uni_notool_ver,
+    )[1] == 1.0
+    assert verify_rlvr_completion(
+        '<think>\nForce a bad tool call.\n</think>\n<tool_call>\n{"name":"get_recipe","arguments":{}}\n</tool_call>',
+        uni_notool_ver,
+    )[1] == 0.0
+    assert verify_rlvr_completion(
+        "<think>\nUse a refusal cliche.\n</think>\n抱歉，作为一个AI助手，我无法为您回答这个问题。",
+        uni_notool_ver,
+    )[1] == 0.0
+
+    # Built-in 3-tool contract still strictly rejects calculator in audit_datasets & wrong-tool RLVR
+    import sys as _sys
+
+    _scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+    if str(_scripts_dir) not in _sys.path:
+        _sys.path.insert(0, str(_scripts_dir))
+    import audit_datasets as _ad  # noqa: E402
+
+    assert _ad._validate_grpo_verifier({"type": "tool_call", "expected_tool": "calculator"}) is not None
+    assert verify_rlvr_completion(
+        '<think>\nTry legacy calculator tool.\n</think>\n<tool_call>\n{"name":"calculator","arguments":{"expression":"6*7"}}\n</tool_call>',
+        {"type": "tool_call", "expected_tool": "code_sandbox", "expected_result": 42},
+    )[1] == 0.0
+
+
+def test_end_to_end_prepare_posttrain_new_m1_m2_sources_and_strict_audit(tmp_path: Path) -> None:
+    import sys
+
+    scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import audit_datasets as ad  # noqa: E402
+    import prepare_posttrain as pp  # noqa: E402
+
+    tok_dir = tmp_path / "tok"
+    train_bilingual_tokenizer(
+        [
+            "Hello TinkMind! Solve math, STEM, Python code, IFEval constraints, and MCP tool calls.\n"
+            "<think>step by step reasoning carefully verify</think>\n"
+            "<tool_call>{\"name\":\"mcp_lookup\",\"arguments\":{\"query\":\"test\"}}</tool_call>\n"
+            "<tool_response>{\"result\":\"ok\"}</tool_response>\n"
+            "<|tool_list_start|>[{\"name\":\"mcp_lookup\"}]<|tool_list_end|>\n"
+            "你好世界，请一步步推理计算并验证答案，保持格式清晰准确。\n"
+        ]
+        * 12,
+        save_dir=tok_dir,
+        vocab_size=1024,
+        min_frequency=1,
+        include_reserved_specials=True,
+    )
+
+    sample_tool = [{"type": "function", "function": {"name": "mcp_lookup", "description": "Lookup info", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}}]
+    offline_sft: Dict[str, List[Dict[str, Any]]] = {
+        "openthoughts3": [
+            {
+                "conversations": [
+                    {"from": "human", "value": "Compute 12 * 13 carefully."},
+                    {"from": "gpt", "value": "<think>\nMultiply 12 * 10 = 120 and 12 * 3 = 36, sum = 156.\n</think>\nThe product is 156."},
+                ]
+            }
+        ],
+        "nemotron_math_cot": [
+            {
+                "reasoning": "on",
+                "messages": [
+                    {"role": "user", "content": "What is 15^2?"},
+                    {"role": "assistant", "content": "<think>\nCompute 15 * 15 = 225 step by step.\n</think>\n15^2 = 225."},
+                ],
+            }
+        ],
+        "nemotron_code_cot": [
+            {
+                "reasoning": "on",
+                "messages": [
+                    {"role": "user", "content": "Write Python `double(x)`."},
+                    {"role": "assistant", "content": "<think>\nReturn 2 * x in a clean Python function.\n</think>\n```python\ndef double(x):\n    return 2 * x\n```"},
+                ],
+            }
+        ],
+        "nemotron_stem_cot": [
+            {
+                "reasoning": "on",
+                "messages": [
+                    {"role": "user", "content": "What is Newton's second law?"},
+                    {"role": "assistant", "content": "<think>\nRecall classical mechanics relation F = m * a.\n</think>\nForce equals mass times acceleration (F = ma)."},
+                ],
+            }
+        ],
+        "nemotron_tool_calling": [
+            {
+                "metadata": json.dumps({"tools": sample_tool}),
+                "messages": [
+                    {"role": "user", "content": "Look up Orion nebula distance."},
+                    {
+                        "role": "assistant",
+                        "content": "<think>\nCall mcp_lookup for Orion nebula distance.\n</think>",
+                        "tool_calls": [{"type": "function", "function": {"name": "mcp_lookup", "arguments": {"query": "Orion nebula distance"}}}],
+                    },
+                    {"role": "tool", "content": '{"distance_ly": 1344}'},
+                    {"role": "assistant", "content": "<think>\nSynthesize the retrieved distance 1,344 light-years.\n</think>\nThe Orion Nebula is about 1,344 light-years away."},
+                ],
+            }
+        ],
+        "toucan_mcp": [
+            {
+                "subset_name": "multi-turn",
+                "tools": json.dumps(sample_tool),
+                "messages": json.dumps([
+                    {"role": "user", "content": "Find Mars orbital period."},
+                    {"role": "tool_call", "content": "{'name': 'mcp_lookup', 'arguments': '{\"query\": \"Mars orbital period\"}' }"},
+                    {"role": "tool_response", "content": '{"days": 687}'},
+                    {"role": "assistant", "content": "Mars takes 687 Earth days to orbit the Sun."},
+                ]),
+            }
+        ],
+        "nemotron_interactive_agent": [
+            {
+                "tools": sample_tool,
+                "messages": [
+                    {"role": "system", "content": "<policy>Always verify query string before lookup.</policy>"},
+                    {"role": "user", "content": "Look up Hubble constant."},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "reasoning_content": "",
+                        "tool_calls": [{"type": "function", "function": {"name": "mcp_lookup", "arguments": {"query": "Hubble constant"}}}],
+                    },
+                    {"role": "tool", "content": '{"value": "67.4 km/s/Mpc"}'},
+                    {"role": "assistant", "content": "The Hubble constant is around 67.4 km/s/Mpc."},
+                ],
+            }
+        ],
+        "hermes_reasoning_tool": [
+            {
+                "conversations": [
+                    {"from": "system", "value": f"Follow schema.\n<tools>{json.dumps(sample_tool)}</tools>"},
+                    {"from": "human", "value": "Check Saturn rings composition."},
+                    {"from": "gpt", "value": '<think>\nUse mcp_lookup to query Saturn rings.\n</think>\n<tool_call>{"name":"mcp_lookup","arguments":{"query":"Saturn rings composition"}}</tool_call>'},
+                    {"from": "tool", "value": '{"composition": "water ice"}'},
+                    {"from": "gpt", "value": "<think>\nConfirm result from tool response.\n</think>\nSaturn's rings consist mostly of water ice."},
+                ]
+            }
+        ],
+        "smoltalk2_toolcalling": [
+            {
+                "chat_template_kwargs": {"xml_tools": [json.dumps(sample_tool[0])]},
+                "messages": [
+                    {"role": "user", "content": "Look up Jupiter mass."},
+                    {"role": "assistant", "content": "<think>\nQuery mcp_lookup for Jupiter mass.\n</think>\n<tool_call>{'name': 'mcp_lookup', 'arguments': {'query': 'Jupiter mass'}}</tool_call>"},
+                    {"role": "user", "content": "Observation: 1.898e27 kg"},
+                    {"role": "assistant", "content": "<think>\nReport the observed mass accurately.\n</think>\nJupiter's mass is approximately 1.898e27 kg."},
+                ],
+            }
+        ],
+        "smoltalk2_multiturn_if": [
+            {
+                "messages": [
+                    {"role": "user", "content": "Explain binary search briefly."},
+                    {"role": "assistant", "content": "<think>\nGive a concise explanation first.\n</think>\nBinary search halves a sorted array each step."},
+                    {"role": "user", "content": "Now state its time complexity in one sentence."},
+                    {"role": "assistant", "content": "<think>\nState O(log n) clearly in one sentence.\n</think>\nIts worst-case time complexity is O(log n)."},
+                ]
+            }
+        ],
+        "smoltalk2_systemchats_think": [
+            {
+                "chat_template_kwargs": {"custom_instructions": "Answer concisely as a physics tutor."},
+                "messages": [
+                    {"role": "user", "content": "What is kinetic energy?"},
+                    {"role": "assistant", "content": "<think>\nRecall KE = 0.5 * m * v^2.\n</think>\nKinetic energy is half mass times velocity squared."},
+                ],
+            }
+        ],
+        "smoltalk2_longalign_think": [
+            {
+                "messages": [
+                    {"role": "user", "content": "Summarize the key steps of merge sort."},
+                    {"role": "assistant", "content": "<think>\nDivide array, sort halves recursively, merge sorted halves.\n</think>\nMerge sort recursively divides the input and merges sorted subarrays."},
+                ]
+            }
+        ],
+        "smoltalk2_magpie_ultra": [
+            {
+                "messages": [
+                    {"role": "user", "content": "What is the boiling point of ethanol?"},
+                    {"role": "assistant", "content": "Ethanol boils at approximately 78.37 degrees Celsius at 1 atm."},
+                ]
+            }
+        ],
+        "tulu3_sft": [
+            *[
+                {
+                    "messages": [
+                        {"role": "user", "content": f"Tulu3 general question #{i}: name properties of prime numbers."},
+                        {"role": "assistant", "content": f"Prime numbers (#{i}) are greater than 1 and have only two positive divisors: 1 and themselves."},
+                    ]
+                }
+                for i in range(10)
+            ],
+            *[
+                m_row
+                for m_row in (
+                    {
+                        "messages": [
+                            {"role": "user", "content": f"Tulu3 val probe #{j}: explain what an integer is."},
+                            {"role": "assistant", "content": f"An integer (#{j}) is a whole number that can be positive, negative, or zero."},
+                        ]
+                    }
+                    for j in range(300)
+                )
+                if pp._is_val_by_hash(json.dumps(m_row["messages"], ensure_ascii=False, sort_keys=True), ratio=0.02)
+            ][:3],
+        ],
+    }
+
+    # Build enough RLVR & DPO rows so deterministic hash split populates both train and val cleanly
+    offline_rlvr: Dict[str, List[Dict[str, Any]]] = {
+        "math_bigmath": [
+            {"prompt": f"BigMath task #{i}: compute {i} + 10.", "solution": f"\\boxed{{{i + 10}}}", "llama8b_solve_rate": 0.55}
+            for i in range(6)
+        ],
+        "math_skywork_or1": [
+            {
+                "prompt": [{"role": "user", "content": f"Skywork math #{i}: compute {i} * 3."}],
+                "reward_model": {"ground_truth": json.dumps([str(i * 3)])},
+                "extra_info": {"model_difficulty": {"DeepSeek-R1-Distill-Qwen-1.5B": 5.0}},
+            }
+            for i in range(6)
+        ],
+        "code_skywork_or1": [
+            {
+                "prompt": [{"role": "user", "content": f"Skywork stdio #{i}: read integer x and print x + {i}."}],
+                "reward_model": {"ground_truth": json.dumps({"inputs": ["4\n", "10\n"], "outputs": [f"{4 + i}\n", f"{10 + i}\n"]})},
+                "extra_info": {"model_difficulty": {"DeepSeek-R1-Distill-Qwen-1.5B": 4.0}},
+            }
+            for i in range(6)
+        ],
+        "stem_webinstruct": [
+            {"question": f"STEM question #{i}: compute kinetic energy for m=2, v={i + 1}.", "answer": str((i + 1) ** 2), "answer_type": "Integer", "difficulty": "medium"}
+            for i in range(6)
+        ],
+        "if_rlvr": [
+            {
+                "dataset": "ifeval",
+                "messages": [{"role": "user", "content": f"IFEval #{i}: write a lowercase note about topic {i}."}],
+                "ground_truth": {"func_name": "validate_lowercase"},
+            }
+            for i in range(6)
+        ],
+        "open_tool_rlvr": [
+            {
+                "tools": sample_tool,
+                "messages": [
+                    {"role": "user", "content": f"Tool RLVR #{i}: look up fact {i}."},
+                    {"role": "assistant", "content": f"<think>\nCall mcp_lookup for fact {i}.\n</think>", "tool_calls": [{"type": "function", "function": {"name": "mcp_lookup", "arguments": {"query": f"fact {i}"}}}]},
+                ],
+            }
+            for i in range(4)
+        ] + [
+            {
+                "query": f"Irrelevance query #{i}: what is the capital of Mars?",
+                "tools": json.dumps([{"name": "mcp_lookup", "description": "Earth facts", "parameters": {"type": "object"}}]),
+                "answers": "[]",
+            }
+            for i in range(2)
+        ],
+    }
+
+    offline_dpo: Dict[str, List[Dict[str, Any]]] = {
+        "smoltalk2_think_pref": [
+            {
+                "chosen": [
+                    {"role": "user", "content": f"Think pref #{i}: explain gravity."},
+                    {"role": "assistant", "content": f"<think>\nExplain gravitational attraction cleanly (#{i}).\n</think>\nGravity attracts masses toward each other proportional to their mass."},
+                ],
+                "rejected": [
+                    {"role": "user", "content": f"Think pref #{i}: explain gravity."},
+                    {"role": "assistant", "content": "<think>\nShort guess.\n</think>\nGravity pushes things away."},
+                ],
+            }
+            for i in range(12)
+        ],
+        "dolci_think_dpo": [
+            {
+                "prompt": f"Dolci think #{i}: compute 8 * {i + 2}.",
+                "chosen": f"<think>\nMultiply 8 by {i + 2} carefully to obtain {8 * (i + 2)}.\n</think>\nThe exact product is {8 * (i + 2)}.",
+                "rejected": f"<think>\nGuess quickly.\n</think>\nMaybe {8 * (i + 2) + 1}.",
+            }
+            for i in range(12)
+        ],
+        "helpsteer3_pref": [
+            {
+                "domain": "stem",
+                "context": [{"role": "user", "content": f"HelpSteer3 #{i}: define entropy."}],
+                "response1": f"Entropy measures the number of accessible microstates in a thermodynamic system (#{i}).",
+                "response2": "Entropy is always zero.",
+                "overall_preference": -3,
+            }
+            for i in range(12)
+        ],
+        "tulu3_pref": [
+            {
+                "chosen": [
+                    {"role": "user", "content": f"Tulu3 pref #{i}: what is RAM?"},
+                    {"role": "assistant", "content": f"RAM is volatile random-access memory used for active programs (#{i})."},
+                ],
+                "rejected": [
+                    {"role": "user", "content": f"Tulu3 pref #{i}: what is RAM?"},
+                    {"role": "assistant", "content": "RAM is a type of monitor cable."},
+                ],
+            }
+            for i in range(12)
+        ],
+        "skywork_reward_pref": [
+            {
+                "chosen": [
+                    {"role": "user", "content": f"Skywork pref #{i}: what is HTTP?"},
+                    {"role": "assistant", "content": f"HTTP is the Hypertext Transfer Protocol used by web clients and servers (#{i})."},
+                ],
+                "rejected": [
+                    {"role": "user", "content": f"Skywork pref #{i}: what is HTTP?"},
+                    {"role": "assistant", "content": "HTTP is a CPU instruction."},
+                ],
+            }
+            for i in range(12)
+        ],
+    }
+
+    out_dir = tmp_path / "data" / "posttrain"
+    manifest = pp.build_posttrain_datasets(
+        tokenizer_dir=tok_dir,
+        out_dir=out_dir,
+        sft_max_seq_len=16384,
+        dpo_max_seq_len=6144,
+        grpo_max_prompt_len=2048,
+        synth_scale=0.0,
+        tool_rlvr_count=0,
+        include_open_hf=False,
+        identity_repeat=0,
+        offline_open_sft=offline_sft,
+        offline_open_dpo=offline_dpo,
+        offline_open_rlvr=offline_rlvr,
+        seed=42,
+    )
+
+    assert manifest["bad_align"] == 0
+    assert manifest["canned_think_verified_zero"] is True
+    assert manifest["sft_real_strong_cot_total"] > 0
+    assert set(manifest["grpo_domains_train"].keys()) == {"math", "stem", "code", "ifeval", "tool"}
+
+    all_sft_srcs = set(manifest["sft_sources_train"]) | set(manifest["sft_sources_val"])
+    for expected_sft in (
+        "hf_openthoughts3",
+        "hf_nemotron_math_cot",
+        "hf_nemotron_code_cot",
+        "hf_nemotron_stem_cot",
+        "hf_nemotron_tool_calling",
+        "hf_toucan_mcp",
+        "hf_nemotron_interactive_agent",
+        "hf_hermes_reasoning_tool",
+        "hf_smoltalk2_toolcalling",
+        "hf_smoltalk2_multiturn_if",
+        "hf_smoltalk2_systemchats_think",
+        "hf_smoltalk2_longalign_think",
+        "hf_smoltalk2_magpie_ultra",
+        "hf_tulu3_sft",
+    ):
+        assert expected_sft in all_sft_srcs, f"Missing SFT source {expected_sft} in {all_sft_srcs}"
+
+    all_dpo_srcs = set(manifest["dpo_sources_train"]) | set(manifest["dpo_sources_val"])
+    for expected_dpo in (
+        "hf_smoltalk2_think_pref",
+        "hf_dolci_think_dpo",
+        "hf_helpsteer3_pref",
+        "hf_tulu3_pref",
+        "hf_skywork_reward_pref",
+    ):
+        assert expected_dpo in all_dpo_srcs, f"Missing DPO source {expected_dpo} in {all_dpo_srcs}"
+
+    assert manifest["sft_val_total"] >= 1
+    assert manifest["dpo_val_total"] >= 1
+    assert manifest["grpo_val_total"] >= 1
+
+    report = ad.run_audit(tmp_path, posttrain_rel="data/posttrain")
+    assert report["ok"] is True, json.dumps(report, indent=2, ensure_ascii=False)
+    assert report["total_bad_align"] == 0
+    assert report["total_canned_think_hits"] == 0
+    assert report["no_readme"]["ok"] is True
+
+
+

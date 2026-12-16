@@ -135,7 +135,17 @@ def build_posttrain_upload_plan(
             "stage1b": {"hf_path": "buckets/bucket_005..008", "seq_len": 4096, "tokens": "8B"},
             "stage1c": {"hf_path": "buckets/bucket_64k_000..001", "seq_len": 65536, "tokens": "4B"},
             "stage2_sft": {"hf_path": "posttrain/sft_{train,val}.jsonl", "max_seq_len": sft_max_len, "bad_align": 0},
-            "stage3_grpo": {"hf_path": "posttrain/grpo_{train,val}.jsonl", "verifiers": ["math_exact", "python_unittest", "tool_call", "tool_response_faithful", "no_tool_call"]},
+            "stage3_grpo": {
+                "hf_path": "posttrain/grpo_{train,val}.jsonl",
+                "verifiers": [
+                    "math_exact",
+                    "python_unittest",
+                    "tool_call",
+                    "tool_response_faithful",
+                    "no_tool_call",
+                    "ifeval_constraints",
+                ],
+            },
             "stage4_dpo": {"hf_path": "posttrain/dpo_{train,val}.jsonl", "max_seq_len": dpo_max_len, "bad_align": 0},
         },
         "files": [

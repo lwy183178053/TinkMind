@@ -227,6 +227,7 @@ class RecurrentCore(nn.Module):
         cache_loop0: bool,
         mask_f: Optional[torch.Tensor] = None,
         denom: Optional[torch.Tensor] = None,
+        ckpt_ffn: bool = False,
     ) -> Tuple[torch.Tensor, ...]:
         block = self.layers[l_idx]
         ctrl_r = loop_idx if self.config.loop_independent_norm else 0
@@ -258,35 +259,55 @@ class RecurrentCore(nn.Module):
             x = x + u_post
             g_a_mean = torch.ones((), device=x.device, dtype=torch.float32)
 
-        moe_in = self.pre_moe_norms[ctrl_r][l_idx](x)
-        if block.use_moe:
-            m, stats = block.moe(moe_in, loop_idx=loop_idx, token_mask=token_mask)
-            aux_l = stats["aux_loss"]
-            z_l = stats["z_loss"]
-            ent_l = stats["entropy"]
-            load_l = stats["load_frac"]
-        else:
-            m = block.ffn(moe_in)
-            aux_l = torch.zeros((), device=x.device, dtype=torch.float32)
-            z_l = torch.zeros((), device=x.device, dtype=torch.float32)
-            ent_l = torch.zeros((), device=x.device, dtype=torch.float32)
-            load_l = torch.zeros(
-                self.config.n_routed_experts,
-                device=x.device,
-                dtype=torch.float32,
-            )
-
-        m_post = self.post_moe_norms[ctrl_r][l_idx](m)
-        if self.config.loop_gated_update:
-            g_m = torch.sigmoid(self.gate_m[loop_idx][l_idx](x).float())
-            x = x + g_m.to(x.dtype) * m_post
-            if mask_f is not None and denom is not None:
-                g_m_mean = ((g_m.squeeze(-1) * mask_f).sum() / denom).detach()
+        def _moe_subblock(
+            x_in: torch.Tensor,
+            *opt_tmask: torch.Tensor,
+        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            tm = opt_tmask[0] if len(opt_tmask) > 0 else None
+            moe_in = self.pre_moe_norms[ctrl_r][l_idx](x_in)
+            if block.use_moe:
+                m_out, stats_d = block.moe(moe_in, loop_idx=loop_idx, token_mask=tm)
+                aux_v = stats_d["aux_loss"]
+                z_v = stats_d["z_loss"]
+                ent_v = stats_d["entropy"]
+                load_v = stats_d["load_frac"]
             else:
-                g_m_mean = g_m.mean().detach()
+                m_out = block.ffn(moe_in)
+                aux_v = torch.zeros((), device=x_in.device, dtype=torch.float32)
+                z_v = torch.zeros((), device=x_in.device, dtype=torch.float32)
+                ent_v = torch.zeros((), device=x_in.device, dtype=torch.float32)
+                load_v = torch.zeros(
+                    self.config.n_routed_experts,
+                    device=x_in.device,
+                    dtype=torch.float32,
+                )
+
+            m_post = self.post_moe_norms[ctrl_r][l_idx](m_out)
+            if self.config.loop_gated_update:
+                g_m = torch.sigmoid(self.gate_m[loop_idx][l_idx](x_in).float())
+                x_next = x_in + g_m.to(x_in.dtype) * m_post
+                if tm is not None:
+                    mf_local = tm.float()
+                    g_m_m = ((g_m.squeeze(-1) * mf_local).sum() / mf_local.sum().clamp_min(1.0)).detach()
+                else:
+                    g_m_m = g_m.mean().detach()
+            else:
+                x_next = x_in + m_post
+                g_m_m = torch.ones((), device=x_in.device, dtype=torch.float32)
+            return x_next, aux_v, z_v, ent_v, load_v, g_m_m
+
+        if ckpt_ffn and self.training and torch.is_grad_enabled():
+            moe_args: List[torch.Tensor] = [x]
+            if token_mask is not None:
+                moe_args.append(token_mask)
+            x, aux_l, z_l, ent_l, load_l, g_m_mean = checkpoint(
+                _moe_subblock, *moe_args, use_reentrant=False
+            )
         else:
-            x = x + m_post
-            g_m_mean = torch.ones((), device=x.device, dtype=torch.float32)
+            if token_mask is not None:
+                x, aux_l, z_l, ent_l, load_l, g_m_mean = _moe_subblock(x, token_mask)
+            else:
+                x, aux_l, z_l, ent_l, load_l, g_m_mean = _moe_subblock(x)
 
         gate_pair = torch.stack((g_a_mean, g_m_mean))
         if cache_loop0:
@@ -421,6 +442,7 @@ class RecurrentCore(nn.Module):
         deltas_list: List[torch.Tensor] = []
 
         use_ckpt = self.training and self.config.grad_checkpoint and torch.is_grad_enabled()
+        ckpt_mode = str(getattr(self.config, "grad_checkpoint_mode", "full")).lower() if use_ckpt else "none"
         mask_f = token_mask.float() if token_mask is not None else None
         denom = mask_f.sum().clamp_min(1.0) if mask_f is not None else None
 
@@ -456,54 +478,74 @@ class RecurrentCore(nn.Module):
                             reuse_kv_flat[2 * l_idx + 1] if (has_reuse and reuse_kv_flat is not None) else None
                         )
 
-                        def _layer_fn(
-                            *tensors: torch.Tensor,
-                            _l_idx: int = l_idx,
-                            _r: int = r,
-                            _has_mask: bool = attn_mask is not None,
-                            _has_tmask: bool = token_mask is not None,
-                            _has_reuse: bool = (rk_l is not None and rv_l is not None),
-                            _cache_loop0: bool = cache_loop0,
-                        ) -> Tuple[torch.Tensor, ...]:
-                            idx = 0
-                            x_t = tensors[idx]; idx += 1
-                            c_t = tensors[idx]; idx += 1
-                            s_t = tensors[idx]; idx += 1
-                            am = tensors[idx] if _has_mask else None
-                            if _has_mask:
-                                idx += 1
-                            tm = tensors[idx] if _has_tmask else None
-                            if _has_tmask:
-                                idx += 1
-                            if _has_reuse:
-                                rk_t: Optional[torch.Tensor] = tensors[idx]
-                                rv_t: Optional[torch.Tensor] = tensors[idx + 1]
-                            else:
-                                rk_t = None
-                                rv_t = None
-                            return self._run_core_layer(
-                                x_t,
-                                _l_idx,
-                                _r,
-                                c_t,
-                                s_t,
-                                am,
-                                tm,
-                                rk_t,
-                                rv_t,
-                                _cache_loop0,
+                        layer_ffn_only = (ckpt_mode == "ffn_only") or (
+                            ckpt_mode == "hybrid" and (l_idx % 2 == 0)
+                        )
+                        if layer_ffn_only:
+                            layer_out = self._run_core_layer_impl(
+                                x=x,
+                                l_idx=l_idx,
+                                loop_idx=r,
+                                cos=cos,
+                                sin=sin,
+                                attn_mask=attn_mask,
+                                token_mask=token_mask,
+                                reuse_k=rk_l,
+                                reuse_v=rv_l,
+                                cache_loop0=cache_loop0,
+                                mask_f=mask_f,
+                                denom=denom,
+                                ckpt_ffn=True,
                             )
+                        else:
+                            def _layer_fn(
+                                *tensors: torch.Tensor,
+                                _l_idx: int = l_idx,
+                                _r: int = r,
+                                _has_mask: bool = attn_mask is not None,
+                                _has_tmask: bool = token_mask is not None,
+                                _has_reuse: bool = (rk_l is not None and rv_l is not None),
+                                _cache_loop0: bool = cache_loop0,
+                            ) -> Tuple[torch.Tensor, ...]:
+                                idx = 0
+                                x_t = tensors[idx]; idx += 1
+                                c_t = tensors[idx]; idx += 1
+                                s_t = tensors[idx]; idx += 1
+                                am = tensors[idx] if _has_mask else None
+                                if _has_mask:
+                                    idx += 1
+                                tm = tensors[idx] if _has_tmask else None
+                                if _has_tmask:
+                                    idx += 1
+                                if _has_reuse:
+                                    rk_t: Optional[torch.Tensor] = tensors[idx]
+                                    rv_t: Optional[torch.Tensor] = tensors[idx + 1]
+                                else:
+                                    rk_t = None
+                                    rv_t = None
+                                return self._run_core_layer(
+                                    x_t,
+                                    _l_idx,
+                                    _r,
+                                    c_t,
+                                    s_t,
+                                    am,
+                                    tm,
+                                    rk_t,
+                                    rv_t,
+                                    _cache_loop0,
+                                )
 
-                        layer_inputs: List[torch.Tensor] = [x, cos, sin]
-                        if attn_mask is not None:
-                            layer_inputs.append(attn_mask)
-                        if token_mask is not None:
-                            layer_inputs.append(token_mask)
-                        if rk_l is not None and rv_l is not None:
-                            layer_inputs.append(rk_l)
-                            layer_inputs.append(rv_l)
+                            layer_inputs: List[torch.Tensor] = [x, cos, sin]
+                            if attn_mask is not None:
+                                layer_inputs.append(attn_mask)
+                            if token_mask is not None:
+                                layer_inputs.append(token_mask)
+                            if rk_l is not None and rv_l is not None:
+                                layer_inputs.append(rk_l)
+                                layer_inputs.append(rv_l)
 
-                        layer_out = checkpoint(_layer_fn, *layer_inputs, use_reentrant=False)
+                            layer_out = checkpoint(_layer_fn, *layer_inputs, use_reentrant=False)
                         x, aux_l, z_l, ent_l, load_l, gate_l = layer_out[:6]
                         if cache_loop0:
                             kv_l0_list.append(layer_out[6])

@@ -208,8 +208,10 @@ def test_opt1_open_function_calling_extractors_and_zero_legacy_tools(tmp_path: P
 
 def test_opt2_infinity_instruct_zh_curated_replacement(tmp_path: Path) -> None:
     sig = inspect.signature(pp.build_posttrain_datasets)
-    assert sig.parameters["local_general_sft_cap"].default == 5000
-    assert pp.DEFAULT_POSTTRAIN_OPEN_SFT_TARGETS["infinity_instruct_zh"] == 10000
+    assert sig.parameters["local_general_sft_cap"].default == 0
+    assert sig.parameters["local_general_dpo_cap"].default == 0
+    assert sig.parameters["local_search_agent_cap"].default == 2500
+    assert pp.DEFAULT_POSTTRAIN_OPEN_SFT_TARGETS["infinity_instruct_zh"] == 18000
 
     good_zh_multi = {
         "langdetect": "zh-cn",
@@ -270,9 +272,9 @@ def test_opt2_infinity_instruct_zh_curated_replacement(tmp_path: Path) -> None:
 
 def test_opt3_grpo_rlvr_rebalance_and_hard_ratio_cap(tmp_path: Path) -> None:
     targets = pp.DEFAULT_POSTTRAIN_OPEN_RLVR_TARGETS
-    # Strictly equal total budget (27,586) -> 0 GRPO epoch dilution
-    assert sum(targets.values()) == 27586
-    # Olympiad hard sources slashed, 1.3B medium sweet-spot sources boosted
+    # Expanded M3 RLVR budget: 47,686 open RLVR (+ 7,400 synth = 55,086 raw)
+    assert sum(targets.values()) == 47686
+    # Olympiad hard sources kept bounded, 1.3B medium sweet-spot + new STEM/IFEval/Tool sources present
     assert targets["math_dapo"] <= 300
     assert targets["math_deepmath"] <= 500
     assert targets["math_lighteval"] >= 4800
@@ -280,6 +282,12 @@ def test_opt3_grpo_rlvr_rebalance_and_hard_ratio_cap(tmp_path: Path) -> None:
     assert targets["math_deepscaler"] >= 4000
     assert targets["code_opencoder"] >= 3200
     assert targets["code_acecode"] >= 6000
+    assert targets["math_bigmath"] == 4500
+    assert targets["math_skywork_or1"] == 3500
+    assert targets["stem_webinstruct"] == 3000
+    assert targets["code_skywork_or1"] == 2500
+    assert targets["if_rlvr"] == 3000
+    assert targets["open_tool_rlvr"] == 3600
 
     # Verify difficulty_cap_hard_ratio=0.15 caps hard outliers on multi-difficulty math_deepmath
     # while still keeping full target on 100%-hard math_dapo
@@ -782,3 +790,106 @@ def test_opt_edge_cases_toolace_reward_valcaps_onpolicy_and_stage_manifest(tmp_p
     _, stage_manifest = stage_hf.build_posttrain_upload_plan(pt_stage_dir)
     assert stage_manifest["stages"]["stage4_dpo"]["max_seq_len"] == 6144
     assert stage_manifest["stages"]["stage2_sft"]["max_seq_len"] == 16384
+    assert "ifeval_constraints" in stage_manifest["stages"]["stage3_grpo"]["verifiers"]
+
+
+def test_opt5_expanded_targets_caps_yaml_budgets_and_search_agent_cap(tmp_path: Path) -> None:
+    # 1. Verify exact Section 5 target sums and key coverage
+    sft_t = pp.DEFAULT_POSTTRAIN_OPEN_SFT_TARGETS
+    dpo_t = pp.DEFAULT_POSTTRAIN_OPEN_DPO_TARGETS
+    rlvr_t = pp.DEFAULT_POSTTRAIN_OPEN_RLVR_TARGETS
+
+    assert sum(sft_t.values()) == 218750
+    assert sft_t["chinese_r1_distill"] == 45000
+    assert sft_t["openthoughts3"] == 20000
+    assert sft_t["nemotron_math_cot"] == 8000
+    assert sft_t["nemotron_code_cot"] == 7000
+    assert sft_t["nemotron_stem_cot"] == 6000
+    assert sft_t["nemotron_tool_calling"] == 12000
+    assert sft_t["toucan_mcp"] == 12000
+    assert sft_t["nemotron_interactive_agent"] == 3000
+    assert sft_t["hermes_reasoning_tool"] == 5000
+    assert sft_t["smoltalk2_toolcalling"] == 4000
+    assert sft_t["smoltalk2_multiturn_if"] == 7000
+    assert sft_t["smoltalk2_systemchats_think"] == 5000
+    assert sft_t["smoltalk2_longalign_think"] == 3000
+    assert sft_t["smoltalk2_magpie_ultra"] == 8000
+    assert sft_t["tulu3_sft"] == 6000
+
+    assert sum(dpo_t.values()) == 82450
+    assert dpo_t["smoltalk2_think_pref"] == 10000
+    assert dpo_t["dolci_think_dpo"] == 6000
+    assert dpo_t["helpsteer3_pref"] == 10000
+    assert dpo_t["tulu3_pref"] == 8000
+    assert dpo_t["skywork_reward_pref"] == 6000
+
+    assert sum(rlvr_t.values()) == 47686
+
+    # 2. Verify TinkMind-1.3B posttrain YAML budgets without altering architecture
+    cfg_post = load_config(_ROOT / "configs" / "tinkmind_1.3b_posttrain.yaml")
+    assert cfg_post.model.vocab_size == 49152
+    assert cfg_post.model.n_loops == 3
+    assert cfg_post.data.sft_max_seq_len == 16384
+    assert cfg_post.data.grpo_max_prompt_len == 2048
+    assert cfg_post.data.dpo_max_seq_len == 6144
+    assert cfg_post.train.sft_total_steps == 12000
+    assert cfg_post.train.grpo_total_steps == 800
+    assert cfg_post.train.grpo_max_new_tokens == 1536
+    assert cfg_post.train.dpo_total_steps == 1500
+
+    # 3. Verify local_search_agent_cap enforces train cap (and cap=0 drops all)
+    tok_dir = tmp_path / "tok_sa"
+    train_bilingual_tokenizer(
+        ["Hello TinkMind! 你好世界，北京上海深圳天气与时间查询。 <think></think> <tool_call></tool_call> <tool_response></tool_response> <|tool_list_start|><|tool_list_end|>"] * 6,
+        save_dir=tok_dir,
+        vocab_size=512,
+        min_frequency=1,
+    )
+    sa_dir = tmp_path / "sa"
+    sa_dir.mkdir(parents=True, exist_ok=True)
+    sa_rows = [
+        {
+            "messages": [
+                {"role": "system", "content": "<|tool_list_start|>[{\"name\":\"web_search\"}]<|tool_list_end|>"},
+                {"role": "user", "content": f"请查询城市编号 #{i} 的实时天气状况与气温预报？"},
+                {
+                    "role": "assistant",
+                    "content": f"<think>\n用户询问城市编号 #{i} 的实时天气，需要调用 web_search 获取最新数据。\n</think>\n<tool_call>\n{{\"name\":\"web_search\",\"arguments\":{{\"query\":\"城市{i} 今日天气\"}}}}\n</tool_call>",
+                },
+                {"role": "user", "content": f"<tool_response>\n{{\"weather\":\"晴 {20 + i}C\"}}\n</tool_response>"},
+                {"role": "assistant", "content": f"城市编号 #{i} 今天天气晴朗，气温约 {20 + i}°C。"},
+            ]
+        }
+        for i in range(6)
+    ]
+    (sa_dir / "search_agent_sft.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in sa_rows) + "\n",
+        encoding="utf-8",
+    )
+    (sa_dir / "search_agent_dpo.jsonl").write_text("", encoding="utf-8")
+
+    man_cap2 = pp.build_posttrain_datasets(
+        tokenizer_dir=tok_dir,
+        search_agent_dir=sa_dir,
+        out_dir=tmp_path / "out_sa2",
+        local_search_agent_cap=2,
+        synth_scale=0.0,
+        tool_rlvr_count=0,
+        include_open_hf=False,
+        identity_repeat=0,
+        seed=42,
+    )
+    assert man_cap2["components"]["local_search_agent_sft"]["train"] <= 2
+
+    man_cap0 = pp.build_posttrain_datasets(
+        tokenizer_dir=tok_dir,
+        search_agent_dir=sa_dir,
+        out_dir=tmp_path / "out_sa0",
+        local_search_agent_cap=0,
+        synth_scale=0.0,
+        tool_rlvr_count=0,
+        include_open_hf=False,
+        identity_repeat=0,
+        seed=42,
+    )
+    assert man_cap0["components"]["local_search_agent_sft"] == {"train": 0, "val": 0}

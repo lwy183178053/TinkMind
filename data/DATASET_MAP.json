@@ -106,13 +106,13 @@
         ]
       },
       "stage4": {
-        "name": "Stage 4 (Full-Parameter DPO / SimPO, 4K)",
+        "name": "Stage 4 (Full-Parameter DPO / SimPO, 6144)",
         "config": "configs/tinkmind_1.3b_posttrain.yaml",
         "local_path": "data/posttrain/",
         "modelscope_path": "posttrain/dpo/",
         "hf_path": "compiled/bpe_49k/posttrain/",
         "compiled_path": "compiled/bpe_49k/posttrain/",
-        "dpo_max_seq_len": 4096,
+        "dpo_max_seq_len": 6144,
         "files": [
           "dpo_train.jsonl",
           "dpo_val.jsonl",

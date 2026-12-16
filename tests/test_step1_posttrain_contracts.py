@@ -1254,6 +1254,8 @@ def test_prepare_posttrain_filtering_dedup_length_decontam_and_manifest(tmp_path
         sft_max_seq_len=16384,
         dpo_max_seq_len=4096,
         grpo_max_prompt_len=2048,
+        local_general_sft_cap=5000,
+        local_general_dpo_cap=2500,
         synth_scale=0.0,
         tool_rlvr_count=30,
         include_open_hf=False,

@@ -105,7 +105,7 @@ train:
   sft_grad_accum_steps: 16
   sft_dynamic_token_budget: 32768
   sft_max_micro_batch_size: 16
-  sft_total_steps: 6000
+  sft_total_steps: 12000
   sft_warmup_steps: 200
   sft_lr: 0.00002
   sft_weight_decay: 0.01
@@ -116,11 +116,11 @@ train:
   sft_save_interval: 1000
   sft_log_interval: 20
 
-  # Stage 3: Full-Parameter GRPO / RLVR (verifiable Math + Python Code + Built-in 3-Tool)
+  # Stage 3: Full-Parameter GRPO / RLVR (verifiable Math + STEM + Code unittest/stdio + IFEval + Tool-Calling)
   grpo_micro_batch_size: 2
   grpo_grad_accum_steps: 8
   grpo_group_size: 4
-  grpo_total_steps: 600
+  grpo_total_steps: 800
   grpo_warmup_steps: 30
   grpo_lr: 0.000005
   grpo_weight_decay: 0.01
@@ -128,7 +128,7 @@ train:
   grpo_grad_clip: 1.0
   grpo_kl_beta: 0.04
   grpo_clip_eps: 0.2
-  grpo_max_new_tokens: 1024
+  grpo_max_new_tokens: 1536
   grpo_temperature: 0.8
   grpo_top_p: 0.95
   grpo_format_reward_weight: 0.15
@@ -139,7 +139,7 @@ train:
   # Stage 4: Full-Parameter DPO (frozen BF16 ref_model)
   dpo_micro_batch_size: 2
   dpo_grad_accum_steps: 8
-  dpo_total_steps: 800
+  dpo_total_steps: 1500
   dpo_warmup_steps: 50
   dpo_lr: 0.000005
   dpo_weight_decay: 0.01

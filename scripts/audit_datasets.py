@@ -170,8 +170,45 @@ def audit_tokenized_jsonl(
     }
 
 
+IFEVAL_SUPPORTED_FUNCS = frozenset(
+    {
+        "validate_lowercase",
+        "validate_uppercase",
+        "validate_forbidden_words",
+        "validate_word_constraint",
+        "verify_paragraph_count",
+        "validate_paragraphs",
+        "validate_end",
+        "validate_json_format",
+        "validate_no_commas",
+        "verify_keyword_frequency",
+        "validate_quotation",
+        "validate_highlighted_sections",
+        "validate_repeat_prompt",
+        "verify_letter_frequency",
+        "validate_frequency_capital_words",
+        "verify_sentence_constraint",
+        "validate_sections",
+        "validate_choice",
+        "validate_title",
+        "validate_placeholders",
+        "verify_bullet_points",
+        "validate_two_responses",
+        "verify_postscript",
+        "verify_keywords",
+    }
+)
+
+
 def _validate_grpo_verifier(ver: Any) -> Optional[str]:
-    valid_types = {"math_exact", "python_unittest", "tool_call", "tool_response_faithful", "no_tool_call"}
+    valid_types = {
+        "math_exact",
+        "python_unittest",
+        "tool_call",
+        "tool_response_faithful",
+        "no_tool_call",
+        "ifeval_constraints",
+    }
     valid_tools = {"get_current_time", "code_sandbox", "web_search"}
     valid_efforts = {"low", "medium", "high"}
     if not isinstance(ver, dict) or ver.get("type") not in valid_types:
@@ -187,25 +224,79 @@ def _validate_grpo_verifier(ver: Any) -> Optional[str]:
             return "math_exact verifier missing non-empty answer string"
     elif vtype == "python_unittest":
         tc = ver.get("test_code")
-        if not isinstance(tc, str) or not tc.strip():
-            return "python_unittest verifier missing non-empty test_code"
+        sc = ver.get("stdio_cases")
+        has_tc = isinstance(tc, str) and bool(tc.strip())
+        has_sc = False
+        if sc is not None:
+            if (
+                not isinstance(sc, list)
+                or not sc
+                or not all(
+                    isinstance(c, dict)
+                    and isinstance(c.get("input"), str)
+                    and isinstance(c.get("output"), str)
+                    for c in sc
+                )
+            ):
+                return "python_unittest verifier invalid stdio_cases"
+            has_sc = True
+        if not has_tc and not has_sc:
+            return "python_unittest verifier missing non-empty test_code or stdio_cases"
     elif vtype == "tool_call":
+        if "universal_schema" in ver and ver["universal_schema"] is not None:
+            if not isinstance(ver["universal_schema"], bool):
+                return "tool_call verifier universal_schema must be a bool"
+        universal = ver.get("universal_schema") is True
+        allowed_raw = ver.get("allowed_tools")
+        allowed_set: Optional[set[str]] = None
+        if "allowed_tools" in ver and allowed_raw is not None:
+            if (
+                not isinstance(allowed_raw, list)
+                or not allowed_raw
+                or not all(isinstance(t, str) and bool(t.strip()) for t in allowed_raw)
+            ):
+                return f"tool_call verifier invalid allowed_tools {allowed_raw!r}"
+            allowed_set = {t.strip() for t in allowed_raw}
+        use_universal = universal or (allowed_set is not None)
+
         et = ver.get("expected_tool")
         ets = ver.get("expected_tools")
         has_single = et is not None
         has_multi = ets is not None
         if not has_single and not has_multi:
             return "tool_call verifier missing expected_tool or expected_tools"
-        if has_single:
-            if not isinstance(et, str) or et.strip() not in valid_tools:
-                return f"tool_call verifier invalid expected_tool {et!r}"
-        if has_multi:
-            if (
-                not isinstance(ets, list)
-                or not ets
-                or not all(isinstance(t, str) and t.strip() in valid_tools for t in ets)
-            ):
-                return f"tool_call verifier invalid expected_tools {ets!r}"
+
+        if use_universal:
+            if has_single:
+                if not isinstance(et, str) or not et.strip():
+                    return f"tool_call verifier invalid expected_tool {et!r}"
+                if allowed_set is not None and et.strip() not in allowed_set:
+                    return f"tool_call verifier expected_tool {et!r} not in allowed_tools"
+            if has_multi:
+                if (
+                    not isinstance(ets, list)
+                    or not ets
+                    or not all(isinstance(t, str) and bool(t.strip()) for t in ets)
+                ):
+                    return f"tool_call verifier invalid expected_tools {ets!r}"
+                if allowed_set is not None and any(t.strip() not in allowed_set for t in ets):
+                    return f"tool_call verifier expected_tools {ets!r} not in allowed_tools"
+        else:
+            if has_single:
+                if not isinstance(et, str) or et.strip() not in valid_tools:
+                    return f"tool_call verifier invalid expected_tool {et!r}"
+            if has_multi:
+                if (
+                    not isinstance(ets, list)
+                    or not ets
+                    or not all(isinstance(t, str) and t.strip() in valid_tools for t in ets)
+                ):
+                    return f"tool_call verifier invalid expected_tools {ets!r}"
+
+        if "required_arg_keys" in ver and ver["required_arg_keys"] is not None:
+            rk = ver["required_arg_keys"]
+            if not isinstance(rk, list) or not all(isinstance(k, str) and bool(k.strip()) for k in rk):
+                return "tool_call verifier required_arg_keys must be a list of non-empty strings"
         if "required_arg_values" in ver and ver["required_arg_values"] is not None:
             if not isinstance(ver["required_arg_values"], list):
                 return "tool_call verifier required_arg_values must be a list"
@@ -215,12 +306,28 @@ def _validate_grpo_verifier(ver: Any) -> Optional[str]:
         if "expected_result" in ver and ver["expected_result"] is None:
             return "tool_call verifier expected_result must not be None"
     elif vtype in ("tool_response_faithful", "no_tool_call"):
-        rv = ver.get("required_values")
-        if not isinstance(rv, list) or not rv or not all(isinstance(v, str) and bool(v.strip()) for v in rv):
-            return f"{vtype} verifier missing non-empty required_values list"
         if "forbidden_substrings" in ver and ver["forbidden_substrings"] is not None:
             if not isinstance(ver["forbidden_substrings"], list):
                 return f"{vtype} verifier forbidden_substrings must be a list"
+        fb = ver.get("forbidden_substrings")
+        universal_no_tool = (
+            vtype == "no_tool_call"
+            and ver.get("universal_schema") is True
+            and isinstance(fb, list)
+            and "<tool_call>" in fb
+        )
+        rv = ver.get("required_values")
+        if universal_no_tool:
+            if rv is not None:
+                if not isinstance(rv, list) or not all(isinstance(v, str) and bool(v.strip()) for v in rv):
+                    return f"{vtype} verifier required_values must be a list of non-empty strings"
+        else:
+            if not isinstance(rv, list) or not rv or not all(isinstance(v, str) and bool(v.strip()) for v in rv):
+                return f"{vtype} verifier missing non-empty required_values list"
+    elif vtype == "ifeval_constraints":
+        fn = ver.get("func_name")
+        if not isinstance(fn, str) or fn.strip() not in IFEVAL_SUPPORTED_FUNCS:
+            return f"ifeval_constraints verifier invalid func_name {fn!r}"
     return None
 
 

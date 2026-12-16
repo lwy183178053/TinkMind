@@ -67,27 +67,45 @@ from myllm.serve.tools import build_tools_system_prompt
 DEFAULT_HF_DATASET_REPO = "applewen/tinkmind-datasets"
 
 DEFAULT_POSTTRAIN_OPEN_SFT_TARGETS: Dict[str, int] = {
-    "chinese_r1_distill": 27100,
+    "chinese_r1_distill": 45000,
     "openthoughts": 5600,
     "openthoughts2": 4100,
+    "openthoughts3": 20000,
+    "nemotron_math_cot": 8000,
+    "nemotron_code_cot": 7000,
+    "nemotron_stem_cot": 6000,
     "bespoke_stratos": 1250,
     "s1k": 500,
     "opencodereasoning_cot": 10250,
     "deepmath_cot": 7150,
-    "code_sft": 5100,
-    "smoltalk": 10250,
-    "longalign": 2550,
-    # Equal-volume open replacements for legacy local_generic_tools (3,000 -> 0) and 10,000 legacy local_general_sft:
+    "nemotron_tool_calling": 12000,
+    "toucan_mcp": 12000,
+    "nemotron_interactive_agent": 3000,
+    "hermes_reasoning_tool": 5000,
+    "smoltalk2_toolcalling": 4000,
     "smoltalk_apigen": 1200,
     "toolace": 1200,
     "xlam_irrelevance": 600,
-    "infinity_instruct_zh": 10000,
+    "infinity_instruct_zh": 18000,
+    "smoltalk": 10250,
+    "smoltalk2_multiturn_if": 7000,
+    "smoltalk2_systemchats_think": 5000,
+    "smoltalk2_longalign_think": 3000,
+    "smoltalk2_magpie_ultra": 8000,
+    "tulu3_sft": 6000,
+    "code_sft": 5100,
+    "longalign": 2550,
 }
 
 _OPEN_TOOL_SOURCE_TAGS = frozenset({
     "hf_smoltalk_apigen",
     "hf_toolace",
     "hf_xlam_irrelevance",
+    "hf_nemotron_tool_calling",
+    "hf_toucan_mcp",
+    "hf_nemotron_interactive_agent",
+    "hf_hermes_reasoning_tool",
+    "hf_smoltalk2_toolcalling",
 })
 
 DEFAULT_POSTTRAIN_OPEN_DPO_TARGETS: Dict[str, int] = {
@@ -99,17 +117,23 @@ DEFAULT_POSTTRAIN_OPEN_DPO_TARGETS: Dict[str, int] = {
     "capybara_dpo": 2550,
     "intel_orca_dpo": 1800,
     "truthy_dpo": 750,
+    "smoltalk2_think_pref": 10000,
+    "dolci_think_dpo": 6000,
+    "helpsteer3_pref": 10000,
+    "tulu3_pref": 8000,
+    "skywork_reward_pref": 6000,
 }
 
 DEFAULT_POSTTRAIN_OPEN_RLVR_TARGETS: Dict[str, int] = {
-    # Rebalanced within exact 27,586 budget (0 epoch dilution): slash Olympiad hard tail (`math_dapo`/`math_deepmath`)
-    # and boost 1.3B 30%-70% pass-rate sweet spot (`math_lighteval`/`math_simplerl`/`math_deepscaler`/`code_opencoder`/`code_acecode`).
     "math_gsm8k": 2650,
     "math_lighteval": 4800,
     "math_simplerl": 4100,
     "math_deepscaler": 4050,
     "math_deepmath": 450,
     "math_dapo": 250,
+    "math_bigmath": 4500,
+    "math_skywork_or1": 3500,
+    "stem_webinstruct": 3000,
     "code_mbppplus": 378,
     "code_mbpp": 480,
     "code_humanevalplus": 164,
@@ -117,6 +141,9 @@ DEFAULT_POSTTRAIN_OPEN_RLVR_TARGETS: Dict[str, int] = {
     "code_leetcode": 750,
     "code_opencoder": 3250,
     "code_acecode": 6100,
+    "code_skywork_or1": 2500,
+    "if_rlvr": 3000,
+    "open_tool_rlvr": 3600,
 }
 
 _CHATML_TURN_RE = re.compile(
@@ -717,9 +744,10 @@ def build_posttrain_datasets(
     stitched_multiturn_count: int = 4500,
     tool_rlvr_count: int = 7400,
     local_cot_cap: int = 38000,
-    local_general_sft_cap: int = 5000,
+    local_general_sft_cap: int = 0,
     local_tools_cap: int = 0,
-    local_general_dpo_cap: int = 2500,
+    local_general_dpo_cap: int = 0,
+    local_search_agent_cap: int = 2500,
     onpolicy_dpo_path: Optional[Path] = None,
     identity_repeat: int = 2,
     include_open_hf: bool = True,
@@ -948,23 +976,29 @@ def build_posttrain_datasets(
     # ------------------------------------------------------------------
     if search_agent_dir is not None:
         sa_kept_tr, sa_kept_va = 0, 0
-        for obj in _iter_jsonl(search_agent_dir / "search_agent_sft.jsonl"):
-            msgs = _rewrite_tool_system_msgs(obj.get("messages") or [], tool_sys)
-            msgs = _normalize_search_agent_think(msgs)
-            rec = {"source": "local_search_agent", "messages": msgs}
-            if not msgs or not is_clean_messages(msgs, allow_tool_call=True) or not _validate_sft_think_and_hygiene(
-                rec, allow_tool_call=True
-            ):
-                continue
-            key = json.dumps(msgs, ensure_ascii=False, sort_keys=True)
-            if sft_dedup.add_if_new(key) is None:
-                continue
-            if _is_val_by_hash(key, ratio=0.02) and sa_kept_va < 200:
-                sft_val_raw.append(rec)
-                sa_kept_va += 1
-            else:
-                sft_train_raw.append(rec)
-                sa_kept_tr += 1
+        if local_search_agent_cap > 0:
+            sa_val_cap = min(200, max(1, int(round(local_search_agent_cap * 0.025))))
+            sa_rows = list(_iter_jsonl(search_agent_dir / "search_agent_sft.jsonl"))
+            random.Random(seed + 19).shuffle(sa_rows)
+            for obj in sa_rows:
+                if sa_kept_tr >= local_search_agent_cap and sa_kept_va >= sa_val_cap:
+                    break
+                msgs = _rewrite_tool_system_msgs(obj.get("messages") or [], tool_sys)
+                msgs = _normalize_search_agent_think(msgs)
+                rec = {"source": "local_search_agent", "messages": msgs}
+                if not msgs or not is_clean_messages(msgs, allow_tool_call=True) or not _validate_sft_think_and_hygiene(
+                    rec, allow_tool_call=True
+                ):
+                    continue
+                key = json.dumps(msgs, ensure_ascii=False, sort_keys=True)
+                if sft_dedup.add_if_new(key) is None:
+                    continue
+                if _is_val_by_hash(key, ratio=0.02) and sa_kept_va < sa_val_cap:
+                    sft_val_raw.append(rec)
+                    sa_kept_va += 1
+                elif sa_kept_tr < local_search_agent_cap:
+                    sft_train_raw.append(rec)
+                    sa_kept_tr += 1
         component_stats["local_search_agent_sft"] = {"train": sa_kept_tr, "val": sa_kept_va}
 
         sa_dpo_tr, sa_dpo_va = 0, 0
@@ -1590,6 +1624,17 @@ def build_posttrain_datasets(
         "hf_chinese_r1_distill",
         "hf_openthoughts_114k",
         "hf_openthoughts2",
+        "hf_openthoughts3",
+        "hf_nemotron_math_cot",
+        "hf_nemotron_code_cot",
+        "hf_nemotron_stem_cot",
+        "hf_nemotron_tool_calling",
+        "hf_nemotron_interactive_agent",
+        "hf_hermes_reasoning_tool",
+        "hf_smoltalk2_toolcalling",
+        "hf_smoltalk2_multiturn_if",
+        "hf_smoltalk2_systemchats_think",
+        "hf_smoltalk2_longalign_think",
         "hf_bespoke_stratos",
         "hf_s1k",
         "hf_opencodereasoning_cot",
@@ -1698,9 +1743,10 @@ def main() -> None:
     parser.add_argument("--stitched-multiturn-count", type=int, default=4500)
     parser.add_argument("--tool-rlvr-count", type=int, default=7400)
     parser.add_argument("--local-cot-cap", type=int, default=38000)
-    parser.add_argument("--local-general-sft-cap", type=int, default=5000)
+    parser.add_argument("--local-general-sft-cap", type=int, default=0)
     parser.add_argument("--local-tools-cap", type=int, default=0)
-    parser.add_argument("--local-general-dpo-cap", type=int, default=2500)
+    parser.add_argument("--local-general-dpo-cap", type=int, default=0)
+    parser.add_argument("--local-search-agent-cap", type=int, default=2500)
     parser.add_argument(
         "--onpolicy-dpo-path",
         default=None,
@@ -1733,6 +1779,7 @@ def main() -> None:
         local_general_sft_cap=args.local_general_sft_cap,
         local_tools_cap=args.local_tools_cap,
         local_general_dpo_cap=args.local_general_dpo_cap,
+        local_search_agent_cap=args.local_search_agent_cap,
         onpolicy_dpo_path=Path(args.onpolicy_dpo_path) if args.onpolicy_dpo_path else None,
         identity_repeat=args.identity_repeat,
         include_open_hf=(not args.skip_open_hf),
