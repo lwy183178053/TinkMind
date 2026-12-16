@@ -1533,92 +1533,8 @@ def build_posttrain_datasets(
     }
 
     # ------------------------------------------------------------------
-    # 6. Final Zero-Canned-<think>, Hygiene & 49,152 Tokenization
+    # 6. Final Zero-Canned-<think>, Hygiene & 49,152 Tokenization (Streaming O(1) RAM)
     # ------------------------------------------------------------------
-    def _tok_sft(
-        raw_list: Sequence[Dict[str, Any]],
-    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, List[int]]], int]:
-        kept_raw: List[Dict[str, Any]] = []
-        tok_list: List[Dict[str, List[int]]] = []
-        dropped = 0
-        for r in raw_list:
-            msgs = r["messages"]
-            for m in msgs:
-                if m.get("role") == "assistant" and _has_banned_canned_think(m.get("content", "")):
-                    raise RuntimeError(f"Banned canned <think> leaked into source={r.get('source')}")
-            if not is_clean_posttrain_record(stage="sft", record=r)[0]:
-                dropped += 1
-                continue
-            sample = tokenize_sft_messages(msgs, tokenizer=tok, max_seq_len=sft_max_seq_len)
-            if sample is None:
-                dropped += 1
-                continue
-            _assert_sft_record(sample, vocab_size=vocab_size, max_seq_len=sft_max_seq_len)
-            kept_raw.append(r)
-            tok_list.append(sample)
-        return kept_raw, tok_list, dropped
-
-    def _tok_dpo(
-        raw_list: Sequence[Dict[str, Any]],
-    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, List[int]]], int]:
-        kept_raw: List[Dict[str, Any]] = []
-        tok_list: List[Dict[str, List[int]]] = []
-        dropped = 0
-        for r in raw_list:
-            if not _is_clean_dpo_with_prompt_text(r):
-                dropped += 1
-                continue
-            # Check un-truncated length <= dpo_max_seq_len
-            c_enc = _encode_final_assistant_only(r["prompt"], r["chosen"], tok, dpo_max_seq_len + 1)
-            r_enc = _encode_final_assistant_only(r["prompt"], r["rejected"], tok, dpo_max_seq_len + 1)
-            if (
-                c_enc is None
-                or r_enc is None
-                or len(c_enc[0]) > dpo_max_seq_len
-                or len(r_enc[0]) > dpo_max_seq_len
-            ):
-                dropped += 1
-                continue
-            sample = tokenize_dpo_pair(
-                r["prompt"],
-                chosen=r["chosen"],
-                rejected=r["rejected"],
-                tokenizer=tok,
-                max_seq_len=dpo_max_seq_len,
-            )
-            if sample is None:
-                dropped += 1
-                continue
-            _assert_dpo_record(sample, vocab_size=vocab_size, max_seq_len=dpo_max_seq_len)
-            kept_raw.append(r)
-            tok_list.append(sample)
-        return kept_raw, tok_list, dropped
-
-    sft_train_raw_kept, sft_train_tok, sft_tr_drop = _tok_sft(sft_train_raw)
-    sft_val_raw_kept, sft_val_tok, sft_va_drop = _tok_sft(sft_val_raw)
-    dpo_train_raw_kept, dpo_train_tok, dpo_tr_drop = _tok_dpo(dpo_train_raw)
-    dpo_val_raw_kept, dpo_val_tok, dpo_va_drop = _tok_dpo(dpo_val_raw)
-
-    raw_out = out_dir / "raw"
-    _write_jsonl_atomic(raw_out / "sft_train_raw.jsonl", sft_train_raw_kept, compact=False)
-    _write_jsonl_atomic(raw_out / "sft_val_raw.jsonl", sft_val_raw_kept, compact=False)
-    _write_jsonl_atomic(raw_out / "dpo_train_raw.jsonl", dpo_train_raw_kept, compact=False)
-    _write_jsonl_atomic(raw_out / "dpo_val_raw.jsonl", dpo_val_raw_kept, compact=False)
-
-    _write_jsonl_atomic(out_dir / "sft_train.jsonl", sft_train_tok, compact=True)
-    _write_jsonl_atomic(out_dir / "sft_val.jsonl", sft_val_tok, compact=True)
-    _write_jsonl_atomic(out_dir / "grpo_train.jsonl", grpo_train_raw, compact=True)
-    _write_jsonl_atomic(out_dir / "grpo_val.jsonl", grpo_val_raw, compact=True)
-    _write_jsonl_atomic(out_dir / "dpo_train.jsonl", dpo_train_tok, compact=True)
-    _write_jsonl_atomic(out_dir / "dpo_val.jsonl", dpo_val_tok, compact=True)
-
-    def _src_breakdown(items: Sequence[Dict[str, Any]]) -> Dict[str, int]:
-        bd: Dict[str, int] = {}
-        for item in items:
-            src = str(item.get("source", "unknown"))
-            bd[src] = bd.get(src, 0) + 1
-        return bd
-
     real_cot_sources = {
         "local_cot_4k_real",
         "hf_chinese_r1_distill",
@@ -1642,26 +1558,187 @@ def build_posttrain_datasets(
         "chinese_r1_distill",
         "openthoughts",
     }
-    total_think_sft = 0
-    real_model_think_sft = 0
-    multiturn_tiers = {"1_turn": 0, "2_to_5": 0, "6_to_12": 0, "13_plus": 0}
-    long_4k_plus = 0
-    for raw_r, tok_r in zip(sft_train_raw_kept, sft_train_tok):
-        if _has_think_in_messages(raw_r["messages"]):
-            total_think_sft += 1
-            if str(raw_r.get("source", "")) in real_cot_sources:
-                real_model_think_sft += 1
-        ut = _count_user_turns(raw_r["messages"])
-        if ut <= 1:
-            multiturn_tiers["1_turn"] += 1
-        elif ut <= 5:
-            multiturn_tiers["2_to_5"] += 1
-        elif ut <= 12:
-            multiturn_tiers["6_to_12"] += 1
-        else:
-            multiturn_tiers["13_plus"] += 1
-        if len(tok_r["input_ids"]) >= 4096:
-            long_4k_plus += 1
+
+    raw_out = out_dir / "raw"
+    raw_out.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    def _stream_tok_sft(
+        raw_list: Sequence[Dict[str, Any]],
+        raw_dst: Path,
+        tok_dst: Path,
+        *,
+        collect_train_stats: bool = False,
+    ) -> Dict[str, Any]:
+        raw_tmp = raw_dst.with_name(f"{raw_dst.name}.tmp")
+        tok_tmp = tok_dst.with_name(f"{tok_dst.name}.tmp")
+        kept = 0
+        dropped = 0
+        total_toks = 0
+        long_4k = 0
+        think_total = 0
+        real_cot_total = 0
+        mt_tiers = {"1_turn": 0, "2_to_5": 0, "6_to_12": 0, "13_plus": 0}
+        src_bd: Dict[str, int] = {}
+        try:
+            with (
+                raw_tmp.open("w", encoding="utf-8") as f_raw,
+                tok_tmp.open("w", encoding="utf-8") as f_tok,
+            ):
+                for r in raw_list:
+                    msgs = r["messages"]
+                    for m in msgs:
+                        if m.get("role") == "assistant" and _has_banned_canned_think(m.get("content", "")):
+                            raise RuntimeError(f"Banned canned <think> leaked into source={r.get('source')}")
+                    if not is_clean_posttrain_record(stage="sft", record=r)[0]:
+                        dropped += 1
+                        continue
+                    sample = tokenize_sft_messages(msgs, tokenizer=tok, max_seq_len=sft_max_seq_len)
+                    if sample is None:
+                        dropped += 1
+                        continue
+                    _assert_sft_record(sample, vocab_size=vocab_size, max_seq_len=sft_max_seq_len)
+                    f_raw.write(json.dumps(r, ensure_ascii=False) + "\n")
+                    f_tok.write(json.dumps(sample, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    kept += 1
+                    src = str(r.get("source", "unknown"))
+                    src_bd[src] = src_bd.get(src, 0) + 1
+                    if collect_train_stats:
+                        seq_n = len(sample["input_ids"])
+                        total_toks += seq_n
+                        if seq_n >= 4096:
+                            long_4k += 1
+                        if _has_think_in_messages(msgs):
+                            think_total += 1
+                            if src in real_cot_sources:
+                                real_cot_total += 1
+                        ut = _count_user_turns(msgs)
+                        if ut <= 1:
+                            mt_tiers["1_turn"] += 1
+                        elif ut <= 5:
+                            mt_tiers["2_to_5"] += 1
+                        elif ut <= 12:
+                            mt_tiers["6_to_12"] += 1
+                        else:
+                            mt_tiers["13_plus"] += 1
+            os.replace(raw_tmp, raw_dst)
+            os.replace(tok_tmp, tok_dst)
+        except Exception:
+            for p_tmp in (raw_tmp, tok_tmp):
+                if p_tmp.exists():
+                    try:
+                        p_tmp.unlink()
+                    except OSError:
+                        pass
+            raise
+        return {
+            "kept": kept,
+            "dropped": dropped,
+            "total_toks": total_toks,
+            "long_4k": long_4k,
+            "think_total": think_total,
+            "real_cot_total": real_cot_total,
+            "mt_tiers": mt_tiers,
+            "src_bd": src_bd,
+        }
+
+    def _stream_tok_dpo(
+        raw_list: Sequence[Dict[str, Any]],
+        raw_dst: Path,
+        tok_dst: Path,
+    ) -> Dict[str, Any]:
+        raw_tmp = raw_dst.with_name(f"{raw_dst.name}.tmp")
+        tok_tmp = tok_dst.with_name(f"{tok_dst.name}.tmp")
+        kept = 0
+        dropped = 0
+        src_bd: Dict[str, int] = {}
+        try:
+            with (
+                raw_tmp.open("w", encoding="utf-8") as f_raw,
+                tok_tmp.open("w", encoding="utf-8") as f_tok,
+            ):
+                for r in raw_list:
+                    if not _is_clean_dpo_with_prompt_text(r):
+                        dropped += 1
+                        continue
+                    c_enc = _encode_final_assistant_only(r["prompt"], r["chosen"], tok, dpo_max_seq_len + 1)
+                    r_enc = _encode_final_assistant_only(r["prompt"], r["rejected"], tok, dpo_max_seq_len + 1)
+                    if (
+                        c_enc is None
+                        or r_enc is None
+                        or len(c_enc[0]) > dpo_max_seq_len
+                        or len(r_enc[0]) > dpo_max_seq_len
+                    ):
+                        dropped += 1
+                        continue
+                    sample = tokenize_dpo_pair(
+                        r["prompt"],
+                        chosen=r["chosen"],
+                        rejected=r["rejected"],
+                        tokenizer=tok,
+                        max_seq_len=dpo_max_seq_len,
+                    )
+                    if sample is None:
+                        dropped += 1
+                        continue
+                    _assert_dpo_record(sample, vocab_size=vocab_size, max_seq_len=dpo_max_seq_len)
+                    f_raw.write(json.dumps(r, ensure_ascii=False) + "\n")
+                    f_tok.write(json.dumps(sample, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    kept += 1
+                    src = str(r.get("source", "unknown"))
+                    src_bd[src] = src_bd.get(src, 0) + 1
+            os.replace(raw_tmp, raw_dst)
+            os.replace(tok_tmp, tok_dst)
+        except Exception:
+            for p_tmp in (raw_tmp, tok_tmp):
+                if p_tmp.exists():
+                    try:
+                        p_tmp.unlink()
+                    except OSError:
+                        pass
+            raise
+        return {"kept": kept, "dropped": dropped, "src_bd": src_bd}
+
+    # Free dedup & decontamination structures before streaming tokenization to keep RAM minimal
+    del sft_dedup, dpo_dedup, cot_prompt_dedup, grpo_dedup
+    del sft_train_digests, grpo_train_digests, dpo_train_digests
+
+    print(f"[prepare_posttrain] streaming SFT train ({len(sft_train_raw)} rows)...", file=sys.stderr, flush=True)
+    sft_tr_st = _stream_tok_sft(
+        sft_train_raw,
+        raw_out / "sft_train_raw.jsonl",
+        out_dir / "sft_train.jsonl",
+        collect_train_stats=True,
+    )
+    sft_train_raw.clear()
+    print(f"[prepare_posttrain] SFT train written: {sft_tr_st['kept']} kept, {sft_tr_st['dropped']} dropped ({time.perf_counter() - t0:.1f}s)", file=sys.stderr, flush=True)
+
+    sft_va_st = _stream_tok_sft(
+        sft_val_raw,
+        raw_out / "sft_val_raw.jsonl",
+        out_dir / "sft_val.jsonl",
+        collect_train_stats=False,
+    )
+    sft_val_raw.clear()
+
+    print(f"[prepare_posttrain] streaming DPO train ({len(dpo_train_raw)} rows)...", file=sys.stderr, flush=True)
+    dpo_tr_st = _stream_tok_dpo(
+        dpo_train_raw,
+        raw_out / "dpo_train_raw.jsonl",
+        out_dir / "dpo_train.jsonl",
+    )
+    dpo_train_raw.clear()
+    print(f"[prepare_posttrain] DPO train written: {dpo_tr_st['kept']} kept, {dpo_tr_st['dropped']} dropped ({time.perf_counter() - t0:.1f}s)", file=sys.stderr, flush=True)
+
+    dpo_va_st = _stream_tok_dpo(
+        dpo_val_raw,
+        raw_out / "dpo_val_raw.jsonl",
+        out_dir / "dpo_val.jsonl",
+    )
+    dpo_val_raw.clear()
+
+    _write_jsonl_atomic(out_dir / "grpo_train.jsonl", grpo_train_raw, compact=True)
+    _write_jsonl_atomic(out_dir / "grpo_val.jsonl", grpo_val_raw, compact=True)
 
     grpo_domains_train: Dict[str, int] = {}
     grpo_difficulties_train: Dict[str, int] = {"easy": 0, "medium": 0, "hard": 0}
@@ -1676,7 +1753,11 @@ def build_posttrain_datasets(
         df = str(r.get("difficulty", "medium"))
         grpo_difficulties_val[df] = grpo_difficulties_val.get(df, 0) + 1
 
-    avg_sft_len = sum(len(r["input_ids"]) for r in sft_train_tok) / max(1, len(sft_train_tok))
+    sft_train_total = int(sft_tr_st["kept"])
+    sft_val_total = int(sft_va_st["kept"])
+    total_think_sft = int(sft_tr_st["think_total"])
+    real_model_think_sft = int(sft_tr_st["real_cot_total"])
+    avg_sft_len = float(sft_tr_st["total_toks"]) / max(1, sft_train_total)
     real_cot_share = round(real_model_think_sft / max(1, total_think_sft), 4)
     manifest = {
         "model": "TinkMind-1.3B",
@@ -1690,27 +1771,27 @@ def build_posttrain_datasets(
         "bad_align": 0,
         "canned_think_verified_zero": True,
         "hygiene_verified_zero": True,
-        "sft_train_total": len(sft_train_tok),
-        "sft_val_total": len(sft_val_tok),
+        "sft_train_total": sft_train_total,
+        "sft_val_total": sft_val_total,
         "sft_avg_tokens": round(avg_sft_len, 1),
-        "sft_long_4k_plus": long_4k_plus,
+        "sft_long_4k_plus": int(sft_tr_st["long_4k"]),
         "sft_think_total": total_think_sft,
         "sft_real_strong_cot_total": real_model_think_sft,
         "sft_real_strong_cot_share": real_cot_share,
-        "sft_multiturn_tiers": multiturn_tiers,
-        "sft_dropped_tokenize": {"train": sft_tr_drop, "val": sft_va_drop},
-        "sft_sources_train": _src_breakdown(sft_train_raw_kept),
-        "sft_sources_val": _src_breakdown(sft_val_raw_kept),
+        "sft_multiturn_tiers": sft_tr_st["mt_tiers"],
+        "sft_dropped_tokenize": {"train": int(sft_tr_st["dropped"]), "val": int(sft_va_st["dropped"])},
+        "sft_sources_train": sft_tr_st["src_bd"],
+        "sft_sources_val": sft_va_st["src_bd"],
         "grpo_train_total": len(grpo_train_raw),
         "grpo_val_total": len(grpo_val_raw),
         "grpo_domains_train": grpo_domains_train,
         "grpo_difficulties_train": grpo_difficulties_train,
         "grpo_difficulties_val": grpo_difficulties_val,
-        "dpo_train_total": len(dpo_train_tok),
-        "dpo_val_total": len(dpo_val_tok),
-        "dpo_dropped_tokenize": {"train": dpo_tr_drop, "val": dpo_va_drop},
-        "dpo_sources_train": _src_breakdown(dpo_train_raw_kept),
-        "dpo_sources_val": _src_breakdown(dpo_val_raw_kept),
+        "dpo_train_total": int(dpo_tr_st["kept"]),
+        "dpo_val_total": int(dpo_va_st["kept"]),
+        "dpo_dropped_tokenize": {"train": int(dpo_tr_st["dropped"]), "val": int(dpo_va_st["dropped"])},
+        "dpo_sources_train": dpo_tr_st["src_bd"],
+        "dpo_sources_val": dpo_va_st["src_bd"],
         "components": component_stats,
     }
     _write_json_atomic(out_dir / "manifest.json", manifest)
